@@ -2,49 +2,182 @@ import MetalCastCore
 import SwiftUI
 
 public struct DashboardView: View {
-    private enum WorkspaceTab: String, Hashable, Identifiable {
-        case stream, keymap, capabilities
-        var id: Self { self }
-    }
-
     @ObservedObject var session = SessionManager.shared
     @ObservedObject var keyMap = KeyMapManager.shared
     @ObservedObject var fileCoordinator = FileManagerWindowCoordinator.shared
 
-    @State private var activeTab: WorkspaceTab = .stream
     @State private var showingWirelessSheet = false
+    @State private var showingPreferencesDrawer = false
+    @State private var showingShortcutsModal = false
 
     public init() {}
 
+    private var hasActiveOverlay: Bool {
+        showingPreferencesDrawer || showingShortcutsModal
+    }
+
+    private var hasAnyNonDefaultAdvancedPreference: Bool {
+        session.audioSource != .output
+            || session.audioDuplicate
+            || session.captureOrientation != .auto
+            || !session.stayAwake
+            || session.powerOffOnClose
+            || session.showTouches
+            || session.readOnlyMode
+            || !session.clipboardSyncEnabled
+            || session.invertScroll
+            || session.rightClickAction != .back
+            || session.screenshotCopyOnly
+            || session.hasValidCustomScreenshotDirectory
+    }
+
+    private func resetAdvancedPreferencesToDefaults() {
+        session.audioSource = .output
+        session.audioDuplicate = false
+        session.captureOrientation = .auto
+        session.stayAwake = true
+        session.powerOffOnClose = false
+        session.showTouches = false
+        session.readOnlyMode = false
+        session.clipboardSyncEnabled = true
+        session.invertScroll = false
+        session.rightClickAction = .back
+        session.screenshotCopyOnly = false
+        session.screenshotDirectoryPath = ""
+    }
+
     public var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                sidebarView
-                    .frame(width: 254)
+        ZStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    sidebarView
+                        .frame(width: 254)
+
+                    Rectangle()
+                        .fill(MCTheme.border)
+                        .frame(width: 1)
+
+                    workspaceView
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 Rectangle()
-                    .fill(MCTheme.border)
-                    .frame(width: 1)
+                    .fill(MCTheme.borderSubtle)
+                    .frame(height: 1)
 
-                workspaceView
+                footerStatusBar
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(!hasActiveOverlay)
 
-            Rectangle()
-                .fill(MCTheme.borderSubtle)
-                .frame(height: 1)
+            if showingPreferencesDrawer {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showingPreferencesDrawer = false
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(10)
 
-            footerStatusBar
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    advancedPreferencesDrawer
+                }
+                .transition(.move(edge: .trailing))
+                .zIndex(11)
+            }
+
+            if showingShortcutsModal {
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            showingShortcutsModal = false
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(20)
+
+                shortcutsCheatSheetModal
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+                    .zIndex(21)
+            }
+
+            if hasActiveOverlay {
+                Button("") {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showingPreferencesDrawer = false
+                        showingShortcutsModal = false
+                    }
+                }
+                .keyboardShortcut(.cancelAction)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+            }
         }
         .background(MCTheme.windowBackground)
         .frame(minWidth: 880, minHeight: 600)
         .toolbar {
             ToolbarItem(placement: .automatic) {
-                MCPillBadge(
-                    session.isRunning ? "投屏中" : "待机",
-                    tone: session.isRunning ? .success : .neutral,
-                    showDot: true
-                )
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        showingShortcutsModal = false
+                        showingPreferencesDrawer.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("进阶偏好")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.leading, 4)
+                    .padding(.trailing, 6)
+                    .foregroundStyle(showingPreferencesDrawer ? MCTheme.accent : MCTheme.textPrimary)
+                }
+                .help("打开进阶音频、方向、电源、只读、剪贴板与截图设置")
+            }
+
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .automatic)
+            }
+
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showingPreferencesDrawer = false
+                        showingShortcutsModal.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("快捷键")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.leading, 4)
+                    .padding(.trailing, 6)
+                    .foregroundStyle(showingShortcutsModal ? MCTheme.accent : MCTheme.textPrimary)
+                }
+                .keyboardShortcut("/", modifiers: .command)
+                .help("投屏窗口快捷键速查 (⌘/)")
+            }
+
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .automatic)
+                ToolbarItem(placement: .automatic) {
+                    toolbarStatusBadge
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .automatic) {
+                    toolbarStatusBadge
+                }
             }
         }
         .onAppear {
@@ -61,6 +194,21 @@ public struct DashboardView: View {
                 WirelessConnectSheet(session: session)
             }
         }
+    }
+
+    private var toolbarStatusBadge: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(session.isRunning ? MCTheme.success : MCTheme.textTertiary)
+                .frame(width: 7, height: 7)
+            Text(session.isRunning ? "投屏中" : "待机")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(session.isRunning ? MCTheme.success : MCTheme.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 4)
+        .fixedSize()
+        .accessibilityLabel(session.isRunning ? "当前状态：投屏中" : "当前状态：待机")
     }
 
     // MARK: - Left Sidebar (Connected Devices Only + Compact Wireless Sheet Trigger)
@@ -143,40 +291,23 @@ public struct DashboardView: View {
         .background(MCTheme.sidebarBackground)
     }
 
-    // MARK: - Right Workspace
+    // MARK: - Right Workspace (Zero-Tab Scheme A)
 
     private var workspaceView: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            heroDeviceCard
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 12) {
+                heroDeviceCard
 
-            signalSummaryStrip
+                signalSummaryStrip
 
-            VStack(spacing: 0) {
-                MCUnderlineTabBar(
-                    items: [
-                        .init(value: .stream, title: "投屏与画质"),
-                        .init(value: .keymap, title: "键鼠映射"),
-                        .init(value: .capabilities, title: "系统能力与快捷")
-                    ],
-                    selection: $activeTab
-                )
+                coreWorkbenchGrid
 
-                ScrollView {
-                    Group {
-                        switch activeTab {
-                        case .stream:
-                            streamPresetTab
-                        case .keymap:
-                            keyMapTab
-                        case .capabilities:
-                            capabilitiesTab
-                        }
-                    }
-                    .padding(.top, 14)
-                }
+                keyMapStripCard
+
+                workspaceFootnote
             }
+            .padding(18)
         }
-        .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -184,7 +315,7 @@ public struct DashboardView: View {
     private var heroDeviceCard: some View {
         if let device = session.selectedDevice {
             let isFileReady = device.state == .device && device.transportId != nil
-            MCCard(padding: 16) {
+            MCCard(padding: 14) {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .center, spacing: 14) {
                         heroIdentityView(for: device)
@@ -345,6 +476,11 @@ public struct DashboardView: View {
                 signalMetricsGroup
                 Spacer(minLength: 0)
             }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                signalMetricsGroup
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -365,7 +501,11 @@ public struct DashboardView: View {
             signalMetric("码率", "\(session.selectedBitrate / 1_000_000) Mbps")
             signalMetric("编码", session.selectedCodec == "h265" ? "H.265" : "H.264")
             signalMetric("音频", session.isAudioEnabled ? (session.audioSource == .mic ? "麦克风" : "Mac 转发") : "关闭")
-            signalMetric("映射", shortKeyMapName)
+            signalMetric("映射", session.readOnlyMode ? "只读已禁用" : shortKeyMapName)
+            if session.readOnlyMode {
+                MCPillBadge("只读模式", tone: .warning)
+                    .fixedSize()
+            }
         }
     }
 
@@ -384,18 +524,18 @@ public struct DashboardView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    // MARK: - Tab 1: Stream & Quality Presets
+    // MARK: - Core Workbench (Left Video + Right Core Audio/Behavior)
 
-    private var streamPresetTab: some View {
+    private var coreWorkbenchGrid: some View {
         HStack(alignment: .top, spacing: 12) {
-            MCCard(padding: 16) {
-                VStack(alignment: .leading, spacing: 12) {
+            MCCard(padding: 15) {
+                VStack(alignment: .leading, spacing: 11) {
                     HStack {
                         Text("画面与编码参数")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                         Spacer()
-                        Text("即时写入下一次会话")
+                        Text("下一次连接生效")
                             .font(.system(size: 11))
                             .foregroundColor(MCTheme.textTertiary)
                     }
@@ -447,51 +587,432 @@ public struct DashboardView: View {
             }
             .frame(maxWidth: .infinity)
 
-            MCCard(padding: 16) {
-                VStack(alignment: .leading, spacing: 10) {
+            MCCard(padding: 15) {
+                VStack(alignment: .leading, spacing: 11) {
                     HStack {
-                        Text("音频与设备行为")
+                        Text("常用音频与设备行为")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                         Spacer()
-                        Text("连接后生效 · 置顶即时生效")
+                        Text("音量与置顶即时生效")
                             .font(.system(size: 11))
                             .foregroundColor(MCTheme.textTertiary)
                     }
 
-                    insetToggleRow(
-                        title: "低延迟音频转发",
-                        description: "将手机媒体与游戏音频通过 Mac 扬声器或耳机播放",
-                        isOn: $session.isAudioEnabled
-                    )
+                    flatInsetGroup {
+                        flatSwitchRow(
+                            title: "低延迟音频转发",
+                            description: "将手机媒体与游戏音频通过 Mac 播放",
+                            isOn: $session.isAudioEnabled
+                        )
 
-                    insetToggleRow(
-                        title: "启动后自动熄灭手机屏幕",
-                        description: "保持电脑端持续渲染与触控操作，显著降低手机发热",
-                        isOn: $session.screenOffOnStart
-                    )
-                    .disabled(session.readOnlyMode)
-                    .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                        flatDivider
 
-                    insetToggleRow(
-                        title: "投屏窗口置顶显示",
-                        description: "让投屏画面悬浮在其他应用窗口上方，切换后即时生效",
-                        isOn: $session.alwaysOnTop
-                    )
+                        flatAudioVolumeRow
+                            .disabled(!session.isAudioEnabled)
+                            .opacity(session.isAudioEnabled ? 1.0 : 0.45)
 
-                    insetToggleRow(
-                        title: "保持手机屏幕常亮",
-                        description: "投屏期间阻止设备自动休眠锁屏，避免中断操作",
-                        isOn: $session.stayAwake
-                    )
-                    .disabled(session.readOnlyMode)
-                    .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                        flatDivider
+
+                        flatSwitchRow(
+                            title: "投屏窗口置顶显示",
+                            description: "让投屏画面悬浮在其他应用窗口上方",
+                            isOn: $session.alwaysOnTop
+                        )
+
+                        flatDivider
+
+                        flatSwitchRow(
+                            title: "启动后自动熄灭手机屏幕",
+                            description: "降低手机发热并保持电脑端触控渲染",
+                            isOn: $session.screenOffOnStart
+                        )
+                        .disabled(session.readOnlyMode)
+                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(maxWidth: .infinity)
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: - Compact KeyMap Strip & Footnote
+
+    private var keyMapStripCard: some View {
+        MCCard(padding: 12) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("键鼠映射")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                        .fixedSize()
+                    if session.readOnlyMode {
+                        Text("只读已暂停")
+                            .font(.system(size: 11))
+                            .foregroundColor(MCTheme.warning)
+                            .fixedSize()
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        KeyMapPresetPill(
+                            title: "关闭映射",
+                            tooltip: "普通桌面鼠标与触控透传模式",
+                            isSelected: keyMap.selectedPresetId == "none"
+                        ) {
+                            keyMap.selectedPresetId = "none"
+                        }
+                        ForEach(keyMap.availablePresets) { preset in
+                            KeyMapPresetPill(
+                                title: shortPresetTitle(preset.displayName),
+                                tooltip: preset.displayName,
+                                isSelected: keyMap.selectedPresetId == preset.id
+                            ) {
+                                keyMap.selectedPresetId = preset.id
+                            }
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .disabled(session.readOnlyMode)
+                .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                .onChange(of: keyMap.selectedPresetId) { _ in
+                    session.updateActiveKeyMapProfile()
+                }
+
+                Button(action: openCustomKeyMapDirectory) {
+                    Label("配置 JSON", systemImage: "folder")
+                        .lineLimit(1)
+                }
+                .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                .fixedSize()
+                .help("打开 ~/Library/Application Support/MetalCast/keymap 目录添加或编辑 JSON 配置文件")
+            }
+        }
+    }
+
+    private var footnoteCapabilityStatus: String {
+        if session.readOnlyMode {
+            return "只读投屏已开启 · 键鼠、输入法与剪贴板回传已暂停"
+        }
+        return "原生输入法直通 · 双向剪贴板 \(session.clipboardSyncEnabled ? "已开启" : "已暂停")"
+    }
+
+    private var workspaceFootnote: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                Text("拖放本地 APK 至投屏画面可静默安装，拖入普通文件推送至 /sdcard/Download")
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 8)
+                Text(footnoteCapabilityStatus)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("拖放本地 APK 至投屏画面可静默安装，拖入普通文件推送至 /sdcard/Download")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(footnoteCapabilityStatus)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.system(size: 11))
+        .foregroundColor(MCTheme.textTertiary)
+        .padding(.horizontal, 4)
+    }
+
+    // MARK: - Slide-Over Advanced Preferences Drawer
+
+    private var advancedPreferencesDrawer: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("进阶偏好设置")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    Text("所有改动自动持久化 · 标注项支持实时生效")
+                        .font(.system(size: 11))
+                        .foregroundColor(MCTheme.textTertiary)
+                }
+                Spacer()
+                if hasAnyNonDefaultAdvancedPreference {
+                    Button("恢复默认") {
+                        resetAdvancedPreferencesToDefaults()
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                    .fixedSize()
+                    .help("将全部进阶偏好恢复为默认设置")
+                }
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        showingPreferencesDrawer = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                .help("关闭 (Esc)")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Rectangle()
+                .fill(MCTheme.borderSubtle)
+                .frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    drawerGroup(title: "音频与采集方向") {
+                        labeledSegment("音频来源") {
+                            MCSegmentedControl(
+                                options: MirrorAudioSource.allCases.map { .init($0.title, value: $0) },
+                                selection: $session.audioSource
+                            )
+                        }
+                        .disabled(!session.isAudioEnabled)
+                        .opacity(session.isAudioEnabled ? 1.0 : 0.45)
+
+                        flatInsetGroup {
+                            flatSwitchRow(
+                                title: "手机端保留发声",
+                                description: "Android 13+ 转发音频时保留手机扬声器同时播放",
+                                isOn: $session.audioDuplicate
+                            )
+                            .disabled(!session.isAudioEnabled || session.audioSource == .mic)
+                            .opacity((!session.isAudioEnabled || session.audioSource == .mic) ? 0.45 : 1.0)
+                        }
+
+                        labeledSegment("采集方向锁定") {
+                            MCSegmentedControl(
+                                options: MirrorCaptureOrientation.allCases.map { .init($0.title, value: $0) },
+                                selection: $session.captureOrientation
+                            )
+                        }
+                    }
+
+                    drawerGroup(title: "设备电源与画面反馈") {
+                        flatInsetGroup {
+                            flatSwitchRow(
+                                title: "保持手机屏幕常亮",
+                                description: "投屏期间阻止设备自动休眠锁屏，避免中断操作",
+                                isOn: $session.stayAwake
+                            )
+                            .disabled(session.readOnlyMode)
+                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+
+                            flatDivider
+
+                            flatSwitchRow(
+                                title: "关闭投屏时自动息屏",
+                                description: "结束投屏或关闭窗口时自动熄灭手机屏幕",
+                                isOn: $session.powerOffOnClose
+                            )
+                            .disabled(session.readOnlyMode)
+                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+
+                            flatDivider
+
+                            flatSwitchRow(
+                                title: "显示触控点",
+                                description: "在手机画面上显示触控白点，便于演示或键位调试",
+                                isOn: $session.showTouches
+                            )
+                            .disabled(session.readOnlyMode)
+                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                        }
+                    }
+
+                    drawerGroup(title: "键鼠、剪贴板与只读保护") {
+                        flatInsetGroup {
+                            flatSwitchRow(
+                                title: "只读投屏模式",
+                                description: "仅观看画面并禁用键鼠触控回传，防止误操作",
+                                isOn: $session.readOnlyMode
+                            )
+
+                            flatDivider
+
+                            flatSwitchRow(
+                                title: "双向剪贴板自动同步",
+                                description: "关闭后不再自动互通 Mac 与手机剪贴板内容（实时生效）",
+                                isOn: $session.clipboardSyncEnabled
+                            )
+                            .disabled(session.readOnlyMode)
+                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+
+                            flatDivider
+
+                            flatSwitchRow(
+                                title: "反转滚轮方向",
+                                description: "切换投屏窗口内的垂直滚轮滚动方向（实时生效）",
+                                isOn: $session.invertScroll
+                            )
+                            .disabled(session.readOnlyMode)
+                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                        }
+
+                        labeledSegment("鼠标右键行为（实时生效）") {
+                            MCSegmentedControl(
+                                options: MirrorRightClickAction.allCases.map { .init($0.title, value: $0) },
+                                selection: $session.rightClickAction
+                            )
+                        }
+                        .disabled(session.readOnlyMode)
+                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                    }
+
+                    drawerGroup(title: "截图输出") {
+                        flatInsetGroup {
+                            flatSwitchRow(
+                                title: "截图仅复制到剪贴板",
+                                description: "截图后直接写入剪贴板，不保存 PNG 文件到磁盘",
+                                isOn: $session.screenshotCopyOnly
+                            )
+
+                            flatDivider
+
+                            screenshotDirectoryRow
+                                .disabled(session.screenshotCopyOnly)
+                                .opacity(session.screenshotCopyOnly ? 0.45 : 1.0)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 372)
+        .frame(maxHeight: .infinity)
+        .background(MCTheme.cardSurface.onTapGesture {})
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(MCTheme.border)
+                .frame(width: 1)
+        }
+        .shadow(color: Color.black.opacity(0.36), radius: 18, x: -6, y: 0)
+    }
+
+    // MARK: - Shortcuts Cheat Sheet Modal
+
+    private var shortcutsCheatSheetModal: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("投屏窗口快捷键与手势速查")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    Text("按 Esc 或 ⌘/ 关闭 · 拖放 APK 可静默安装，普通文件推送至 Download")
+                        .font(.system(size: 11))
+                        .foregroundColor(MCTheme.textTertiary)
+                }
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showingShortcutsModal = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                .help("关闭 (Esc)")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Rectangle()
+                .fill(MCTheme.borderSubtle)
+                .frame(height: 1)
+
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 14) {
+                    drawerGroup(title: "导航与系统按键") {
+                        flatInsetGroup {
+                            shortcutRow("返回（Back）", keys: ["Cmd", "B"])
+                            flatDivider
+                            shortcutRow("主屏幕（Home）", keys: ["Cmd", "H"])
+                            flatDivider
+                            shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
+                            flatDivider
+                            shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
+                        }
+                    }
+
+                    drawerGroup(title: "工具栏与键鼠映射") {
+                        flatInsetGroup {
+                            shortcutRow("收起 / 唤出侧边工具栏", keys: ["Cmd", "T"])
+                            flatDivider
+                            shortcutRow("键鼠视角锁定 / 释放", keys: ["~"])
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                drawerGroup(title: "画面、截图与面板") {
+                    flatInsetGroup {
+                        shortcutRow("原画级截图", keys: ["Cmd", "Shift", "S"])
+                        flatDivider
+                        shortcutRow("旋转手机屏幕", keys: ["Cmd", "R"])
+                        flatDivider
+                        shortcutRow("展开手机通知栏", keys: ["Cmd", "N"])
+                        flatDivider
+                        shortcutRow("展开快捷设置", keys: ["Cmd", "Shift", "N"])
+                        flatDivider
+                        shortcutRow("收起下拉面板", keys: ["Cmd", "Shift", "C"])
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .padding(16)
+        }
+        .frame(width: 560)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(MCTheme.cardSurface)
+                .onTapGesture {}
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(MCTheme.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.45), radius: 24, y: 8)
+    }
+
+    // MARK: - Flat Inset List Building Blocks
+
+    private func drawerGroup<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(MCTheme.textTertiary)
+            content()
+        }
+    }
+
+    private func flatInsetGroup<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .background(
+            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                .fill(MCTheme.cardSubtle)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+        )
+    }
+
+    private var flatDivider: some View {
+        Rectangle()
+            .fill(MCTheme.borderSubtle)
+            .frame(height: 1)
     }
 
     private func labeledSegment<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -503,14 +1024,14 @@ public struct DashboardView: View {
         }
     }
 
-    private func insetToggleRow(title: String, description: String, isOn: Binding<Bool>) -> some View {
+    private func flatSwitchRow(title: String, description: String, isOn: Binding<Bool>) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(MCTheme.textPrimary)
                 Text(description)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundColor(MCTheme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -521,358 +1042,14 @@ public struct DashboardView: View {
                 .controlSize(.small)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .fill(MCTheme.cardSubtle)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-        )
+        .padding(.vertical, 9)
     }
 
-    // MARK: - Tab 2: Gaming KeyMap Presets
-
-    private var keyMapTab: some View {
-        VStack(spacing: 12) {
-            MCCard(padding: 16) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("选择游戏 / 应用映射预设")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Spacer()
-                        Button(action: openCustomKeyMapDirectory) {
-                            Label("打开配置目录 JSON", systemImage: "folder")
-                        }
-                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                        .help("打开 ~/Library/Application Support/MetalCast/keymap 目录添加或编辑 JSON 配置文件")
-                    }
-
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 210), spacing: 10)],
-                        spacing: 10
-                    ) {
-                        keyMapPresetTile(
-                            id: "none",
-                            title: "关闭映射",
-                            subtitle: "普通桌面鼠标与触控透传模式"
-                        )
-                        ForEach(keyMap.availablePresets) { preset in
-                            keyMapPresetTile(
-                                id: preset.id,
-                                title: preset.displayName,
-                                subtitle: keyMapDescription(for: preset.fileName)
-                            )
-                        }
-                    }
-                    .onChange(of: keyMap.selectedPresetId) { _ in
-                        session.updateActiveKeyMapProfile()
-                    }
-                }
-            }
-
-            MCCard(padding: 12, backgroundColor: MCTheme.cardSubtle, borderColor: MCTheme.borderSubtle) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 14) {
-                        keyMapTipLock
-                        keyMapTipJoystick
-                        keyMapTipRelease
-                        keyMapTipToolbar
-                        Spacer(minLength: 0)
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 16) {
-                            keyMapTipLock
-                            keyMapTipJoystick
-                            Spacer(minLength: 0)
-                        }
-                        HStack(spacing: 16) {
-                            keyMapTipRelease
-                            keyMapTipToolbar
-                            Spacer(minLength: 0)
-                        }
-                    }
-                }
-                .font(.system(size: 11.5))
-                .foregroundColor(MCTheme.textSecondary)
-            }
-        }
-    }
-
-    private var keyMapTipLock: some View {
-        HStack(spacing: 6) {
-            MCKeyCap("~")
-            Text("锁定 / 释放 3D 视角")
-                .lineLimit(1)
-        }
-        .fixedSize()
-    }
-
-    private var keyMapTipJoystick: some View {
-        HStack(spacing: 6) {
-            MCKeyCap("WASD")
-            Text("虚拟摇杆走位")
-                .lineLimit(1)
-        }
-        .fixedSize()
-    }
-
-    private var keyMapTipRelease: some View {
-        HStack(spacing: 6) {
-            MCKeyCap("M")
-            Text("/")
-                .foregroundColor(MCTheme.textTertiary)
-            MCKeyCap("Tab")
-            Text("地图与背包自动释放鼠标")
-                .lineLimit(1)
-        }
-        .fixedSize()
-    }
-
-    private var keyMapTipToolbar: some View {
-        HStack(spacing: 6) {
-            MCKeyCap("Cmd")
-            Text("+")
-                .foregroundColor(MCTheme.textTertiary)
-            MCKeyCap("T")
-            Text("隐藏或唤出工具栏")
-                .lineLimit(1)
-        }
-        .fixedSize()
-    }
-
-    private func keyMapPresetTile(id: String, title: String, subtitle: String) -> some View {
-        let isSelected = keyMap.selectedPresetId == id
-        return Button(action: {
-            keyMap.selectedPresetId = id
-        }) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(MCTheme.textPrimary)
-                        .lineLimit(1)
-                    Spacer()
-                    if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(MCTheme.accent)
-                    }
-                }
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(MCTheme.textSecondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
-            .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
-                    .fill(isSelected ? MCTheme.accentSoft : MCTheme.cardSubtle)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
-                    .strokeBorder(isSelected ? MCTheme.accentBorder : MCTheme.border, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Tab 3: System Capabilities
-
-    private var capabilitiesTab: some View {
-        VStack(spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                capabilityCard(
-                    icon: "keyboard",
-                    title: "macOS 原生输入法直通",
-                    description: "支持拼音候选词与全键盘按键透传，在投屏窗口直接用 Mac 输入法聊天或输入文本。"
-                )
-                capabilityCard(
-                    icon: "doc.on.clipboard",
-                    title: "双向剪贴板无感同步",
-                    description: "Mac 复制文本、验证码或链接后自动同步至手机剪贴板，手机端复制同样即时回传。"
-                )
-                capabilityCard(
-                    icon: "square.and.arrow.down.on.square",
-                    title: "拖拽安装 APK 与快捷推流",
-                    description: "将本地 APK 拖入投屏画面自动静默安装；拖入普通文件则快速推送至手机 Download 目录。"
-                )
-            }
-            .fixedSize(horizontal: false, vertical: true)
-
-            HStack(alignment: .top, spacing: 12) {
-                MCCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("音频、画面与设备进阶")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Spacer()
-                            Text("连接后生效 · 音量即时生效")
-                                .font(.system(size: 11))
-                                .foregroundColor(MCTheme.textTertiary)
-                        }
-
-                        audioVolumeRow
-                            .disabled(!session.isAudioEnabled)
-                            .opacity(session.isAudioEnabled ? 1.0 : 0.45)
-
-                        labeledSegment("音频来源") {
-                            MCSegmentedControl(
-                                options: MirrorAudioSource.allCases.map {
-                                    .init($0.title, value: $0)
-                                },
-                                selection: $session.audioSource
-                            )
-                        }
-                        .disabled(!session.isAudioEnabled)
-                        .opacity(session.isAudioEnabled ? 1.0 : 0.45)
-
-                        labeledSegment("采集方向锁定") {
-                            MCSegmentedControl(
-                                options: MirrorCaptureOrientation.allCases.map {
-                                    .init($0.title, value: $0)
-                                },
-                                selection: $session.captureOrientation
-                            )
-                        }
-
-                        insetToggleRow(
-                            title: "手机端保留发声",
-                            description: "Android 13+ 转发音频时保留手机扬声器同时播放",
-                            isOn: $session.audioDuplicate
-                        )
-                        .disabled(!session.isAudioEnabled || session.audioSource == .mic)
-                        .opacity((!session.isAudioEnabled || session.audioSource == .mic) ? 0.45 : 1.0)
-
-                        insetToggleRow(
-                            title: "关闭投屏时自动息屏",
-                            description: "结束投屏或关闭窗口时自动熄灭手机屏幕",
-                            isOn: $session.powerOffOnClose
-                        )
-                        .disabled(session.readOnlyMode)
-                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
-
-                        insetToggleRow(
-                            title: "显示触控点",
-                            description: "在手机画面上显示触控白点，便于演示或键位调试",
-                            isOn: $session.showTouches
-                        )
-                        .disabled(session.readOnlyMode)
-                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
-                .frame(maxWidth: .infinity)
-
-                MCCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("输入、剪贴板与截图偏好")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Spacer()
-                            Text("大部分支持实时生效")
-                                .font(.system(size: 11))
-                                .foregroundColor(MCTheme.textTertiary)
-                        }
-
-                        insetToggleRow(
-                            title: "双向剪贴板自动同步",
-                            description: "关闭后不再自动互通 Mac 与手机剪贴板内容",
-                            isOn: $session.clipboardSyncEnabled
-                        )
-                        .disabled(session.readOnlyMode)
-                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
-
-                        insetToggleRow(
-                            title: "只读投屏模式",
-                            description: "仅观看画面并禁用键鼠触控回传，防止误操作",
-                            isOn: $session.readOnlyMode
-                        )
-
-                        insetToggleRow(
-                            title: "反转滚轮方向",
-                            description: "切换投屏窗口内的垂直滚轮滚动方向，即时生效",
-                            isOn: $session.invertScroll
-                        )
-                        .disabled(session.readOnlyMode)
-                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
-
-                        labeledSegment("鼠标右键行为") {
-                            MCSegmentedControl(
-                                options: MirrorRightClickAction.allCases.map {
-                                    .init($0.title, value: $0)
-                                },
-                                selection: $session.rightClickAction
-                            )
-                        }
-                        .disabled(session.readOnlyMode)
-                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
-
-                        insetToggleRow(
-                            title: "截图仅复制到剪贴板",
-                            description: "截图后直接写入剪贴板，不保存 PNG 文件到磁盘",
-                            isOn: $session.screenshotCopyOnly
-                        )
-
-                        screenshotDirectoryRow
-                            .disabled(session.screenshotCopyOnly)
-                            .opacity(session.screenshotCopyOnly ? 0.45 : 1.0)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-
-            MCCard(padding: 16) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("常用快捷键")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Spacer()
-                        Text("投屏窗口热键")
-                            .font(.system(size: 11))
-                            .foregroundColor(MCTheme.textTertiary)
-                    }
-
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 24),
-                            GridItem(.flexible(), spacing: 24)
-                        ],
-                        spacing: 10
-                    ) {
-                        shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
-                        shortcutRow("原画级截图", keys: ["Cmd", "Shift", "S"])
-                        shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
-                        shortcutRow("键鼠视角锁定 / 释放", keys: ["~"])
-                        shortcutRow("旋转手机屏幕", keys: ["Cmd", "R"])
-                        shortcutRow("展开通知栏", keys: ["Cmd", "N"])
-                        shortcutRow("展开快捷设置", keys: ["Cmd", "Shift", "N"])
-                        shortcutRow("收起下拉面板", keys: ["Cmd", "Shift", "C"])
-                        shortcutRow("返回（Back）", keys: ["Cmd", "B"])
-                        shortcutRow("主屏幕（Home）", keys: ["Cmd", "H"])
-                        shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
-                    }
-                }
-            }
-        }
-    }
-
-    private var audioVolumeRow: some View {
+    private var flatAudioVolumeRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Mac 播放音量")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(MCTheme.textPrimary)
                 Spacer()
                 Text("\(Int(round(session.audioVolume * 100)))%")
@@ -891,25 +1068,17 @@ public struct DashboardView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .fill(MCTheme.cardSubtle)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-        )
+        .padding(.vertical, 9)
     }
 
     private var screenshotDirectoryRow: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("截图保存目录")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(MCTheme.textPrimary)
                 Text(session.screenshotDirectoryDisplayName)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundColor(MCTheme.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -930,54 +1099,29 @@ public struct DashboardView: View {
             .buttonStyle(MCButtonStyle(.secondary, compact: true))
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .fill(MCTheme.cardSubtle)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-        )
+        .padding(.vertical, 9)
     }
 
     private func shortcutRow(_ label: String, keys: [String]) -> some View {
         HStack {
             Text(label)
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundColor(MCTheme.textSecondary)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 ForEach(Array(keys.enumerated()), id: \.offset) { idx, key in
                     if idx > 0 {
                         Text("+")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10.5))
                             .foregroundColor(MCTheme.textTertiary)
                     }
                     MCKeyCap(key)
                 }
             }
         }
-    }
-
-    private func capabilityCard(icon: String, title: String, description: String) -> some View {
-        MCCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(MCTheme.accent)
-                Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(MCTheme.textPrimary)
-                Text(description)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(MCTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
     }
 
     // MARK: - Bottom Status Bar
@@ -1029,26 +1173,13 @@ public struct DashboardView: View {
 
     private var shortKeyMapName: String {
         guard let preset = keyMap.activePreset else { return "关闭" }
-        return preset.displayName.split(separator: "/").first.map {
-            String($0).trimmingCharacters(in: .whitespaces)
-        } ?? preset.displayName
+        return shortPresetTitle(preset.displayName)
     }
 
-    private func keyMapDescription(for fileName: String) -> String {
-        switch fileName.lowercased() {
-        case "gameforpeace.json":
-            return "WASD 摇杆、~ 锁定无边界视角、M 地图自动释放鼠标"
-        case "tiktok.json":
-            return "方向键上下切换短视频、热键快速点赞"
-        case "identityv.json":
-            return "多点触控与视角协同映射配置"
-        case "frag.json":
-            return "FPS 左键开火、右键开镜与走位预设"
-        case "test.json":
-            return "用于测试多点触控与拖拽轨迹的调试配置"
-        default:
-            return "用户自定义 JSON 按键映射配置文件"
-        }
+    private func shortPresetTitle(_ displayName: String) -> String {
+        displayName.split(separator: "/").first.map {
+            String($0).trimmingCharacters(in: .whitespaces)
+        } ?? displayName
     }
 
     private func openCustomKeyMapDirectory() {
@@ -1073,6 +1204,54 @@ public struct DashboardView: View {
         if panel.runModal() == .OK, let url = panel.url {
             session.screenshotDirectoryPath = url.path
         }
+    }
+}
+
+// MARK: - KeyMap Preset Pill
+
+private struct KeyMapPresetPill: View {
+    let title: String
+    let tooltip: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                .foregroundColor(isSelected ? MCTheme.textPrimary : MCTheme.textSecondary)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    ZStack {
+                        RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
+                            .fill(isSelected ? MCTheme.accentSoft : MCTheme.cardSubtle)
+                        if isHovered && isEnabled {
+                            RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
+                                .fill(MCTheme.hoverFill)
+                        }
+                    }
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
+                        .strokeBorder(
+                            isSelected
+                                ? MCTheme.accentBorder
+                                : ((isHovered && isEnabled) ? MCTheme.borderStrong : MCTheme.borderSubtle),
+                            lineWidth: 1
+                        )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(tooltip)
     }
 }
 
