@@ -16,7 +16,6 @@ public protocol DockToolbarDelegate: AnyObject {
     func toolbarDidClickVolumeUp()
     func toolbarDidClickVolumeDown()
     func toolbarDidClickPower()
-    func toolbarDidClickFullscreen()
     func toolbarDidTogglePosition()
     func toolbarDidClickHide()
 }
@@ -240,11 +239,11 @@ public final class DockToolbarView: NSVisualEffectView {
             self?.delegate?.toolbarDidClickScreenshot()
         }
 
-        let volUpBtn = createButton(systemName: "speaker.wave.3.fill", fallbackText: "+", tooltip: "音量 +") { [weak self] in
+        let volUpBtn = createButton(systemName: "speaker.plus.fill", fallbackText: "+", tooltip: "音量 +") { [weak self] in
             self?.delegate?.toolbarDidClickVolumeUp()
         }
 
-        let volDownBtn = createButton(systemName: "speaker.wave.1.fill", fallbackText: "-", tooltip: "音量 -") { [weak self] in
+        let volDownBtn = createButton(systemName: "speaker.minus.fill", fallbackText: "-", tooltip: "音量 -") { [weak self] in
             self?.delegate?.toolbarDidClickVolumeDown()
         }
 
@@ -278,10 +277,6 @@ public final class DockToolbarView: NSVisualEffectView {
         let sep2 = createSeparator()
 
         // Window & Layout Controls
-        let fullBtn = createButton(systemName: "arrow.up.left.and.arrow.down.right", fallbackText: "⤢", tooltip: "全屏模式切换") { [weak self] in
-            self?.delegate?.toolbarDidClickFullscreen()
-        }
-
         let posBtn = createButton(systemName: "dock.rectangle", fallbackText: "⇄", tooltip: position == .right ? "切换到窗口底部停靠" : "切换到窗口右侧停靠") { [weak self] in
             self?.delegate?.toolbarDidTogglePosition()
         }
@@ -295,7 +290,7 @@ public final class DockToolbarView: NSVisualEffectView {
             sep1,
             gameBtn, screenBtn, snapBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
             sep2,
-            fullBtn, posBtn, hideBtn
+            posBtn, hideBtn
         ]
 
         items.forEach { stackView.addArrangedSubview($0) }

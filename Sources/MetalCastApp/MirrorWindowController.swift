@@ -26,6 +26,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
     private var toolbarView: DockToolbarView!
+    private var windowControls: MirrorWindowControls!
 
     private var toolbarPosition: DockToolbarPosition = .right
     private var isToolbarHidden = false
@@ -36,6 +37,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private let rightToolbarWidth: CGFloat = 44
     private let bottomToolbarHeight: CGFloat = 40
+    private let windowCornerRadius: CGFloat = 10
     private static let sharedCIContext = CIContext()
 
     public var onClose: (() -> Void)?
@@ -51,18 +53,19 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         let initialWindowWidth = targetVideoWidth + rightToolbarWidth
         let initialWindowHeight = targetVideoHeight
 
-        let window = NSWindow(
+        let window = MirrorWindow(
             contentRect: NSRect(x: 120, y: 120, width: initialWindowWidth, height: initialWindowHeight),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            styleMask: [.closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
 
         window.title = "\(deviceName) - MetalCast"
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.isOpaque = false
+        window.hasShadow = true
         window.isReleasedWhenClosed = false
-        window.backgroundColor = NSColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1.0)
+        window.backgroundColor = .clear
 
         super.init(window: window)
         window.delegate = self
@@ -94,6 +97,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         containerView = NSView(frame: window.contentView?.bounds ?? .zero)
         containerView.wantsLayer = true
         containerView.layer?.backgroundColor = NSColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1.0).cgColor
+        containerView.layer?.cornerRadius = windowCornerRadius
+        containerView.layer?.cornerCurve = .continuous
+        containerView.layer?.masksToBounds = true
         window.contentView = containerView
 
         // 1. Mirror MTKView - Pure Phone Video Surface
@@ -117,8 +123,27 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(toolbarView)
 
+        windowControls = MirrorWindowControls(window: window, title: deviceName) { [weak self] in
+            guard let self else { return false }
+            let game = self.mtkView.gameInputController
+            return game.isGameModeActive && !game.isCursorTemporarilyReleased
+        }
+        windowControls.setWindowActive(window.isKeyWindow)
+        windowControls.translatesAutoresizingMaskIntoConstraints = false
+        containerView.addSubview(windowControls)
+        NSLayoutConstraint.activate([
+            windowControls.leadingAnchor.constraint(equalTo: mtkView.leadingAnchor),
+            windowControls.trailingAnchor.constraint(equalTo: mtkView.trailingAnchor),
+            windowControls.topAnchor.constraint(equalTo: mtkView.topAnchor),
+            windowControls.heightAnchor.constraint(equalToConstant: 42)
+        ])
+
         mtkView.gameInputController.onGameModeStateChanged = { [weak self] isActive in
             self?.toolbarView.setGameModeActive(isActive)
+            self?.windowControls?.refreshState()
+        }
+        mtkView.gameInputController.onPointerLockStateChanged = { [weak self] _ in
+            self?.windowControls?.refreshState()
         }
 
         // 3. Configure Active Game KeyMap Profile
@@ -249,6 +274,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             frame.origin.y -= delta / 2
         }
         window.setFrame(frame, display: true, animate: true)
+        window.invalidateShadow()
     }
 
     public func attachConnection(_ connection: ScrcpyConnection) {
@@ -298,6 +324,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 frame.size.height = targetVideoHeight + extraH
             }
             window.setFrame(frame, display: true, animate: true)
+            window.invalidateShadow()
         }
     }
 
@@ -368,7 +395,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         closeHandler?()
     }
 
+    public func windowDidBecomeKey(_ notification: Notification) {
+        windowControls?.setWindowActive(true)
+    }
+
     public func windowDidResignKey(_ notification: Notification) {
+        windowControls?.setWindowActive(false)
         if mtkView.gameInputController.isGameModeActive {
             mtkView.gameInputController.deactivateGameMode()
             toolbarView.setGameModeActive(false)
@@ -380,6 +412,28 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             mtkView.gameInputController.deactivateGameMode()
             toolbarView.setGameModeActive(false)
         }
+    }
+
+    public func windowWillEnterFullScreen(_ notification: Notification) {
+        containerView?.layer?.cornerRadius = 0
+        windowControls?.setFullScreen(true)
+    }
+
+    public func windowDidEnterFullScreen(_ notification: Notification) {
+        windowControls?.setFullScreen(true)
+    }
+
+    public func windowWillExitFullScreen(_ notification: Notification) {
+        containerView?.layer?.cornerRadius = windowCornerRadius
+    }
+
+    public func windowDidExitFullScreen(_ notification: Notification) {
+        windowControls?.setFullScreen(false)
+        window?.invalidateShadow()
+    }
+
+    public func windowDidResize(_ notification: Notification) {
+        window?.invalidateShadow()
     }
 
     // MARK: - DockToolbarDelegate
@@ -474,10 +528,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    public func toolbarDidClickFullscreen() {
-        window?.toggleFullScreen(nil)
-    }
-
     public func toolbarDidTogglePosition() {
         guard let window = self.window else { return }
 
@@ -500,6 +550,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
 
         window.setFrame(frame, display: true, animate: true)
+        window.invalidateShadow()
     }
 
     public func toolbarDidClickHide() {

@@ -37,7 +37,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         addSubview(hudView)
 
         NSLayoutConstraint.activate([
-            hudView.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            hudView.topAnchor.constraint(equalTo: topAnchor, constant: 42),
             hudView.centerXAnchor.constraint(equalTo: centerXAnchor),
             hudView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
             hudView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12)

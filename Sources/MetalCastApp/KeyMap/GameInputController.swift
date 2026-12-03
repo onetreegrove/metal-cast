@@ -11,6 +11,7 @@ public final class GameInputController: ObservableObject {
 
     public var onHUDMessage: ((String) -> Void)?
     public var onGameModeStateChanged: ((Bool) -> Void)?
+    public var onPointerLockStateChanged: ((Bool) -> Void)?
 
     private var profile: KeyMapProfile?
     private var modeGeneration: UInt64 = 0
@@ -192,6 +193,7 @@ public final class GameInputController: ObservableObject {
             CGAssociateMouseAndMouseCursorPosition(1) // true: Restore normal movement
             NSCursor.unhide()
         }
+        onPointerLockStateChanged?(lock)
     }
 
     private func toggleTemporaryPointerRelease() {
