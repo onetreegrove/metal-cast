@@ -22,6 +22,12 @@ public final class SessionManager: ObservableObject {
     @Published public var selectedCodec: String = "h264" // "h264" 或 "h265"
     @Published public var isAudioEnabled: Bool = true    // 低延迟音频转发开关
     @Published public var screenOffOnStart: Bool = false
+    @Published public var stayAwake: Bool = true
+    @Published public var alwaysOnTop: Bool = false {
+        didSet {
+            mirrorWindowController?.setAlwaysOnTop(alwaysOnTop)
+        }
+    }
 
     private var activeConnection: ScrcpyConnection?
     private var activeProcess: Process?
@@ -312,6 +318,7 @@ public final class SessionManager: ObservableObject {
                     audio: isAudioEnabled,
                     audioCodec: "raw",
                     videoCodec: selectedCodec,
+                    stayAwake: stayAwake,
                     scid: scid,
                     onLog: { log in
                         let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -343,6 +350,7 @@ public final class SessionManager: ObservableObject {
             self.activeProcess = proc
 
             let winController = MirrorWindowController(serial: device.serial, deviceName: device.model ?? "Android")
+            winController.setAlwaysOnTop(alwaysOnTop)
             self.mirrorWindowController = winController
 
             winController.onClose = { [weak self] in

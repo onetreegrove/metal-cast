@@ -30,6 +30,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private var toolbarPosition: DockToolbarPosition = .right
     private var isToolbarHidden = false
+    private var isAlwaysOnTop = false
     private var activeConstraints: [NSLayoutConstraint] = []
     private var keyMonitor: Any?
     private var appResignObserver: Any?
@@ -290,6 +291,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.setScreenOff(isOff)
     }
 
+    public func setAlwaysOnTop(_ enabled: Bool) {
+        isAlwaysOnTop = enabled
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        window.level = enabled ? .floating : .normal
+    }
+
     public func updateResolution(width: Int, height: Int) {
         guard width > 0, height > 0 else { return }
 
@@ -415,6 +422,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowWillEnterFullScreen(_ notification: Notification) {
+        window?.level = .normal
         containerView?.layer?.cornerRadius = 0
         windowControls?.setFullScreen(true)
     }
@@ -428,6 +436,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidExitFullScreen(_ notification: Notification) {
+        window?.level = isAlwaysOnTop ? .floating : .normal
         windowControls?.setFullScreen(false)
         window?.invalidateShadow()
     }

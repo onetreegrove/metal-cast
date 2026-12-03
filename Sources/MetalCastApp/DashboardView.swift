@@ -443,83 +443,51 @@ public struct DashboardView: View {
                         )
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(maxWidth: .infinity)
 
-            VStack(spacing: 12) {
-                MCCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("音频与设备行为")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Spacer()
-                            Text("投屏连接后自动应用")
-                                .font(.system(size: 11))
-                                .foregroundColor(MCTheme.textTertiary)
-                        }
-
-                        insetToggleRow(
-                            title: "低延迟音频转发",
-                            description: "将手机媒体与游戏音频通过 Mac 扬声器或耳机播放",
-                            isOn: $session.isAudioEnabled
-                        )
-
-                        insetToggleRow(
-                            title: "启动后自动熄灭手机屏幕",
-                            description: "保持电脑端持续渲染与触控操作，显著降低手机发热",
-                            isOn: $session.screenOffOnStart
-                        )
+            MCCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("音频与设备行为")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(MCTheme.textPrimary)
+                        Spacer()
+                        Text("连接后生效 · 置顶即时生效")
+                            .font(.system(size: 11))
+                            .foregroundColor(MCTheme.textTertiary)
                     }
+
+                    insetToggleRow(
+                        title: "低延迟音频转发",
+                        description: "将手机媒体与游戏音频通过 Mac 扬声器或耳机播放",
+                        isOn: $session.isAudioEnabled
+                    )
+
+                    insetToggleRow(
+                        title: "启动后自动熄灭手机屏幕",
+                        description: "保持电脑端持续渲染与触控操作，显著降低手机发热",
+                        isOn: $session.screenOffOnStart
+                    )
+
+                    insetToggleRow(
+                        title: "投屏窗口置顶显示",
+                        description: "让投屏画面悬浮在其他应用窗口上方，切换后即时生效",
+                        isOn: $session.alwaysOnTop
+                    )
+
+                    insetToggleRow(
+                        title: "保持手机屏幕常亮",
+                        description: "投屏期间阻止设备自动休眠锁屏，避免中断操作",
+                        isOn: $session.stayAwake
+                    )
                 }
-
-                MCCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("快捷操作与拖放")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Spacer()
-                            Text("投屏窗口常用热键")
-                                .font(.system(size: 11))
-                                .foregroundColor(MCTheme.textTertiary)
-                        }
-
-                        VStack(spacing: 8) {
-                            shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
-                            shortcutRow("原画截图至桌面", keys: ["Cmd", "Shift", "S"])
-                            shortcutRow("键鼠视角锁定", keys: ["~"])
-                            ViewThatFits(in: .horizontal) {
-                                HStack {
-                                    Text("拖拽 APK / 普通文件")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(MCTheme.textSecondary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                    Spacer(minLength: 8)
-                                    Text("静默安装或推送至 Download")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(MCTheme.textTertiary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                }
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("拖拽 APK / 普通文件")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(MCTheme.textSecondary)
-                                    Text("静默安装或推送至 Download")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(MCTheme.textTertiary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(maxWidth: .infinity)
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func labeledSegment<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -558,25 +526,6 @@ public struct DashboardView: View {
             RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
                 .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
         )
-    }
-
-    private func shortcutRow(_ label: String, keys: [String]) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 12))
-                .foregroundColor(MCTheme.textSecondary)
-            Spacer()
-            HStack(spacing: 4) {
-                ForEach(Array(keys.enumerated()), id: \.offset) { idx, key in
-                    if idx > 0 {
-                        Text("+")
-                            .font(.system(size: 11))
-                            .foregroundColor(MCTheme.textTertiary)
-                    }
-                    MCKeyCap(key)
-                }
-            }
-        }
     }
 
     // MARK: - Tab 2: Gaming KeyMap Presets
@@ -733,22 +682,74 @@ public struct DashboardView: View {
     // MARK: - Tab 3: System Capabilities
 
     private var capabilitiesTab: some View {
-        HStack(alignment: .top, spacing: 12) {
-            capabilityCard(
-                icon: "keyboard",
-                title: "macOS 原生输入法直通",
-                description: "支持拼音候选词与全键盘按键透传，在投屏窗口直接用 Mac 输入法聊天或输入文本。"
-            )
-            capabilityCard(
-                icon: "doc.on.clipboard",
-                title: "双向剪贴板无感同步",
-                description: "Mac 复制文本、验证码或链接后自动同步至手机剪贴板，手机端复制同样即时回传。"
-            )
-            capabilityCard(
-                icon: "square.and.arrow.down.on.square",
-                title: "拖拽安装 APK 与快捷推流",
-                description: "将本地 APK 拖入投屏画面自动静默安装；拖入普通文件则快速推送至手机 Download 目录。"
-            )
+        VStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                capabilityCard(
+                    icon: "keyboard",
+                    title: "macOS 原生输入法直通",
+                    description: "支持拼音候选词与全键盘按键透传，在投屏窗口直接用 Mac 输入法聊天或输入文本。"
+                )
+                capabilityCard(
+                    icon: "doc.on.clipboard",
+                    title: "双向剪贴板无感同步",
+                    description: "Mac 复制文本、验证码或链接后自动同步至手机剪贴板，手机端复制同样即时回传。"
+                )
+                capabilityCard(
+                    icon: "square.and.arrow.down.on.square",
+                    title: "拖拽安装 APK 与快捷推流",
+                    description: "将本地 APK 拖入投屏画面自动静默安装；拖入普通文件则快速推送至手机 Download 目录。"
+                )
+            }
+
+            MCCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("常用快捷键")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(MCTheme.textPrimary)
+                        Spacer()
+                        Text("投屏窗口热键")
+                            .font(.system(size: 11))
+                            .foregroundColor(MCTheme.textTertiary)
+                    }
+
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 24),
+                            GridItem(.flexible(), spacing: 24)
+                        ],
+                        spacing: 10
+                    ) {
+                        shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
+                        shortcutRow("原画截图至桌面", keys: ["Cmd", "Shift", "S"])
+                        shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
+                        shortcutRow("键鼠视角锁定 / 释放", keys: ["~"])
+                        shortcutRow("返回（Back）", keys: ["Cmd", "B"])
+                        shortcutRow("主屏幕（Home）", keys: ["Cmd", "H"])
+                        shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
+                    }
+                }
+            }
+        }
+    }
+
+    private func shortcutRow(_ label: String, keys: [String]) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundColor(MCTheme.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            HStack(spacing: 4) {
+                ForEach(Array(keys.enumerated()), id: \.offset) { idx, key in
+                    if idx > 0 {
+                        Text("+")
+                            .font(.system(size: 11))
+                            .foregroundColor(MCTheme.textTertiary)
+                    }
+                    MCKeyCap(key)
+                }
+            }
         }
     }
 

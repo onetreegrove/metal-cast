@@ -359,6 +359,7 @@ public actor ADBManager {
         audio: Bool = true,
         audioCodec: String = "raw",
         videoCodec: String = "h264",
+        stayAwake: Bool = true,
         scid: UInt32? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) throws -> Process {
@@ -372,7 +373,7 @@ public actor ADBManager {
             "video_codec=\(videoCodec)",
             "audio=\(audio)",
             "control=\(control)",
-            "stay_awake=true",
+            "stay_awake=\(stayAwake)",
             "log_level=info"
         ]
 
