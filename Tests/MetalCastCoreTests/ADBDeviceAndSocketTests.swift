@@ -183,4 +183,36 @@ struct ADBDeviceAndSocketTests {
         #expect(results.count == 5)
         #expect(results.allSatisfy { $0.0 == 1 && $0.1 == true })
     }
+
+    @Test("Multi-MB streaming read compacts readBuffer without unbounded memory growth")
+    func multiMegabyteStreamingCompactsReadBuffer() async throws {
+        let totalChunks = 128
+        let chunkSize = 65_544 // slightly misaligned relative to 65,536 receive size (~8 MB total)
+
+        let server = try await MockADBTCPServer { conn in
+            Task {
+                defer { conn.close() }
+                let block = Data(repeating: 0x5A, count: chunkSize)
+                for _ in 0..<totalChunks {
+                    try await conn.send(block)
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: server.port)
+        let conn = ADBSocketConnection(endpoint: endpoint)
+        defer { conn.close() }
+        try await conn.connect()
+
+        var totalBytesRead = 0
+        for _ in 0..<totalChunks {
+            let data = try await conn.readExact(chunkSize, timeout: 10.0, stage: "stream")
+            #expect(data.count == chunkSize)
+            totalBytesRead += data.count
+        }
+
+        #expect(totalBytesRead == totalChunks * chunkSize)
+        #expect(conn.debugBufferedStorageCountForTesting() <= 512 * 1024)
+    }
 }

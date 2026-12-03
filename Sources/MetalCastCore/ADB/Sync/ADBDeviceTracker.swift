@@ -17,9 +17,11 @@ public actor ADBDeviceTracker {
     private var latestDevices: [ADBDevice] = []
     private var hasConnectedSnapshot = false
     private var trackTask: Task<Void, Never>?
+    private var loopToken = UUID()
     private var activeConnection: ADBSocketConnection?
     private var continuations: [UUID: AsyncStream<ADBDeviceTrackingEvent>.Continuation] = [:]
     private var initialWaiters: [UUID: CheckedContinuation<(generation: UInt64, devices: [ADBDevice]), Error>] = [:]
+    private var initialWaiterTimeouts: [UUID: Task<Void, Never>] = [:]
 
     public init(
         endpoint: ADBServerEndpoint,
@@ -77,12 +79,15 @@ public actor ADBDeviceTracker {
 
     public func start() {
         guard trackTask == nil else { return }
+        let token = UUID()
+        loopToken = token
         trackTask = Task { [weak self] in
-            await self?.runLoop()
+            await self?.runLoop(token: token)
         }
     }
 
     public func stop() {
+        loopToken = UUID()
         trackTask?.cancel()
         trackTask = nil
         activeConnection?.close()
@@ -96,6 +101,7 @@ public actor ADBDeviceTracker {
     public func waitForInitialSnapshot(
         timeout: TimeInterval = ADBSocketConnection.defaultHandshakeTimeout
     ) async throws -> (generation: UInt64, devices: [ADBDevice]) {
+        try Task.checkCancellation()
         if hasConnectedSnapshot {
             return (serverGeneration, latestDevices)
         }
@@ -104,13 +110,17 @@ public actor ADBDeviceTracker {
         let waiterId = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 if hasConnectedSnapshot {
                     continuation.resume(returning: (serverGeneration, latestDevices))
                     return
                 }
                 initialWaiters[waiterId] = continuation
 
-                Task { [weak self] in
+                let timeoutTask = Task { [weak self] in
                     let ns = UInt64(max(0.05, timeout) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: ns)
                     await self?.failInitialWaiter(
@@ -118,6 +128,7 @@ public actor ADBDeviceTracker {
                         error: ADBFileError.protocolError(stage: "track-devices", detail: "等待设备跟踪初始化超时")
                     )
                 }
+                initialWaiterTimeouts[waiterId] = timeoutTask
             }
         } onCancel: {
             Task { [weak self] in
@@ -131,12 +142,17 @@ public actor ADBDeviceTracker {
         guard !initialWaiters.isEmpty else { return }
         let waiters = Array(initialWaiters.values)
         initialWaiters.removeAll()
+        for timeoutTask in initialWaiterTimeouts.values {
+            timeoutTask.cancel()
+        }
+        initialWaiterTimeouts.removeAll()
         for waiter in waiters {
             waiter.resume(returning: (generation, devices))
         }
     }
 
     private func failInitialWaiter(id: UUID, error: Error) {
+        initialWaiterTimeouts.removeValue(forKey: id)?.cancel()
         if let waiter = initialWaiters.removeValue(forKey: id) {
             waiter.resume(throwing: error)
         }
@@ -146,6 +162,10 @@ public actor ADBDeviceTracker {
         guard !initialWaiters.isEmpty else { return }
         let waiters = Array(initialWaiters.values)
         initialWaiters.removeAll()
+        for timeoutTask in initialWaiterTimeouts.values {
+            timeoutTask.cancel()
+        }
+        initialWaiterTimeouts.removeAll()
         for waiter in waiters {
             waiter.resume(throwing: error)
         }
@@ -177,15 +197,21 @@ public actor ADBDeviceTracker {
         }
     }
 
-    private func runLoop() async {
-        while !Task.isCancelled {
+    private func runLoop(token: UUID) async {
+        while !Task.isCancelled && self.loopToken == token {
             var connectedGeneration: UInt64?
+            var currentConn: ADBSocketConnection?
             do {
                 let (conn, _) = try await ADBSocketConnection.connectWithAutoStart(
                     endpoint: endpoint,
                     starter: starter,
                     timeout: handshakeTimeout
                 )
+                guard !Task.isCancelled && self.loopToken == token else {
+                    conn.close()
+                    return
+                }
+                currentConn = conn
                 activeConnection = conn
 
                 // Every fresh track connection establishes a new generation.
@@ -204,16 +230,23 @@ public actor ADBDeviceTracker {
                     try await readTrackLongLoop(connection: conn, generation: gen)
                 case .fail:
                     conn.close()
-                    activeConnection = nil
+                    if activeConnection === conn {
+                        activeConnection = nil
+                    }
                     try await runFallbackTrackLoop(generation: gen)
                 }
             } catch is CancellationError {
-                activeConnection?.close()
-                activeConnection = nil
+                currentConn?.close()
+                if let currentConn, activeConnection === currentConn {
+                    activeConnection = nil
+                }
                 return
             } catch {
-                activeConnection?.close()
-                activeConnection = nil
+                currentConn?.close()
+                if let currentConn, activeConnection === currentConn {
+                    activeConnection = nil
+                }
+                guard self.loopToken == token else { return }
                 latestDevices = []
                 let hadSnapshot = hasConnectedSnapshot
                 hasConnectedSnapshot = false
@@ -227,7 +260,7 @@ public actor ADBDeviceTracker {
                 }
             }
 
-            if Task.isCancelled { return }
+            if Task.isCancelled || self.loopToken != token { return }
             try? await Task.sleep(nanoseconds: reconnectDelayNanoseconds)
         }
     }

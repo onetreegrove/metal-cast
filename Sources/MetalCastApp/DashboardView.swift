@@ -306,9 +306,11 @@ public struct DashboardView: View {
                 .help("自动开启 tcpip 5555 并连入无线，之后可安全拔下 USB 线")
             }
 
+            let isThisDeviceMirroring = session.isRunning && session.mirroringSerial == device.serial
+            let isOtherDeviceMirroring = session.isRunning && !isThisDeviceMirroring
             Button(action: {
                 Task {
-                    if session.isRunning {
+                    if isThisDeviceMirroring {
                         session.stopMirroring()
                     } else {
                         await session.startMirroring()
@@ -316,14 +318,14 @@ public struct DashboardView: View {
                 }
             }) {
                 Label(
-                    session.isRunning ? "停止投屏" : "开启原生投屏",
-                    systemImage: session.isRunning ? "stop.fill" : "play.fill"
+                    isThisDeviceMirroring ? "停止投屏" : "开启原生投屏",
+                    systemImage: isThisDeviceMirroring ? "stop.fill" : "play.fill"
                 )
                 .lineLimit(1)
             }
-            .buttonStyle(MCButtonStyle(session.isRunning ? .destructive : .primary))
+            .buttonStyle(MCButtonStyle(isThisDeviceMirroring ? .destructive : .primary))
             .fixedSize()
-            .disabled(device.state != .device && !session.isRunning)
+            .disabled((device.state != .device && !isThisDeviceMirroring) || isOtherDeviceMirroring)
         }
     }
 

@@ -99,6 +99,15 @@ public enum ADBPathUtils {
         }
     }
 
+    /// Validates a local destination filename (for downloads to macOS) against path traversal and NUL/length limits.
+    public static func validateLocalFileName(_ name: String) throws {
+        let bytes = Data(name.utf8)
+        _ = try validateComponent(bytes)
+        guard bytes.count <= maxFileNameUTF8Bytes else {
+            throw ADBFileError.invalidFileName("文件名超过 255 UTF-8 字节上限（当前 \(bytes.count) 字节）")
+        }
+    }
+
     /// ASCII case-insensitive check for `Android/data` and `Android/obb` (Plan §3.2).
     public static func isRestrictedComponents(_ components: [Data]) -> Bool {
         guard components.count >= 2 else { return false }

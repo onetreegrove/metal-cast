@@ -37,6 +37,7 @@ public final class KeyMapManager: ObservableObject {
     }
 
     public func refreshPresets() {
+        profileCache.removeAll()
         var presets: [KeyMapPreset] = []
         var seenFileNames = Set<String>()
 
@@ -119,6 +120,7 @@ public final class KeyMapManager: ObservableObject {
 
         // 3. Development local path
         let sourceRelative = URL(fileURLWithPath: #file)
+            .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()

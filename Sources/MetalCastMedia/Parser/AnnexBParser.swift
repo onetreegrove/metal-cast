@@ -7,54 +7,175 @@ public enum VideoCodec: String, Sendable {
 }
 
 public final class AnnexBParser: @unchecked Sendable {
-    public var codec: VideoCodec = .h264
+    private let lock = NSLock()
+    private var _codec: VideoCodec
+    public var codec: VideoCodec {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _codec
+        }
+        set {
+            lock.lock()
+            _codec = newValue
+            lock.unlock()
+        }
+    }
 
     private var buffer = Data()
+    private var readOffset = 0
     private var vps: Data? // For H.265 (HEVC)
     private var sps: Data?
     private var pps: Data?
+    private var paramSetsDirty = false
 
-    public var onFormatDescription: ((CMVideoFormatDescription) -> Void)?
-    public var onSampleBuffer: ((CMSampleBuffer) -> Void)?
+    private var _onFormatDescription: (@Sendable (CMVideoFormatDescription) -> Void)?
+    public var onFormatDescription: (@Sendable (CMVideoFormatDescription) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onFormatDescription
+        }
+        set {
+            lock.lock()
+            _onFormatDescription = newValue
+            lock.unlock()
+        }
+    }
+
+    private var _onSampleBuffer: (@Sendable (CMSampleBuffer) -> Void)?
+    public var onSampleBuffer: (@Sendable (CMSampleBuffer) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onSampleBuffer
+        }
+        set {
+            lock.lock()
+            _onSampleBuffer = newValue
+            lock.unlock()
+        }
+    }
 
     private var currentFormatDesc: CMVideoFormatDescription?
 
     public init(codec: VideoCodec = .h264) {
-        self.codec = codec
+        self._codec = codec
     }
 
-    /// Consumes raw chunk from H.264/H.265 video socket
+    /// Consumes a complete framed Annex-B packet (one video frame / config unit from ScrcpyConnection),
+    /// emitting all NAL units including the final NALU immediately without 1-frame buffering delay.
+    public func parsePacket(_ packet: Data) {
+        guard !packet.isEmpty else { return }
+
+        var pendingFormatDescs: [CMVideoFormatDescription] = []
+        var pendingSamples: [CMSampleBuffer] = []
+
+        lock.lock()
+        var cursor = 0
+        while let (startCodeLen, startIndex) = findStartCode(in: packet, offset: cursor) {
+            let nalStart = startIndex + startCodeLen
+            let nalEnd: Int
+            if let (_, nextIndex) = findStartCode(in: packet, offset: nalStart) {
+                nalEnd = nextIndex
+                cursor = nextIndex
+            } else {
+                nalEnd = packet.count
+                cursor = packet.count
+            }
+
+            if nalEnd > nalStart {
+                let absStart = packet.startIndex + nalStart
+                let absEnd = packet.startIndex + nalEnd
+                let nalData = packet[absStart..<absEnd]
+                processNALULocked(
+                    Data(nalData),
+                    formatDescs: &pendingFormatDescs,
+                    samples: &pendingSamples
+                )
+            }
+        }
+        flushPendingFormatDescriptionLocked(into: &pendingFormatDescs)
+
+        let formatCallback = _onFormatDescription
+        let sampleCallback = _onSampleBuffer
+        lock.unlock()
+
+        for desc in pendingFormatDescs {
+            formatCallback?(desc)
+        }
+        for sample in pendingSamples {
+            sampleCallback?(sample)
+        }
+    }
+
+    /// Consumes raw streaming chunk from H.264/H.265 video stream
     public func parse(chunk: Data) {
+        var pendingFormatDescs: [CMVideoFormatDescription] = []
+        var pendingSamples: [CMSampleBuffer] = []
+
+        lock.lock()
         buffer.append(chunk)
 
         while true {
-            guard let (startCodeLen, startIndex) = findStartCode(in: buffer, offset: 0) else {
+            guard let (startCodeLen, startIndex) = findStartCode(in: buffer, offset: readOffset) else {
                 // If buffer is large without any start code, discard garbage to avoid memory leak
                 // Keep last 3 bytes in case a 4-byte start code was split across chunks
-                if buffer.count > 4 * 1024 * 1024 {
+                if buffer.count - readOffset > 4 * 1024 * 1024 {
                     let tail = buffer.suffix(3)
                     buffer.removeAll(keepingCapacity: true)
                     buffer.append(tail)
+                    readOffset = 0
                 }
                 break
             }
 
-            // If there was junk data preceding the first start code, trim it
-            if startIndex > 0 {
-                buffer.removeSubrange(0..<startIndex)
-                continue
+            // Advance past junk data preceding the first start code
+            if startIndex > readOffset {
+                readOffset = startIndex
             }
 
             // Find next start code to delineate the NAL unit
-            guard let (_, nextIndex) = findStartCode(in: buffer, offset: startCodeLen) else {
+            guard let (_, nextIndex) = findStartCode(in: buffer, offset: readOffset + startCodeLen) else {
                 // Incomplete NALU, wait for more data
                 break
             }
 
-            let nalData = buffer.subdata(in: startCodeLen..<nextIndex)
-            processNALU(nalData)
+            let absStart = buffer.startIndex + readOffset + startCodeLen
+            let absEnd = buffer.startIndex + nextIndex
+            let nalData = Data(buffer[absStart..<absEnd])
+            processNALULocked(
+                nalData,
+                formatDescs: &pendingFormatDescs,
+                samples: &pendingSamples
+            )
 
-            buffer.removeSubrange(0..<nextIndex)
+            readOffset = nextIndex
+        }
+
+        if readOffset == buffer.count {
+            if buffer.count > 512 * 1024 {
+                buffer = Data()
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+            readOffset = 0
+        } else if readOffset >= 256 * 1024 && readOffset * 2 >= buffer.count {
+            buffer = Data(buffer[(buffer.startIndex + readOffset)...])
+            readOffset = 0
+        }
+
+        flushPendingFormatDescriptionLocked(into: &pendingFormatDescs)
+
+        let formatCallback = _onFormatDescription
+        let sampleCallback = _onSampleBuffer
+        lock.unlock()
+
+        for desc in pendingFormatDescs {
+            formatCallback?(desc)
+        }
+        for sample in pendingSamples {
+            sampleCallback?(sample)
         }
     }
 
@@ -80,22 +201,40 @@ public final class AnnexBParser: @unchecked Sendable {
         }
     }
 
-    private func processNALU(_ nalu: Data) {
+    private func flushPendingFormatDescriptionLocked(into formatDescs: inout [CMVideoFormatDescription]) {
+        guard paramSetsDirty || currentFormatDesc == nil else { return }
+        if let desc = tryBuildFormatDescriptionLocked() {
+            formatDescs.append(desc)
+        }
+    }
+
+    private func processNALULocked(
+        _ nalu: Data,
+        formatDescs: inout [CMVideoFormatDescription],
+        samples: inout [CMSampleBuffer]
+    ) {
         guard !nalu.isEmpty else { return }
 
-        switch codec {
+        switch _codec {
         case .h264:
             let nalType = nalu[0] & 0x1F
             switch nalType {
             case 7: // SPS
-                sps = nalu
-                tryBuildFormatDescription()
+                if sps != nalu {
+                    sps = nalu
+                    paramSetsDirty = true
+                }
             case 8: // PPS
-                pps = nalu
-                tryBuildFormatDescription()
+                if pps != nalu {
+                    pps = nalu
+                    paramSetsDirty = true
+                }
             case 1, 5: // Non-IDR (1) or IDR (5) Slice
+                flushPendingFormatDescriptionLocked(into: &formatDescs)
                 guard let formatDesc = currentFormatDesc else { return }
-                createSampleBuffer(from: nalu, formatDesc: formatDesc)
+                if let sample = createSampleBuffer(from: nalu, formatDesc: formatDesc) {
+                    samples.append(sample)
+                }
             default:
                 break
             }
@@ -104,27 +243,37 @@ public final class AnnexBParser: @unchecked Sendable {
             let nalType = (nalu[0] >> 1) & 0x3F
             switch nalType {
             case 32: // VPS (Video Parameter Set)
-                vps = nalu
-                tryBuildFormatDescription()
+                if vps != nalu {
+                    vps = nalu
+                    paramSetsDirty = true
+                }
             case 33: // SPS
-                sps = nalu
-                tryBuildFormatDescription()
+                if sps != nalu {
+                    sps = nalu
+                    paramSetsDirty = true
+                }
             case 34: // PPS
-                pps = nalu
-                tryBuildFormatDescription()
+                if pps != nalu {
+                    pps = nalu
+                    paramSetsDirty = true
+                }
             case 0...31: // VCL Slices (IDR, CRA, Non-IDR)
+                flushPendingFormatDescriptionLocked(into: &formatDescs)
                 guard let formatDesc = currentFormatDesc else { return }
-                createSampleBuffer(from: nalu, formatDesc: formatDesc)
+                if let sample = createSampleBuffer(from: nalu, formatDesc: formatDesc) {
+                    samples.append(sample)
+                }
             default:
                 break
             }
         }
     }
 
-    private func tryBuildFormatDescription() {
-        switch codec {
+    private func tryBuildFormatDescriptionLocked() -> CMVideoFormatDescription? {
+        switch _codec {
         case .h264:
-            guard let sps = sps, let pps = pps else { return }
+            guard let sps = sps, let pps = pps else { return nil }
+            var created: CMVideoFormatDescription?
             sps.withUnsafeBytes { spsPtr in
                 pps.withUnsafeBytes { ppsPtr in
                     guard let spsBase = spsPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
@@ -144,14 +293,22 @@ public final class AnnexBParser: @unchecked Sendable {
                     )
 
                     if status == noErr, let desc = newFormatDesc {
+                        if let existing = self.currentFormatDesc,
+                           CMFormatDescriptionEqual(existing, otherFormatDescription: desc) {
+                            self.paramSetsDirty = false
+                            return
+                        }
                         self.currentFormatDesc = desc
-                        self.onFormatDescription?(desc)
+                        self.paramSetsDirty = false
+                        created = desc
                     }
                 }
             }
+            return created
 
         case .h265:
-            guard let vps = vps, let sps = sps, let pps = pps else { return }
+            guard let vps = vps, let sps = sps, let pps = pps else { return nil }
+            var created: CMVideoFormatDescription?
             vps.withUnsafeBytes { vpsPtr in
                 sps.withUnsafeBytes { spsPtr in
                     pps.withUnsafeBytes { ppsPtr in
@@ -174,18 +331,25 @@ public final class AnnexBParser: @unchecked Sendable {
                         )
 
                         if status == noErr, let desc = newFormatDesc {
+                            if let existing = self.currentFormatDesc,
+                               CMFormatDescriptionEqual(existing, otherFormatDescription: desc) {
+                                self.paramSetsDirty = false
+                                return
+                            }
                             self.currentFormatDesc = desc
-                            self.onFormatDescription?(desc)
+                            self.paramSetsDirty = false
+                            created = desc
                         } else {
                             print("❌ [AnnexBParser] 构建 HEVC 格式描述失败: \(status)")
                         }
                     }
                 }
             }
+            return created
         }
     }
 
-    private func createSampleBuffer(from nalu: Data, formatDesc: CMVideoFormatDescription) {
+    private func createSampleBuffer(from nalu: Data, formatDesc: CMVideoFormatDescription) -> CMSampleBuffer? {
         // Direct zero-copy allocation into CMBlockBuffer (4-byte length prefix + raw NALU payload)
         let totalLength = 4 + nalu.count
         var blockBuffer: CMBlockBuffer?
@@ -201,7 +365,7 @@ public final class AnnexBParser: @unchecked Sendable {
             blockBufferOut: &blockBuffer
         )
 
-        guard status == kCMBlockBufferNoErr, let block = blockBuffer else { return }
+        guard status == kCMBlockBufferNoErr, let block = blockBuffer else { return nil }
 
         var lengthPrefix = UInt32(nalu.count).bigEndian
         CMBlockBufferReplaceDataBytes(
@@ -248,8 +412,6 @@ public final class AnnexBParser: @unchecked Sendable {
             sampleBufferOut: &sampleBuffer
         )
 
-        if let sample = sampleBuffer {
-            onSampleBuffer?(sample)
-        }
+        return sampleBuffer
     }
 }

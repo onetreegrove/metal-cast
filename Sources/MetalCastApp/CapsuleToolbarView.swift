@@ -27,6 +27,7 @@ public final class DockToolbarView: NSVisualEffectView {
 
     private var isScreenOff = false
     private var isAudioMuted = false
+    private var isAudioEnabled = true
     private var isGameModeActive = false
     private var moonButton: ToolBarButton?
     private var audioMuteButton: ToolBarButton?
@@ -40,6 +41,15 @@ public final class DockToolbarView: NSVisualEffectView {
     public func setGameModeActive(_ isActive: Bool) {
         self.isGameModeActive = isActive
         self.gameButton?.activeTone = isActive ? .green : .none
+    }
+
+    public func setAudioEnabled(_ enabled: Bool) {
+        self.isAudioEnabled = enabled
+        self.audioMuteButton?.isEnabled = enabled
+        self.audioMuteButton?.alphaValue = enabled ? 1.0 : 0.45
+        self.audioMuteButton?.toolTip = enabled
+            ? (isAudioMuted ? "取消静音 (Mac 音频播放)" : "静音 (关闭 Mac 音频播放)")
+            : "当前投屏会话未开启音频转发"
     }
 
     public func setScreenOff(_ isOff: Bool) {
@@ -127,6 +137,7 @@ public final class DockToolbarView: NSVisualEffectView {
 
         switch position {
         case .right:
+            scrollView.hasHorizontalScroller = false
             stackView.orientation = .vertical
             stackView.alignment = .centerX
             stackView.edgeInsets = NSEdgeInsets(top: 10, left: 6, bottom: 10, right: 6)
@@ -158,6 +169,7 @@ public final class DockToolbarView: NSVisualEffectView {
             ]
 
         case .bottom:
+            scrollView.hasHorizontalScroller = true
             stackView.orientation = .horizontal
             stackView.alignment = .centerY
             stackView.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
@@ -252,6 +264,11 @@ public final class DockToolbarView: NSVisualEffectView {
             self.audioMuteButton?.toolTip = self.isAudioMuted ? "取消静音 (Mac 音频播放)" : "静音 (关闭 Mac 音频播放)"
         }
         muteBtn.activeTone = isAudioMuted ? .danger : .none
+        muteBtn.isEnabled = isAudioEnabled
+        muteBtn.alphaValue = isAudioEnabled ? 1.0 : 0.45
+        if !isAudioEnabled {
+            muteBtn.toolTip = "当前投屏会话未开启音频转发"
+        }
         self.audioMuteButton = muteBtn
 
         let powerBtn = createButton(systemName: "power", fallbackText: "⏻", tooltip: "电源 / 锁屏键") { [weak self] in
@@ -380,7 +397,7 @@ private final class ToolBarButton: NSButton {
         if let existing = trackingArea {
             removeTrackingArea(existing)
         }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area)
         self.trackingArea = area
     }

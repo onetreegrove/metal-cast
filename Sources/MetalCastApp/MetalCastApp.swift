@@ -35,6 +35,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isCompletingTermination else { return .terminateNow }
 
         if !FileManagerWindowCoordinator.shared.hasActiveWork {
+            if SessionManager.shared.isRunning {
+                isCompletingTermination = true
+                Task { @MainActor in
+                    await SessionManager.shared.stopMirroringAndAwaitCleanup(timeout: 2.0)
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+                return .terminateLater
+            }
             SessionManager.shared.stopMirroring()
             return .terminateNow
         }
@@ -52,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         isCompletingTermination = true
         Task { @MainActor in
-            SessionManager.shared.stopMirroring()
+            await SessionManager.shared.stopMirroringAndAwaitCleanup(timeout: 2.0)
             await ADBFileService.shared.prepareForAppTermination(timeout: 5.0)
             NSApp.reply(toApplicationShouldTerminate: true)
         }

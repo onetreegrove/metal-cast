@@ -14,11 +14,21 @@ public struct DiscoveredWirelessDevice: Identifiable, Hashable, Sendable {
     }
 
     public var ip: String {
-        address.components(separatedBy: ":").first ?? address
+        if let lastColon = address.lastIndex(of: ":") {
+            let rawHost = String(address[..<lastColon])
+            if rawHost.hasPrefix("[") && rawHost.hasSuffix("]") && rawHost.count >= 2 {
+                return String(rawHost.dropFirst().dropLast())
+            }
+            return rawHost
+        }
+        return address
     }
 
     public var port: Int {
-        Int(address.components(separatedBy: ":").last ?? "5555") ?? 5555
+        if let lastColon = address.lastIndex(of: ":") {
+            return Int(address[address.index(after: lastColon)...]) ?? 5555
+        }
+        return 5555
     }
 
     public var isPairing: Bool {

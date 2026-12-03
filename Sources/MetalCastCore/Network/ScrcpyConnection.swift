@@ -20,10 +20,13 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     private var incomingConnections: [NWConnection] = []
     private var videoBuffer = Data()
+    private var videoReadOffset = 0
     private var audioBuffer = Data()
+    private var audioReadOffset = 0
     private var controlBuffer = Data()
     private var isHeaderReceived = false
     private var isAudioHeaderReceived = false
+    private var isAudioDisabledByDevice = false
     private var hasDisconnected = false
 
     public init(port: UInt16 = 27183, audioEnabled: Bool = true) {
@@ -31,7 +34,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
         self.audioEnabled = audioEnabled
     }
 
-    /// Starts listening for incoming connections from scrcpy-server
+    /// Starts listening for incoming connections from scrcpy-server and awaits listener readiness.
     public func startListening() async throws {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
@@ -47,19 +50,46 @@ public final class ScrcpyConnection: @unchecked Sendable {
             self?.handleIncomingConnection(connection)
         }
 
-        newListener.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            switch state {
-            case .ready:
-                print("[ScrcpyConnection] 正在端口 \(nwPort) 监听连接 (Audio: \(self.audioEnabled ? "开启" : "关闭"))")
-            case .failed(let error):
-                print("[ScrcpyConnection] 监听器失败: \(error)")
-            default:
-                break
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            final class ListenerResumeBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var didResume = false
+                func claim() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !didResume else { return false }
+                    didResume = true
+                    return true
+                }
             }
-        }
+            let resumeBox = ListenerResumeBox()
 
-        newListener.start(queue: queue)
+            @Sendable func finish(_ result: Result<Void, Error>) {
+                guard resumeBox.claim() else { return }
+                continuation.resume(with: result)
+            }
+
+            newListener.stateUpdateHandler = { [weak self] state in
+                guard let self = self else {
+                    finish(.failure(CancellationError()))
+                    return
+                }
+                switch state {
+                case .ready:
+                    print("[ScrcpyConnection] 正在端口 \(nwPort) 监听连接 (Audio: \(self.audioEnabled ? "开启" : "关闭"))")
+                    finish(.success(()))
+                case .failed(let error):
+                    print("[ScrcpyConnection] 监听器失败: \(error)")
+                    finish(.failure(error))
+                case .cancelled:
+                    finish(.failure(CancellationError()))
+                default:
+                    break
+                }
+            }
+
+            newListener.start(queue: queue)
+        }
     }
 
     private func handleIncomingConnection(_ connection: NWConnection) {
@@ -101,32 +131,48 @@ public final class ScrcpyConnection: @unchecked Sendable {
         }
     }
 
+    private static func compactBufferIfNeeded(_ buffer: inout Data, offset: inout Int) {
+        if offset == buffer.count {
+            if buffer.count > 512 * 1024 {
+                buffer = Data()
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+            offset = 0
+        } else if offset >= 256 * 1024 && offset * 2 >= buffer.count {
+            buffer = Data(buffer[(buffer.startIndex + offset)...])
+            offset = 0
+        }
+    }
+
     private func parseVideoBuffer() {
         // 1. Initial 80-byte header: 64B DeviceName + 4B CodecID + 4B Flags + 4B Width + 4B Height
         if !isHeaderReceived {
-            guard videoBuffer.count >= 80 else { return }
+            guard videoBuffer.count - videoReadOffset >= 80 else { return }
 
-            let nameData = videoBuffer.subdata(in: 0..<64)
+            let base = videoBuffer.startIndex + videoReadOffset
+            let nameData = videoBuffer[base..<(base + 64)]
             let deviceName = String(data: nameData, encoding: .utf8)?
                 .trimmingCharacters(in: CharacterSet(["\0", " "])) ?? "Android Device"
 
-            let codecData = videoBuffer.subdata(in: 64..<68)
+            let codecData = videoBuffer[(base + 64)..<(base + 68)]
             let codecStr = String(data: codecData, encoding: .ascii)?.trimmingCharacters(in: CharacterSet(["\0", " "])) ?? "h264"
 
-            let width = Int(videoBuffer.subdata(in: 72..<76).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
-            let height = Int(videoBuffer.subdata(in: 76..<80).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+            let width = Int(Data(videoBuffer[(base + 72)..<(base + 76)]).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+            let height = Int(Data(videoBuffer[(base + 76)..<(base + 80)]).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
 
-            videoBuffer.removeSubrange(0..<80)
+            videoReadOffset += 80
             isHeaderReceived = true
             print("📱 [ScrcpyConnection] 设备: \(deviceName), 编码: \(codecStr), 尺寸: \(width)x\(height)")
             onDeviceName?(deviceName, codecStr, width, height)
         }
 
         // 2. Framed video packets: 12B Header (8B PTS/flags + 4B Length) + Payload
-        while videoBuffer.count >= 12 {
+        while videoBuffer.count - videoReadOffset >= 12 {
+            let currentOffset = videoReadOffset
             let (ptsFlags, packetLen): (UInt64, Int) = videoBuffer.withUnsafeBytes { rawPtr in
-                let pts = rawPtr.loadUnaligned(fromByteOffset: 0, as: UInt64.self).bigEndian
-                let len = Int(rawPtr.loadUnaligned(fromByteOffset: 8, as: UInt32.self).bigEndian)
+                let pts = rawPtr.loadUnaligned(fromByteOffset: currentOffset, as: UInt64.self).bigEndian
+                let len = Int(rawPtr.loadUnaligned(fromByteOffset: currentOffset + 8, as: UInt32.self).bigEndian)
                 return (pts, len)
             }
 
@@ -134,25 +180,30 @@ public final class ScrcpyConnection: @unchecked Sendable {
             guard packetLen >= 0 && packetLen <= 8 * 1024 * 1024 else {
                 print("❌ [ScrcpyConnection] 异常视频包长度: \(packetLen) 字节，丢弃并重置视频缓冲区")
                 videoBuffer.removeAll()
+                videoReadOffset = 0
                 break
             }
 
             // Session metadata packet (flag 1<<63): 12 bytes total, no extra payload
             if (ptsFlags & (UInt64(1) << 63)) != 0 {
-                videoBuffer.removeSubrange(0..<12)
+                videoReadOffset += 12
                 print("[ScrcpyConnection] 收到会话尺寸更新包 (Session Metadata)")
                 continue
             }
 
-            guard videoBuffer.count >= 12 + packetLen else {
+            guard videoBuffer.count - videoReadOffset >= 12 + packetLen else {
                 // Incomplete packet payload, wait for next socket read
                 break
             }
 
-            let payload = videoBuffer.subdata(in: 12..<(12 + packetLen))
-            videoBuffer.removeSubrange(0..<(12 + packetLen))
+            let payloadStart = videoBuffer.startIndex + videoReadOffset + 12
+            let payloadEnd = payloadStart + packetLen
+            let payload = Data(videoBuffer[payloadStart..<payloadEnd])
+            videoReadOffset += 12 + packetLen
             onVideoData?(payload)
         }
+
+        Self.compactBufferIfNeeded(&videoBuffer, offset: &videoReadOffset)
     }
 
     private func readAudioStream(_ connection: NWConnection) {
@@ -164,9 +215,12 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 self.parseAudioBuffer()
             }
 
-            if isComplete || error != nil {
-                print("[Audio Socket] 连接关闭: \(String(describing: error))")
-                self.handleDisconnect()
+            if self.isAudioDisabledByDevice || isComplete || error != nil {
+                print("⚠️ [Audio Socket] 音频流关闭，视频与控制流继续保持: \(String(describing: error))")
+                if self.audioConnection === connection {
+                    self.audioConnection?.cancel()
+                    self.audioConnection = nil
+                }
             } else {
                 self.readAudioStream(connection)
             }
@@ -176,25 +230,32 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private func parseAudioBuffer() {
         // 1. Initial 4-byte header: Codec ID (raw / aac / opus / 0x00000000)
         if !isAudioHeaderReceived {
-            guard audioBuffer.count >= 4 else { return }
-            let codecRaw = audioBuffer.subdata(in: 0..<4)
-            audioBuffer.removeSubrange(0..<4)
+            guard audioBuffer.count - audioReadOffset >= 4 else { return }
+            let base = audioBuffer.startIndex + audioReadOffset
+            let codecRaw = audioBuffer[base..<(base + 4)]
+            audioReadOffset += 4
             isAudioHeaderReceived = true
 
             let codecStr = String(data: codecRaw, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
             print("🎵 [ScrcpyConnection] 接收到音频流 Codec 标识: '\(codecStr)'")
 
-            if codecStr.allSatisfy({ $0 == "\0" }) {
+            if codecRaw.allSatisfy({ $0 == 0 }) || codecStr.allSatisfy({ $0 == "\0" }) {
                 print("⚠️ [ScrcpyConnection] 设备端显式禁用了音频流 (系统低于 Android 11 或捕获失败)")
+                isAudioDisabledByDevice = true
+                audioBuffer.removeAll()
+                audioReadOffset = 0
+                audioConnection?.cancel()
+                audioConnection = nil
                 return
             }
         }
 
         // 2. Framed audio packets: 12B Header (8B PTS/flags + 4B Length) + Payload
-        while audioBuffer.count >= 12 {
+        while audioBuffer.count - audioReadOffset >= 12 {
+            let currentOffset = audioReadOffset
             let (ptsFlags, packetLen): (UInt64, Int) = audioBuffer.withUnsafeBytes { rawPtr in
-                let pts = rawPtr.loadUnaligned(fromByteOffset: 0, as: UInt64.self).bigEndian
-                let len = Int(rawPtr.loadUnaligned(fromByteOffset: 8, as: UInt32.self).bigEndian)
+                let pts = rawPtr.loadUnaligned(fromByteOffset: currentOffset, as: UInt64.self).bigEndian
+                let len = Int(rawPtr.loadUnaligned(fromByteOffset: currentOffset + 8, as: UInt32.self).bigEndian)
                 return (pts, len)
             }
 
@@ -202,28 +263,33 @@ public final class ScrcpyConnection: @unchecked Sendable {
             guard packetLen >= 0 && packetLen <= 1024 * 1024 else {
                 print("❌ [ScrcpyConnection] 异常音频包长度: \(packetLen) 字节，丢弃并重置音频缓冲区")
                 audioBuffer.removeAll()
+                audioReadOffset = 0
                 break
             }
 
             // Check config packet flag (bit 1 of 8-byte header: 1 << 62)
             let isConfig = (ptsFlags & (UInt64(1) << 62)) != 0
             if isConfig {
-                if audioBuffer.count >= 12 + packetLen {
-                    audioBuffer.removeSubrange(0..<(12 + packetLen))
+                if audioBuffer.count - audioReadOffset >= 12 + packetLen {
+                    audioReadOffset += 12 + packetLen
                     continue
                 } else {
                     break
                 }
             }
 
-            guard audioBuffer.count >= 12 + packetLen else {
+            guard audioBuffer.count - audioReadOffset >= 12 + packetLen else {
                 break
             }
 
-            let payload = audioBuffer.subdata(in: 12..<(12 + packetLen))
-            audioBuffer.removeSubrange(0..<(12 + packetLen))
+            let payloadStart = audioBuffer.startIndex + audioReadOffset + 12
+            let payloadEnd = payloadStart + packetLen
+            let payload = Data(audioBuffer[payloadStart..<payloadEnd])
+            audioReadOffset += 12 + packetLen
             onAudioData?(payload)
         }
+
+        Self.compactBufferIfNeeded(&audioBuffer, offset: &audioReadOffset)
     }
 
     private func readControlStream(_ connection: NWConnection) {
@@ -288,10 +354,13 @@ public final class ScrcpyConnection: @unchecked Sendable {
             self?.incomingConnections.forEach { $0.cancel() }
             self?.incomingConnections.removeAll()
             self?.videoBuffer.removeAll()
+            self?.videoReadOffset = 0
             self?.audioBuffer.removeAll()
+            self?.audioReadOffset = 0
             self?.controlBuffer.removeAll()
             self?.isHeaderReceived = false
             self?.isAudioHeaderReceived = false
+            self?.isAudioDisabledByDevice = false
             self?.hasDisconnected = true
             self?.onVideoData = nil
             self?.onAudioData = nil

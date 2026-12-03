@@ -546,13 +546,12 @@ public struct ADBShellClient: Sendable {
         connection: ADBSocketConnection,
         timeout: TimeInterval
     ) async throws -> (id: UInt8, length: Int)? {
-        guard let first = try await connection.readExactOrEOF(1, timeout: timeout, stage: "shell_v2") else {
+        guard let header = try await connection.readExactOrEOF(5, timeout: timeout, stage: "shell_v2") else {
             return nil
         }
 
-        let rest = try await connection.readExact(4, timeout: timeout, stage: "shell_v2")
-        let frameId = first[first.startIndex]
-        let length = Int(rest.readUInt32LE(at: 0))
+        let frameId = header[header.startIndex]
+        let length = Int(header.readUInt32LE(at: 1))
         return (frameId, length)
     }
 

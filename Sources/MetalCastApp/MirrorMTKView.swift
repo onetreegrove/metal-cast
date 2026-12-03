@@ -38,7 +38,9 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
         NSLayoutConstraint.activate([
             hudView.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            hudView.centerXAnchor.constraint(equalTo: centerXAnchor)
+            hudView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            hudView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
+            hudView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12)
         ])
 
         gameInputController.onHUDMessage = { [weak self] message in
@@ -135,9 +137,8 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func mouseDragged(with event: NSEvent) {
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
-            if gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY) {
-                return
-            }
+            _ = gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY)
+            return
         }
         let location = convert(event.locationInWindow, from: nil)
         inputController.handleMouseDragged(to: location, in: bounds.size)
@@ -164,7 +165,13 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return
         }
         let location = convert(event.locationInWindow, from: nil)
-        inputController.handleScroll(at: location, in: bounds.size, deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY)
+        inputController.handleScroll(
+            at: location,
+            in: bounds.size,
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY,
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas
+        )
     }
 
     // MARK: - Keyboard & Text Events
@@ -263,7 +270,11 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         }
 
         guard !text.isEmpty else { return }
-        inputController.sendText(text)
+        if text.allSatisfy(\.isASCII) {
+            inputController.sendText(text)
+        } else {
+            inputController.sendUnicodeText(text)
+        }
     }
 
     public func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
@@ -314,15 +325,20 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         let pboard = sender.draggingPasteboard
-        if pboard.canReadObject(forClasses: [NSURL.self], options: nil) {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        if pboard.canReadObject(forClasses: [NSURL.self], options: options) {
             return .copy
         }
         return []
     }
 
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let items = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-              !items.isEmpty, !serial.isEmpty else {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        guard let rawItems = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] else {
+            return false
+        }
+        let items = rawItems.filter(\.isFileURL)
+        guard !items.isEmpty, !serial.isEmpty else {
             return false
         }
 

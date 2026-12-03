@@ -891,9 +891,23 @@ struct ADBFileServiceIntegrationTests {
 
         actor TrackConnCounter {
             var count = 0
+            private var canDropFirst = false
+            private var dropWaiter: CheckedContinuation<Void, Never>?
+
             func next() -> Int {
                 count += 1
                 return count
+            }
+
+            func waitUntilDropAllowed() async {
+                if canDropFirst { return }
+                await withCheckedContinuation { dropWaiter = $0 }
+            }
+
+            func allowFirstDrop() {
+                canDropFirst = true
+                dropWaiter?.resume()
+                dropWaiter = nil
             }
         }
         let counter = TrackConnCounter()
@@ -910,7 +924,7 @@ struct ADBFileServiceIntegrationTests {
                             "dev-99 device model:Pixel_9 transport_id:9\n"
                         )
                         try await conn.send(snap)
-                        try await Task.sleep(nanoseconds: 80_000_000)
+                        await counter.waitUntilDropAllowed()
                         // Drop initial track stream to force reconnect & generation increment
                         return
                     } else {
@@ -955,6 +969,7 @@ struct ADBFileServiceIntegrationTests {
         let device = ADBDevice(serial: "dev-99", state: .device, model: "Pixel_9", transportId: "9")
         let snap1 = try await service.openSession(for: device)
         #expect(snap1.sessionId.serverGeneration == 1)
+        await counter.allowFirstDrop()
 
         // Wait until first session is invalidated by track stream EOF
         var sawInvalidation = false
@@ -1003,5 +1018,356 @@ struct ADBFileServiceIntegrationTests {
             originalBaseName: "photo.jpg"
         )
         #expect(published?.lastPathComponent == "photo (3).jpg")
+    }
+
+    @Test("Active in-flight upload ledger entry is excluded from actionableLedgerEntries and protected from cleanup/dismiss")
+    func activeUploadLedgerProtection() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("metalcast-ledger-protect-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let localFile = tempDir.appendingPathComponent("payload.bin")
+        try Data("hello-active-upload".utf8).write(to: localFile)
+
+        actor SyncGate {
+            private var entered = false
+            private var released = false
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+            private var enterWaiter: CheckedContinuation<Void, Never>?
+
+            func signalEntered() {
+                entered = true
+                enterWaiter?.resume()
+                enterWaiter = nil
+            }
+            func waitEntered() async {
+                if entered { return }
+                await withCheckedContinuation { enterWaiter = $0 }
+            }
+            func waitReleased() async {
+                if released { return }
+                await withCheckedContinuation { releaseWaiter = $0 }
+            }
+            func release() {
+                released = true
+                releaseWaiter?.resume()
+                releaseWaiter = nil
+            }
+        }
+        let gate = SyncGate()
+
+        let server = try await MockADBTCPServer { conn in
+            Task {
+                defer { conn.close() }
+                guard try await conn.readHostRequest() == "host:transport-id:3" else { return }
+                try await conn.send(Data("OKAY".utf8))
+                let service = try await conn.readHostRequest()
+                try await conn.send(Data("OKAY".utf8))
+
+                if service == "sync:" {
+                    let tag = String(decoding: try await conn.readExact(4), as: UTF8.self)
+                    let len = Int((try await conn.readExact(4)).readUInt32LE(at: 0))
+                    _ = try await conn.readExact(len)
+                    if tag == "SEND" {
+                        while true {
+                            let fTag = String(decoding: try await conn.readExact(4), as: UTF8.self)
+                            let fVal = (try await conn.readExact(4)).readUInt32LE(at: 0)
+                            if fTag == "DATA" { _ = try await conn.readExact(Int(fVal)) }
+                            else if fTag == "DONE" { break }
+                        }
+                        await gate.signalEntered()
+                        await gate.waitReleased()
+                        var okay = Data("OKAY".utf8); okay.appendUInt32LE(0)
+                        try await conn.send(okay)
+                    }
+                } else {
+                    var exit = Data([3]); exit.appendUInt32LE(1); exit.append(0)
+                    try await conn.send(exit)
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: server.port)
+        let service = ADBFileService(endpoint: endpoint, ledgerURL: tempDir.appendingPathComponent("ledger.json"))
+        let sessionId = ADBFileSessionID(endpoint: endpoint, serverGeneration: 1, transportId: "3", serial: "dev3")
+        await service.registerSessionForTesting(
+            sessionId: sessionId,
+            physicalRoot: "/storage/emulated/0",
+            capabilities: ADBDeviceCapabilities(hasShellV2: true, hasStatV2: true, hasLsV2: true, commitMode: .mvNoClobberNoTarget)
+        )
+
+        let stream = await service.events
+        let ids = try await service.enqueueUpload(
+            sessionId: sessionId,
+            targetComponents: [Data("Download".utf8)],
+            items: [ADBUploadPlanItem(localURL: localFile, targetFileName: "payload.bin", fileSize: 19)]
+        )
+
+        await gate.waitEntered()
+
+        let rawEntries = await service.ledgerEntries()
+        #expect(rawEntries.count == 1)
+        let activeEntryId = rawEntries[0].id
+
+        #expect(await service.actionableLedgerEntries().isEmpty)
+        await #expect(throws: ADBFileError.self) {
+            try await service.retryLedgerCleanup(entryId: activeEntryId)
+        }
+        await service.dismissLedgerEntry(entryId: activeEntryId)
+        #expect((await service.ledgerEntries()).count == 1)
+
+        await gate.release()
+        for await event in stream {
+            if case .taskUpdated(let snap) = event, snap.id == ids[0], snap.state == .completed {
+                break
+            }
+        }
+        #expect((await service.ledgerEntries()).isEmpty)
+    }
+
+    @Test("enqueueUpload and enqueueDownload pre-validate atomically and reject path traversal")
+    func atomicEnqueuePreValidationAndPathTraversalRejection() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("metalcast-atomic-enq-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: 5037)
+        let service = ADBFileService(endpoint: endpoint, ledgerURL: tempDir.appendingPathComponent("ledger.json"))
+        let sessionId = ADBFileSessionID(endpoint: endpoint, serverGeneration: 1, transportId: "3", serial: "dev3")
+        await service.registerSessionForTesting(
+            sessionId: sessionId,
+            physicalRoot: "/storage/emulated/0",
+            capabilities: ADBDeviceCapabilities(hasShellV2: true, hasStatV2: true, hasLsV2: true, commitMode: .mvNoClobberNoTarget)
+        )
+
+        let localFile = tempDir.appendingPathComponent("ok.txt")
+        try Data("ok".utf8).write(to: localFile)
+
+        await #expect(throws: ADBFileError.self) {
+            _ = try await service.enqueueUpload(
+                sessionId: sessionId,
+                targetComponents: [Data("Download".utf8)],
+                items: [
+                    ADBUploadPlanItem(localURL: localFile, targetFileName: "ok.txt", fileSize: 2),
+                    ADBUploadPlanItem(localURL: localFile, targetFileName: "bad/name.txt", fileSize: 2)
+                ]
+            )
+        }
+        #expect(await service.hasActiveWork() == false)
+
+        let remoteEntry = ADBRemoteEntry(
+            rawNameBytes: Data("safe.txt".utf8),
+            displayName: "safe.txt",
+            isLosslessUTF8: true,
+            kind: .regular,
+            size: 2,
+            isSizeReliable: true,
+            mtime: Date()
+        )
+        await #expect(throws: ADBFileError.self) {
+            _ = try await service.enqueueDownload(
+                sessionId: sessionId,
+                sourceComponents: [Data("Download".utf8)],
+                items: [
+                    ADBDownloadPlanItem(remoteEntry: remoteEntry, targetFileName: "ok.txt"),
+                    ADBDownloadPlanItem(remoteEntry: remoteEntry, targetFileName: "../escape.txt")
+                ],
+                localDirectory: tempDir
+            )
+        }
+        #expect(await service.hasActiveWork() == false)
+    }
+
+    @Test("Upload commit shell_v2 protocolError enters pendingConfirmation instead of failed")
+    func uploadCommitShellProtocolErrorEntersPendingConfirmation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("metalcast-commit-proto-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let localFile = tempDir.appendingPathComponent("artifact.bin")
+        try Data("payload".utf8).write(to: localFile)
+
+        let server = try await MockADBTCPServer { conn in
+            Task {
+                defer { conn.close() }
+                guard try await conn.readHostRequest() == "host:transport-id:3" else { return }
+                try await conn.send(Data("OKAY".utf8))
+                let service = try await conn.readHostRequest()
+                try await conn.send(Data("OKAY".utf8))
+
+                if service == "sync:" {
+                    let tag = String(decoding: try await conn.readExact(4), as: UTF8.self)
+                    let len = Int((try await conn.readExact(4)).readUInt32LE(at: 0))
+                    _ = try await conn.readExact(len)
+                    if tag == "SEND" {
+                        while true {
+                            let fTag = String(decoding: try await conn.readExact(4), as: UTF8.self)
+                            let fVal = (try await conn.readExact(4)).readUInt32LE(at: 0)
+                            if fTag == "DATA" { _ = try await conn.readExact(Int(fVal)) }
+                            else if fTag == "DONE" { break }
+                        }
+                        var okay = Data("OKAY".utf8); okay.appendUInt32LE(0)
+                        try await conn.send(okay)
+                    }
+                } else if service.contains("mv -nT") && !service.contains(".metalcast-probe-") {
+                    // Emit truncated shell_v2 frame header -> protocolError(stage: "shell_v2")
+                    try await conn.send(Data([1, 0x05]))
+                    return
+                } else {
+                    var exit = Data([3]); exit.appendUInt32LE(1); exit.append(0)
+                    try await conn.send(exit)
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: server.port)
+        let service = ADBFileService(endpoint: endpoint, ledgerURL: tempDir.appendingPathComponent("ledger.json"))
+        let sessionId = ADBFileSessionID(endpoint: endpoint, serverGeneration: 1, transportId: "3", serial: "dev3")
+        await service.registerSessionForTesting(
+            sessionId: sessionId,
+            physicalRoot: "/storage/emulated/0",
+            capabilities: ADBDeviceCapabilities(hasShellV2: true, hasStatV2: true, hasLsV2: true, commitMode: .mvNoClobberNoTarget)
+        )
+
+        let stream = await service.events
+        let ids = try await service.enqueueUpload(
+            sessionId: sessionId,
+            targetComponents: [Data("Download".utf8)],
+            items: [ADBUploadPlanItem(localURL: localFile, targetFileName: "artifact.bin", fileSize: 7)]
+        )
+
+        var terminalSnap: ADBFileTaskSnapshot?
+        for await event in stream {
+            if case .taskUpdated(let snap) = event, snap.id == ids[0],
+               snap.state == .pendingConfirmation || snap.state == .failed {
+                terminalSnap = snap
+                break
+            }
+        }
+
+        #expect(terminalSnap?.state == .pendingConfirmation)
+        let ledger = await service.ledgerEntries()
+        #expect(ledger.count == 1)
+        #expect(ledger[0].state == .pendingConfirmation)
+    }
+
+    @Test("Cancelling running batch delete stops remaining items as notExecuted")
+    func cancelRunningBatchDeleteStopsRemainingItems() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("metalcast-cancel-del-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        actor DeleteGate {
+            private var started = false
+            private var released = false
+            private var startWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+            func markStarted() {
+                started = true
+                startWaiter?.resume()
+                startWaiter = nil
+            }
+            func waitStarted() async {
+                if started { return }
+                await withCheckedContinuation { startWaiter = $0 }
+            }
+            func waitReleased() async {
+                if released { return }
+                await withCheckedContinuation { releaseWaiter = $0 }
+            }
+            func release() {
+                released = true
+                releaseWaiter?.resume()
+                releaseWaiter = nil
+            }
+        }
+        let gate = DeleteGate()
+
+        let server = try await MockADBTCPServer { conn in
+            Task {
+                defer { conn.close() }
+                guard try await conn.readHostRequest() == "host:transport-id:3" else { return }
+                try await conn.send(Data("OKAY".utf8))
+                let service = try await conn.readHostRequest()
+                try await conn.send(Data("OKAY".utf8))
+
+                if service == "sync:" {
+                    _ = try await conn.readExact(4)
+                    let len = Int((try await conn.readExact(4)).readUInt32LE(at: 0))
+                    _ = try await conn.readExact(len)
+                    try await conn.send(Self.makeStatV2(size: 10, dev: 1, ino: 100))
+                } else if service.contains("'first.txt'") {
+                    await gate.markStarted()
+                    await gate.waitReleased()
+                    var exit = Data([3]); exit.appendUInt32LE(1); exit.append(0)
+                    try await conn.send(exit)
+                } else {
+                    var exit = Data([3]); exit.appendUInt32LE(1); exit.append(0)
+                    try await conn.send(exit)
+                }
+            }
+        }
+        defer { server.stop() }
+
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: server.port)
+        let service = ADBFileService(endpoint: endpoint, ledgerURL: tempDir.appendingPathComponent("ledger.json"))
+        let sessionId = ADBFileSessionID(endpoint: endpoint, serverGeneration: 1, transportId: "3", serial: "dev3")
+        await service.registerSessionForTesting(
+            sessionId: sessionId,
+            physicalRoot: "/storage/emulated/0",
+            capabilities: ADBDeviceCapabilities(hasShellV2: true, hasStatV2: true, hasLsV2: true, commitMode: .mvNoClobberNoTarget)
+        )
+
+        func makeEntry(_ name: String) -> ADBRemoteEntry {
+            ADBRemoteEntry(
+                rawNameBytes: Data(name.utf8),
+                displayName: name,
+                isLosslessUTF8: true,
+                kind: .regular,
+                size: 10,
+                isSizeReliable: true,
+                mtime: Date(timeIntervalSince1970: 1_764_100_000),
+                dev: 1,
+                ino: 100
+            )
+        }
+
+        let stream = await service.events
+        let taskId = try await service.enqueueDelete(
+            sessionId: sessionId,
+            directoryComponents: [Data("Download".utf8)],
+            items: [
+                ADBDeleteTarget(remoteEntry: makeEntry("first.txt")),
+                ADBDeleteTarget(remoteEntry: makeEntry("second.txt")),
+                ADBDeleteTarget(remoteEntry: makeEntry("third.txt"))
+            ]
+        )
+
+        await gate.waitStarted()
+        await service.cancelTransfer(taskId: taskId)
+
+        var finalSnap: ADBFileTaskSnapshot?
+        for await event in stream {
+            if case .taskUpdated(let snap) = event, snap.id == taskId,
+               snap.state == .completed || snap.state == .cancelled || snap.state == .pendingConfirmation {
+                finalSnap = snap
+                break
+            }
+        }
+        await gate.release()
+
+        #expect(finalSnap?.state == .pendingConfirmation)
+        let results = finalSnap?.deleteResults ?? []
+        #expect(results.count == 3)
+        #expect(results[0].status == .pendingConfirmation)
+        #expect(results[1].status == .notExecuted)
+        #expect(results[2].status == .notExecuted)
     }
 }

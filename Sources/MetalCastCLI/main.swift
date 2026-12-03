@@ -6,6 +6,25 @@ import VideoToolbox
 import MetalCastCore
 import MetalCastMedia
 
+private final class FrameCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() -> Int {
+        lock.lock()
+        count += 1
+        let value = count
+        lock.unlock()
+        return value
+    }
+
+    func value() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
 @main
 struct MetalCastCLI {
     static func main() async {
@@ -13,8 +32,11 @@ struct MetalCastCLI {
         print("    MetalCast 核心引擎里程碑 (M1 & M2) 验证测试    ")
         print("==================================================")
 
-        let testView = MTKView(frame: CGRect(x: 0, y: 0, width: 720, height: 1600))
-        if MetalRenderer(metalView: testView) != nil {
+        let rendererReady = await MainActor.run {
+            let testView = MTKView(frame: CGRect(x: 0, y: 0, width: 720, height: 1600))
+            return MetalRenderer(metalView: testView) != nil
+        }
+        if rendererReady {
             print("🎨 [MetalRenderer] 初始化成功！")
         } else {
             print("❌ [MetalRenderer] 初始化失败！返回了 nil")
@@ -25,6 +47,30 @@ struct MetalCastCLI {
         print(">>> [ADB] 探测到 ADB 路径: \(adbPath)")
 
         let manager = ADBManager.shared
+        var activeConnection: ScrcpyConnection?
+        var activeServerProcess: Process?
+        var activeDecoder: VTDecoder?
+        var activeSerial: String?
+        var activeSocketName: String?
+
+        func cleanup() async {
+            activeConnection?.stop()
+            activeConnection = nil
+            activeDecoder?.invalidate()
+            activeDecoder = nil
+            if let proc = activeServerProcess, proc.isRunning {
+                proc.terminate()
+            }
+            activeServerProcess = nil
+            if let serial = activeSerial, let socket = activeSocketName {
+                activeSerial = nil
+                activeSocketName = nil
+                await Task.detached {
+                    try? await manager.removeReverse(serial: serial, remoteSocket: socket)
+                }.value
+            }
+        }
+
         do {
             print(">>> [ADB] 正在扫描已连接的 Android 设备...")
             let devices = try await manager.getDevices()
@@ -59,20 +105,23 @@ struct MetalCastCLI {
             let localPort: UInt16 = 27199
             print(">>> [ADB] 配置反向隧道: localabstract:\(socketName) -> tcp:\(localPort) ...")
             try await manager.reverse(serial: device.serial, remoteSocket: socketName, localPort: localPort)
+            activeSerial = device.serial
+            activeSocketName = socketName
             print("✅ [ADB] 反向隧道建立成功！")
 
             // 3. 准备解码流水线 (Annex-B -> VTDecoder)
             let parser = AnnexBParser()
             let decoder = VTDecoder()
+            activeDecoder = decoder
 
-            var frameCount = 0
+            let frameCounter = FrameCounter()
 
             decoder.onPixelBuffer = { pixelBuffer in
-                frameCount += 1
+                let count = frameCounter.increment()
                 let w = CVPixelBufferGetWidth(pixelBuffer)
                 let h = CVPixelBufferGetHeight(pixelBuffer)
-                if frameCount % 30 == 0 || frameCount == 1 {
-                    print("🎬 [VideoToolbox] 成功硬解第 \(frameCount) 帧画面! 分辨率: \(w)x\(h) (NV12)")
+                if count % 30 == 0 || count == 1 {
+                    print("🎬 [VideoToolbox] 成功硬解第 \(count) 帧画面! 分辨率: \(w)x\(h) (NV12)")
                 }
             }
 
@@ -88,12 +137,13 @@ struct MetalCastCLI {
 
             // 4. 启动本地 TCP 监听
             let connection = ScrcpyConnection(port: localPort)
+            activeConnection = connection
             connection.onDeviceName = { name, codec, w, h in
                 print("🎉 [Scrcpy] 成功握手设备: \(name) (\(codec), \(w)x\(h))")
             }
 
             connection.onVideoData = { chunk in
-                parser.parse(chunk: chunk)
+                parser.parsePacket(chunk)
             }
 
             connection.onDeviceMessage = { msg in
@@ -128,23 +178,23 @@ struct MetalCastCLI {
                     }
                 }
             )
+            activeServerProcess = serverProcess
 
             print("🚀 [Run] 引擎开始运行并采集流数据 (测试将运行 6 秒)...")
             try await Task.sleep(nanoseconds: 6_000_000_000)
 
+            await cleanup()
+            let totalFrames = frameCounter.value()
+
             print("\n==================================================")
             print("🏁 测试结束统计:")
-            print("   累计接收并硬解帧数: \(frameCount) 帧")
-            print("   平均实时帧率: \(frameCount / 6) FPS")
+            print("   累计接收并硬解帧数: \(totalFrames) 帧")
+            print("   平均实时帧率: \(totalFrames / 6) FPS")
             print("   硬件解码器: VideoToolbox NV12 Zero-Copy")
             print("==================================================")
-
-            connection.stop()
-            serverProcess.terminate()
-            try? await manager.removeReverse(serial: device.serial, remoteSocket: socketName)
-
         } catch {
             print("❌ [Error] 发生异常: \(error.localizedDescription)")
+            await cleanup()
         }
     }
 }

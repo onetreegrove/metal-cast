@@ -314,6 +314,7 @@ public enum ADBMacFilePublisher {
     public static func applyModificationTime(fd: Int32, mtime: Date?) {
         guard let mtime else { return }
         let ti = mtime.timeIntervalSince1970
+        guard ti.isFinite, ti >= -62_135_596_800.0, ti <= 253_402_300_799.0 else { return }
         let sec = Int(floor(ti))
         let nsec = Int((ti - Double(sec)) * 1_000_000_000.0)
         let clampedNsec = max(0, min(999_999_999, nsec))
@@ -338,13 +339,37 @@ public enum ADBMacFilePublisher {
 
         while true {
             let destinationURL = targetDirectory.appendingPathComponent(candidateName)
+            var publishErrno: Int32 = 0
             let rc = Darwin.renamex_np(partURL.path, destinationURL.path, UInt32(RENAME_EXCL))
             if rc == 0 {
                 return destinationURL
             }
+            publishErrno = errno
 
-            let err = errno
-            if err == EEXIST {
+            if publishErrno == ENOTSUP {
+                // Fallback for filesystems without RENAME_EXCL (e.g. exFAT / FAT32 / SMB)
+                if Darwin.link(partURL.path, destinationURL.path) == 0 {
+                    _ = Darwin.unlink(partURL.path)
+                    return destinationURL
+                }
+                let linkErr = errno
+                if linkErr == EEXIST {
+                    publishErrno = EEXIST
+                } else if linkErr == ENOTSUP || linkErr == EPERM || linkErr == EXDEV {
+                    var st = stat()
+                    if Darwin.lstat(destinationURL.path, &st) == 0 {
+                        publishErrno = EEXIST
+                    } else if Darwin.rename(partURL.path, destinationURL.path) == 0 {
+                        return destinationURL
+                    } else {
+                        publishErrno = errno
+                    }
+                } else {
+                    publishErrno = linkErr
+                }
+            }
+
+            if publishErrno == EEXIST {
                 switch conflictResolution {
                 case .skip:
                     try? FileManager.default.removeItem(at: partURL)
@@ -366,11 +391,11 @@ public enum ADBMacFilePublisher {
                 }
             }
 
-            let msg = String(cString: strerror(err))
-            if err == ENOSPC {
+            let msg = String(cString: strerror(publishErrno))
+            if publishErrno == ENOSPC {
                 throw ADBFileError.diskFull(msg)
             }
-            if err == EACCES || err == EPERM {
+            if publishErrno == EACCES || publishErrno == EPERM {
                 throw ADBFileError.permissionDenied("无权写入目标目录: \(msg)")
             }
             throw ADBFileError.protocolError(stage: "publish", detail: "原子发布失败: \(msg)")

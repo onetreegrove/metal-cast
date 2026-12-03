@@ -16,6 +16,10 @@ public final class GameKeyMapHUDView: NSVisualEffectView {
         setupUI()
     }
 
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
     private func setupUI() {
         material = .hudWindow
         blendingMode = .withinWindow
@@ -73,12 +77,14 @@ public final class GameKeyMapHUDView: NSVisualEffectView {
         ])
 
         self.alphaValue = 0.0
+        self.isHidden = true
     }
 
     public func show(message: String, isActive: Bool, isTemporaryReleased: Bool, autoHideDelay: TimeInterval? = nil) {
         hideTimer?.invalidate()
         hideTimer = nil
 
+        self.isHidden = false
         statusLabel.stringValue = message
 
         if !isActive {
@@ -109,9 +115,14 @@ public final class GameKeyMapHUDView: NSVisualEffectView {
     public func hide() {
         hideTimer?.invalidate()
         hideTimer = nil
-        NSAnimationContext.runAnimationGroup { context in
+        NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.3
             self.animator().alphaValue = 0.0
-        }
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.alphaValue == 0 else { return }
+                self.isHidden = true
+            }
+        })
     }
 }

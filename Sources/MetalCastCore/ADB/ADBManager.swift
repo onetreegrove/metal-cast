@@ -109,13 +109,20 @@ public actor ADBManager {
         )
     }
 
+    private static func formatEndpointTarget(ip: String, port: Int) -> String {
+        if ip.contains(":") && !ip.hasPrefix("[") {
+            return "[\(ip)]:\(port)"
+        }
+        return "\(ip):\(port)"
+    }
+
     /// Connects to a device via Wi-Fi IP and Port
     public func connectWifi(
         ip: String,
         port: Int = 5555,
         timeout: TimeInterval = ADBManager.wifiConnectTimeout
     ) async throws -> Bool {
-        let target = "\(ip):\(port)"
+        let target = Self.formatEndpointTarget(ip: ip, port: port)
 
         // Clear any stale offline/unauthorized transport first so `adb connect` does not short-circuit
         // with "already connected to <target>" on a dead transport.
@@ -135,7 +142,10 @@ public actor ADBManager {
             )
         } catch {
             // `adb connect` leaves a zombie `offline` transport in the server if killed mid-handshake.
-            try? await disconnectWifi(ip: ip, port: port)
+            // Run cleanup in an uncancelled detached task so caller cancellation does not skip `adb disconnect`.
+            await Task.detached { [self] in
+                try? await self.disconnectWifi(ip: ip, port: port)
+            }.value
             throw error
         }
 
@@ -161,7 +171,7 @@ public actor ADBManager {
 
     /// Disconnects a Wi-Fi device
     public func disconnectWifi(ip: String, port: Int = 5555) async throws {
-        let target = "\(ip):\(port)"
+        let target = Self.formatEndpointTarget(ip: ip, port: port)
         _ = try await runCommand(
             args: ["disconnect", target],
             timeout: 3.0,
@@ -185,7 +195,15 @@ public actor ADBManager {
             if trimmed.isEmpty || trimmed.hasPrefix("List of discovered") {
                 continue
             }
-            let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let tabParts = trimmed
+                .split(separator: "\t", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            let parts: [String]
+            if tabParts.count >= 3 {
+                parts = tabParts
+            } else {
+                parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            }
             guard parts.count >= 3 else { continue }
             let name = parts[0]
             let type = parts[1]
@@ -246,22 +264,31 @@ public actor ADBManager {
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "获取手机 Wi-Fi IP 超时，请检查 USB 连接状态"
         )
-        let ip2 = res2.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !ip2.isEmpty && ip2.contains(".") {
-            return ip2
+        if res2.exitCode == 0 {
+            let ip2 = res2.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ip2.isEmpty && ip2.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
+                return ip2
+            }
         }
 
-        // Try method 3: ip route
+        // Try method 3: ip route (prefer wlan interfaces over cellular/VPN)
         let res3 = try await runCommand(
             args: ["-s", serial, "shell", "ip route"],
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "获取手机 Wi-Fi IP 超时，请检查 USB 连接状态"
         )
-        let pattern3 = #"src\s+(\d+\.\d+\.\d+\.\d+)"#
-        if let regex = try? NSRegularExpression(pattern: pattern3),
-           let match = regex.firstMatch(in: res3.stdout, range: NSRange(res3.stdout.startIndex..., in: res3.stdout)),
-           let range = Range(match.range(at: 1), in: res3.stdout) {
-            return String(res3.stdout[range])
+        if res3.exitCode == 0 {
+            let pattern3 = #"src\s+(\d+\.\d+\.\d+\.\d+)"#
+            if let regex = try? NSRegularExpression(pattern: pattern3) {
+                let routeLines = res3.stdout.components(separatedBy: .newlines)
+                let orderedLines = routeLines.filter { $0.contains("wlan") } + routeLines.filter { !$0.contains("wlan") }
+                for line in orderedLines {
+                    if let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                       let range = Range(match.range(at: 1), in: line) {
+                        return String(line[range])
+                    }
+                }
+            }
         }
 
         return nil
@@ -293,7 +320,9 @@ public actor ADBManager {
                     break
                 }
             } catch is CancellationError {
-                try? await disconnectWifi(ip: ip, port: port)
+                await Task.detached { [self] in
+                    try? await self.disconnectWifi(ip: ip, port: port)
+                }.value
                 throw CancellationError()
             } catch {
                 lastError = error
@@ -344,7 +373,7 @@ public actor ADBManager {
             "audio=\(audio)",
             "control=\(control)",
             "stay_awake=true",
-            "log_level=debug"
+            "log_level=info"
         ]
 
         if audio {

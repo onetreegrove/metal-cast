@@ -66,6 +66,7 @@ public final class ADBSocketConnection: @unchecked Sendable {
 
     private var connection: NWConnection?
     private var readBuffer = Data()
+    private var readOffset: Int = 0
     private var isEOF = false
     private var terminalError: Error?
     private var isReceiving = false
@@ -153,6 +154,12 @@ public final class ADBSocketConnection: @unchecked Sendable {
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
+    }
+
+    internal func debugBufferedStorageCountForTesting() -> Int {
+        queue.sync {
+            readBuffer.count
+        }
     }
 
     /// Connects to `endpoint`, automatically coalescing `adb start-server` and retrying once on `ECONNREFUSED`.
@@ -317,6 +324,31 @@ public final class ADBSocketConnection: @unchecked Sendable {
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
+        readBuffer = Data()
+        readOffset = 0
+    }
+
+    private var availableReadBytes: Int {
+        readBuffer.count - readOffset
+    }
+
+    private func consumeReadBytes(_ count: Int) -> Data {
+        let start = readBuffer.startIndex + readOffset
+        let end = start + count
+        let out = Data(readBuffer[start..<end])
+        readOffset += count
+        if readOffset == readBuffer.count {
+            if readBuffer.count > 512 * 1024 {
+                readBuffer = Data()
+            } else {
+                readBuffer.removeAll(keepingCapacity: true)
+            }
+            readOffset = 0
+        } else if readOffset >= 256 * 1024 && readOffset * 2 >= readBuffer.count {
+            readBuffer = Data(readBuffer[(readBuffer.startIndex + readOffset)...])
+            readOffset = 0
+        }
+        return out
     }
 
     public func writeAll(
@@ -358,7 +390,17 @@ public final class ADBSocketConnection: @unchecked Sendable {
                         if let error {
                             let mapped = ADBFileError.protocolError(stage: stage, detail: error.localizedDescription)
                             op.fail(mapped)
-                            self.closeLocked()
+                            if self.pendingRead == nil {
+                                self.closeLocked()
+                            } else {
+                                // Keep pendingRead alive so a concurrent Reader (e.g. SEND FAIL response)
+                                // can finish draining buffered/in-flight error framing from adbd.
+                                let remainingWrites = self.pendingWrites
+                                self.pendingWrites.removeAll()
+                                for w in remainingWrites {
+                                    w.fail(mapped)
+                                }
+                            }
                         } else {
                             op.succeed(())
                         }
@@ -424,9 +466,8 @@ public final class ADBSocketConnection: @unchecked Sendable {
                         op.fail(CancellationError())
                         return
                     }
-                    if self.readBuffer.count >= count {
-                        let out = Data(self.readBuffer.prefix(count))
-                        self.readBuffer.removeFirst(count)
+                    if self.availableReadBytes >= count {
+                        let out = self.consumeReadBytes(count)
                         op.succeed(out)
                         return
                     }
@@ -435,12 +476,12 @@ public final class ADBSocketConnection: @unchecked Sendable {
                         return
                     }
                     if self.isEOF {
-                        if allowCleanEOF && self.readBuffer.isEmpty {
+                        if allowCleanEOF && self.availableReadBytes == 0 {
                             op.succeed(nil)
                         } else {
                             op.fail(ADBFileError.protocolError(
                                 stage: stage,
-                                detail: "连接提前断开（期望 \(count) 字节，实际仅收到 \(self.readBuffer.count) 字节）"
+                                detail: "连接提前断开（期望 \(count) 字节，实际仅收到 \(self.availableReadBytes) 字节）"
                             ))
                         }
                         return
@@ -517,9 +558,8 @@ public final class ADBSocketConnection: @unchecked Sendable {
     private func resolvePendingReadLocked() {
         guard let pending = pendingRead else { return }
 
-        if readBuffer.count >= pending.needed {
-            let out = Data(readBuffer.prefix(pending.needed))
-            readBuffer.removeFirst(pending.needed)
+        if availableReadBytes >= pending.needed {
+            let out = consumeReadBytes(pending.needed)
             pendingRead = nil
             pending.op.succeed(out)
             return
@@ -533,12 +573,12 @@ public final class ADBSocketConnection: @unchecked Sendable {
 
         if isEOF {
             pendingRead = nil
-            if pending.allowCleanEOF && readBuffer.isEmpty {
+            if pending.allowCleanEOF && availableReadBytes == 0 {
                 pending.op.succeed(nil)
             } else {
                 pending.op.fail(ADBFileError.protocolError(
                     stage: pending.stage,
-                    detail: "连接意外关闭（期望 \(pending.needed) 字节，实际仅收到 \(readBuffer.count) 字节）"
+                    detail: "连接意外关闭（期望 \(pending.needed) 字节，实际仅收到 \(availableReadBytes) 字节）"
                 ))
             }
             return

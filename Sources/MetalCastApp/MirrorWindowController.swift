@@ -11,7 +11,20 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private var containerView: NSView!
     public private(set) var mtkView: MirrorMTKView!
-    private var renderer: MetalRenderer?
+    private let rendererLock = NSLock()
+    nonisolated(unsafe) private var _renderer: MetalRenderer?
+    private var renderer: MetalRenderer? {
+        get {
+            rendererLock.lock()
+            defer { rendererLock.unlock() }
+            return _renderer
+        }
+        set {
+            rendererLock.lock()
+            _renderer = newValue
+            rendererLock.unlock()
+        }
+    }
     private var toolbarView: DockToolbarView!
 
     private var toolbarPosition: DockToolbarPosition = .right
@@ -23,6 +36,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private let rightToolbarWidth: CGFloat = 44
     private let bottomToolbarHeight: CGFloat = 40
+    private static let sharedCIContext = CIContext()
 
     public var onClose: (() -> Void)?
 
@@ -99,8 +113,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         // 2. Dock Toolbar View - Completely Outside MTKView
         toolbarView = DockToolbarView(position: toolbarPosition)
         toolbarView.delegate = self
+        toolbarView.setAudioEnabled(SessionManager.shared.isAudioEnabled)
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(toolbarView)
+
+        mtkView.gameInputController.onGameModeStateChanged = { [weak self] isActive in
+            self?.toolbarView.setGameModeActive(isActive)
+        }
 
         // 3. Configure Active Game KeyMap Profile
         if let activeProf = KeyMapManager.shared.activeProfile, let preset = KeyMapManager.shared.activePreset {
@@ -246,7 +265,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func updateResolution(width: Int, height: Int) {
-        guard height > 0 else { return }
+        guard width > 0, height > 0 else { return }
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -254,18 +273,39 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             self.initialHeight = CGFloat(height)
             self.mtkView.inputController.deviceSize = CGSize(width: width, height: height)
 
-            guard let window = self.window else { return }
-            let curHeight = self.currentVideoHeight(windowHeight: window.frame.height)
-            let newWidth = round(curHeight * (CGFloat(width) / CGFloat(height)))
+            guard let window = self.window, !window.styleMask.contains(.fullScreen) else { return }
             let extraW = (self.toolbarPosition == .right && !self.isToolbarHidden) ? self.rightToolbarWidth : 0
+            let extraH = (self.toolbarPosition == .bottom && !self.isToolbarHidden) ? self.bottomToolbarHeight : 0
+            let curHeight = self.currentVideoHeight(windowHeight: window.frame.height)
+            var targetVideoHeight = curHeight
+            var targetVideoWidth = round(targetVideoHeight * (CGFloat(width) / CGFloat(height)))
+
             var frame = window.frame
-            frame.size.width = newWidth + extraW
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+                let maxW = max(240, floor(visible.width * 0.90) - extraW)
+                let maxH = max(240, floor(visible.height * 0.90) - extraH)
+                if targetVideoWidth > maxW || targetVideoHeight > maxH {
+                    let scale = min(maxW / max(1, targetVideoWidth), maxH / max(1, targetVideoHeight))
+                    targetVideoWidth = floor(targetVideoWidth * scale)
+                    targetVideoHeight = floor(targetVideoHeight * scale)
+                }
+                frame.size.width = targetVideoWidth + extraW
+                frame.size.height = targetVideoHeight + extraH
+                frame.origin.x = max(visible.minX, min(frame.origin.x, visible.maxX - frame.size.width))
+                frame.origin.y = max(visible.minY, min(frame.origin.y, visible.maxY - frame.size.height))
+            } else {
+                frame.size.width = targetVideoWidth + extraW
+                frame.size.height = targetVideoHeight + extraH
+            }
             window.setFrame(frame, display: true, animate: true)
         }
     }
 
-    public func renderFrame(_ pixelBuffer: CVPixelBuffer) {
-        renderer?.enqueueFrame(pixelBuffer)
+    nonisolated public func renderFrame(_ pixelBuffer: CVPixelBuffer) {
+        rendererLock.lock()
+        let activeRenderer = _renderer
+        rendererLock.unlock()
+        activeRenderer?.enqueueFrame(pixelBuffer)
     }
 
     private func currentVideoHeight(windowHeight: CGFloat) -> CGFloat {
@@ -280,24 +320,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
         guard initialWidth > 0 && initialHeight > 0 else { return frameSize }
 
-        var targetVideoHeight = frameSize.height
-        if toolbarPosition == .bottom && !isToolbarHidden {
-            targetVideoHeight = max(100, frameSize.height - bottomToolbarHeight)
+        let extraW: CGFloat = (toolbarPosition == .right && !isToolbarHidden) ? rightToolbarWidth : 0
+        let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
+        let aspect = initialWidth / initialHeight
+
+        let dw = abs(frameSize.width - sender.frame.width)
+        let dh = abs(frameSize.height - sender.frame.height)
+
+        let targetVideoWidth: CGFloat
+        let targetVideoHeight: CGFloat
+        if dw > dh {
+            targetVideoWidth = max(100, frameSize.width - extraW)
+            targetVideoHeight = max(100, round(targetVideoWidth / aspect))
+        } else {
+            targetVideoHeight = max(100, frameSize.height - extraH)
+            targetVideoWidth = max(100, round(targetVideoHeight * aspect))
         }
 
-        let targetVideoWidth = round(targetVideoHeight * (initialWidth / initialHeight))
-
-        var totalWidth = targetVideoWidth
-        if toolbarPosition == .right && !isToolbarHidden {
-            totalWidth += rightToolbarWidth
-        }
-
-        var totalHeight = targetVideoHeight
-        if toolbarPosition == .bottom && !isToolbarHidden {
-            totalHeight += bottomToolbarHeight
-        }
-
-        return NSSize(width: totalWidth, height: totalHeight)
+        return NSSize(width: targetVideoWidth + extraW, height: targetVideoHeight + extraH)
     }
 
     public func teardown() {
@@ -307,8 +347,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         mtkView?.isPaused = true
         mtkView?.delegate = nil
         mtkView?.gameInputController.deactivateGameMode()
-        renderer?.clear()
-        renderer = nil
+        rendererLock.lock()
+        let activeRenderer = _renderer
+        _renderer = nil
+        rendererLock.unlock()
+        activeRenderer?.clear()
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
@@ -381,48 +424,53 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func toolbarDidClickScreenshot() {
-        var capturedCGImage: CGImage?
+        let pixelBuffer = renderer?.latestFrame()
+        var fallbackImage: CGImage?
 
-        // 1. Preferred lossless path: directly grab the full-resolution decoded CVPixelBuffer
-        if let pixelBuffer = renderer?.latestFrame() {
-            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-            let context = CIContext()
-            capturedCGImage = context.createCGImage(ciImage, from: ciImage.extent)
-        }
-
-        // 2. Fallback path if no frame buffer yet
-        if capturedCGImage == nil, let window = self.window {
+        if pixelBuffer == nil, let window = self.window {
             let videoRect = window.convertToScreen(mtkView.convert(mtkView.bounds, to: nil))
-            if let screen = window.screen {
-                let screenRect = screen.frame
+            let primaryScreenHeight = NSScreen.screens.first?.frame.height ?? window.screen?.frame.height ?? 0
+            if primaryScreenHeight > 0 {
                 let cgRect = CGRect(
                     x: videoRect.origin.x,
-                    y: screenRect.height - (videoRect.origin.y + videoRect.height),
+                    y: primaryScreenHeight - (videoRect.origin.y + videoRect.height),
                     width: videoRect.width,
                     height: videoRect.height
                 )
-                capturedCGImage = CGWindowListCreateImage(cgRect, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution])
+                fallbackImage = CGWindowListCreateImage(cgRect, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution])
             }
         }
 
-        guard let cgImage = capturedCGImage else { return }
-        let imageSize = NSSize(width: cgImage.width, height: cgImage.height)
-        let nsImage = NSImage(cgImage: cgImage, size: imageSize)
+        guard pixelBuffer != nil || fallbackImage != nil else { return }
 
-        // 1. Copy to NSPasteboard
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([nsImage])
+        DispatchQueue.global(qos: .userInitiated).async {
+            let capturedCGImage: CGImage?
+            if let pixelBuffer {
+                let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+                capturedCGImage = Self.sharedCIContext.createCGImage(ciImage, from: ciImage.extent)
+            } else {
+                capturedCGImage = fallbackImage
+            }
 
-        // 2. Save PNG to Desktop
-        if let tiffData = nsImage.tiffRepresentation,
-           let bitmap = NSBitmapImageRep(data: tiffData),
-           let pngData = bitmap.representation(using: .png, properties: [:]) {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-            let dateStr = formatter.string(from: Date())
-            let desktopUrl = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/MetalCast_\(dateStr).png")
-            try? pngData.write(to: desktopUrl)
-            print("📸 [Screenshot] 手机原画级无损截图已保存至桌面: \(desktopUrl.path) (\(cgImage.width)x\(cgImage.height))")
+            guard let cgImage = capturedCGImage else { return }
+            let bitmap = NSBitmapImageRep(cgImage: cgImage)
+            let pngData = bitmap.representation(using: .png, properties: [:])
+
+            if let pngData {
+                let formatter = DateFormatter()
+                formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+                let dateStr = formatter.string(from: Date())
+                let desktopUrl = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/MetalCast_\(dateStr).png")
+                try? pngData.write(to: desktopUrl)
+                print("📸 [Screenshot] 手机原画级无损截图已保存至桌面: \(desktopUrl.path) (\(cgImage.width)x\(cgImage.height))")
+            }
+
+            DispatchQueue.main.async {
+                let imageSize = NSSize(width: cgImage.width, height: cgImage.height)
+                let nsImage = NSImage(cgImage: cgImage, size: imageSize)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([nsImage])
+            }
         }
     }
 

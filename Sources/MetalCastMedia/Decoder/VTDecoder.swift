@@ -5,6 +5,8 @@ import CoreMedia
 public final class VTDecoder: @unchecked Sendable {
     private let lock = NSLock()
     private var decompressionSession: VTDecompressionSession?
+    private var lastFormatDesc: CMVideoFormatDescription?
+    private var lastRecoveryTime: CFAbsoluteTime = 0
     private var isInvalidated = false
     public var onPixelBuffer: ((CVPixelBuffer) -> Void)?
 
@@ -19,6 +21,7 @@ public final class VTDecoder: @unchecked Sendable {
         isInvalidated = true
         let session = decompressionSession
         decompressionSession = nil
+        lastFormatDesc = nil
         onPixelBuffer = nil
         lock.unlock()
 
@@ -34,6 +37,7 @@ public final class VTDecoder: @unchecked Sendable {
         isInvalidated = true
         let session = decompressionSession
         decompressionSession = nil
+        lastFormatDesc = nil
         onPixelBuffer = nil
         lock.unlock()
 
@@ -52,6 +56,7 @@ public final class VTDecoder: @unchecked Sendable {
             lock.unlock()
             return
         }
+        lastFormatDesc = formatDesc
         let oldSession = decompressionSession
         decompressionSession = nil
         lock.unlock()
@@ -116,12 +121,40 @@ public final class VTDecoder: @unchecked Sendable {
         ]
 
         var flagOut: VTDecodeInfoFlags = []
-        VTDecompressionSessionDecodeFrame(
+        let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: flags,
             frameRefcon: nil,
             infoFlagsOut: &flagOut
         )
+
+        if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.lock()
+            let shouldRecover = !isInvalidated && (now - lastRecoveryTime >= 0.5)
+            let fmt = lastFormatDesc
+            if shouldRecover && fmt != nil {
+                lastRecoveryTime = now
+            }
+            lock.unlock()
+
+            if shouldRecover, let fmt {
+                updateFormatDescription(fmt)
+                lock.lock()
+                let newSession = isInvalidated ? nil : decompressionSession
+                lock.unlock()
+                if let newSession {
+                    var retryFlags: VTDecodeInfoFlags = []
+                    VTDecompressionSessionDecodeFrame(
+                        newSession,
+                        sampleBuffer: sampleBuffer,
+                        flags: flags,
+                        frameRefcon: nil,
+                        infoFlagsOut: &retryFlags
+                    )
+                }
+            }
+        }
     }
 }

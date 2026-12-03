@@ -188,7 +188,9 @@ struct ADBPathAndBrowserTests {
     @Test("Switching directories cancels the previous active browsing task immediately")
     func rapidSwitchCancelsPreviousBrowseTask() async throws {
         actor SlowState {
+            var enteredSlowDir = false
             var cancelledEarly = false
+            func markEntered() { enteredSlowDir = true }
             func markCancelled() { cancelledEarly = true }
         }
         let slowState = SlowState()
@@ -207,6 +209,7 @@ struct ADBPathAndBrowserTests {
                 #expect(tag == "LIS2")
 
                 if path.hasSuffix("/SlowDir") {
+                    await slowState.markEntered()
                     do {
                         // Cancelled client drops socket quickly so server hits EOF while waiting
                         _ = try await conn.readExact(4)
@@ -234,7 +237,11 @@ struct ADBPathAndBrowserTests {
             relativeComponents: [Data("SlowDir".utf8)],
             capabilities: caps
         )
-        try await Task.sleep(nanoseconds: 80_000_000)
+        for _ in 0..<200 {
+            if await slowState.enteredSlowDir { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await slowState.enteredSlowDir)
 
         let fastStream = browser.listDirectory(
             sessionId: session,
@@ -244,7 +251,10 @@ struct ADBPathAndBrowserTests {
         )
         for try await _ in fastStream {}
         for try await _ in slowStream {}
-        try await Task.sleep(nanoseconds: 80_000_000)
+        for _ in 0..<100 {
+            if await slowState.cancelledEarly { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
 
         #expect(await slowState.cancelledEarly)
     }

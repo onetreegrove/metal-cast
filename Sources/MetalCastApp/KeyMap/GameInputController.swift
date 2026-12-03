@@ -10,8 +10,10 @@ public final class GameInputController: ObservableObject {
     @Published public private(set) var currentProfileName: String = ""
 
     public var onHUDMessage: ((String) -> Void)?
+    public var onGameModeStateChanged: ((Bool) -> Void)?
 
     private var profile: KeyMapProfile?
+    private var modeGeneration: UInt64 = 0
 
     // Fast-lookup trigger maps
     private var switchTrigger: InputTrigger = .key(50) // Default `~` (QuoteLeft)
@@ -26,12 +28,11 @@ public final class GameInputController: ObservableObject {
     private let steerWheelPointerId: UInt64 = 1
     private let mouseLookPointerId: UInt64 = 2
     private let smallEyesPointerId: UInt64 = 3
-    private let dragPointerId: UInt64 = 55
     private var activePointerIds: [InputTrigger: UInt64] = [:]
     private var activeEphemeralPointerIds: Set<UInt64> = []
+    private var activeDragEndPositions: [UInt64: CGPoint] = [:]
+    private var nextDragPointerIndex: UInt64 = 0
     private var nextDynamicPointerId: UInt64 = 10
-    private var isDragActive: Bool = false
-    private var lastDragEndPos: CGPoint = .zero
     private var isPointerLocked: Bool = false
     private var currentMouseLookPointerId: UInt64 = 2
 
@@ -64,6 +65,8 @@ public final class GameInputController: ObservableObject {
 
     public func setProfile(_ profile: KeyMapProfile?, name: String = "") {
         deactivateGameMode()
+        modeGeneration &+= 1
+        isSmallEyesActive = false
         self.profile = profile
         self.currentProfileName = name
         rebuildLookupTables()
@@ -159,17 +162,23 @@ public final class GameInputController: ObservableObject {
         isGameModeActive = true
         isCursorTemporarilyReleased = false
 
-        lockPointer(true)
+        if mouseMoveConfig != nil {
+            lockPointer(true)
+        }
+        onGameModeStateChanged?(true)
         onHUDMessage?("🎮 键鼠映射已激活 · 按 [\(switchTrigger.displayName)] 释放鼠标")
     }
 
     public func deactivateGameMode() {
         guard isGameModeActive else { return }
+        modeGeneration &+= 1
         isGameModeActive = false
         isCursorTemporarilyReleased = false
+        isSmallEyesActive = false
 
         releaseAllTouches()
         lockPointer(false)
+        onGameModeStateChanged?(false)
         onHUDMessage?("🖱️ 鼠标已释放 · 恢复普通桌面交互")
     }
 
@@ -188,10 +197,13 @@ public final class GameInputController: ObservableObject {
     private func toggleTemporaryPointerRelease() {
         isCursorTemporarilyReleased.toggle()
         if isCursorTemporarilyReleased {
+            releaseAllTouches()
             lockPointer(false)
             onHUDMessage?("🖱️ 临时鼠标模式 · 点击背包/地图 (按对应键恢复视角)")
         } else {
-            lockPointer(true)
+            if mouseMoveConfig != nil {
+                lockPointer(true)
+            }
             onHUDMessage?("🎮 视角已重新锁定")
         }
     }
@@ -202,10 +214,11 @@ public final class GameInputController: ObservableObject {
     public func handleKeyDown(with event: NSEvent) -> Bool {
         guard profile != nil else { return false }
         let trigger = normalizeTrigger(InputTrigger.key(event.keyCode))
+        let isRepeat = (event.type == .keyDown || event.type == .keyUp) ? event.isARepeat : false
 
         // 1. Switch Key toggle
         if trigger == switchTrigger {
-            if event.isARepeat { return true }
+            if isRepeat { return true }
             if isCursorTemporarilyReleased {
                 toggleTemporaryPointerRelease()
             } else {
@@ -215,7 +228,7 @@ public final class GameInputController: ObservableObject {
         }
 
         // Ignore auto-repeat key downs for triggers to prevent repeated toggles / clicks
-        if event.isARepeat {
+        if isRepeat {
             return isGameModeActive
         }
 
@@ -310,7 +323,11 @@ public final class GameInputController: ObservableObject {
         let trigger = InputTrigger.mouseButton(button)
 
         if trigger == switchTrigger {
-            toggleGameMode()
+            if isCursorTemporarilyReleased {
+                toggleTemporaryPointerRelease()
+            } else {
+                toggleGameMode()
+            }
             return true
         }
 
@@ -361,17 +378,16 @@ public final class GameInputController: ObservableObject {
         let speedY = mm.effectiveSpeedRatioY
 
         // Convert deltas into normalized [0, 1] screen offset
-        // In macOS AppKit, deltaY > 0 when mouse moves UP towards top of screen.
-        // On phone touchscreen, Y = 0 is top, so moving mouse UP should decrease Y.
+        // In macOS AppKit, NSEvent.deltaY is positive downward (Quartz screen coordinates), matching Android Y.
         let dx = Double(deltaX) / (speedX * 600.0)
-        let dy = -Double(deltaY) / (speedY * 600.0)
+        let dy = Double(deltaY) / (speedY * 600.0)
 
         if !isMouseLookTouching {
             currentMouseLookPointerId = targetPointerId
             currentMouseLookPos = CGPoint(x: baseStartPos.x, y: baseStartPos.y)
             injectTouch(action: .down, pointerId: currentMouseLookPointerId, normPos: currentMouseLookPos)
             isMouseLookTouching = true
-            lastMouseMoveSendTime = CACurrentMediaTime()
+            lastMouseMoveSendTime = 0
         }
 
         currentMouseLookPos.x += dx
@@ -381,8 +397,7 @@ public final class GameInputController: ObservableObject {
         // Cleanly lift touch on edge so the very next mouse movement seamlessly re-enters at startPos
         if currentMouseLookPos.x < 0.08 || currentMouseLookPos.x > 0.92 ||
            currentMouseLookPos.y < 0.08 || currentMouseLookPos.y > 0.92 {
-            injectTouch(action: .up, pointerId: currentMouseLookPointerId, normPos: currentMouseLookPos)
-            isMouseLookTouching = false
+            stopMouseLookTouch()
             return true
         }
 
@@ -486,6 +501,7 @@ public final class GameInputController: ObservableObject {
         if node.type == .clickTwice {
             // Tap on press and tap again on release (e.g. peek/lean)
             // Use ephemeral pointer IDs in range 35...39 so rapid presses/releases never collide
+            let gen = modeGeneration
             var ephemeralPid: UInt64 = 35
             for id: UInt64 in 35...39 {
                 if !activeEphemeralPointerIds.contains(id) {
@@ -496,7 +512,7 @@ public final class GameInputController: ObservableObject {
             activeEphemeralPointerIds.insert(ephemeralPid)
             injectTouch(action: .down, pointerId: ephemeralPid, normPos: cgPos)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-                guard let self = self, self.isGameModeActive else { return }
+                guard let self = self, self.isGameModeActive, self.modeGeneration == gen else { return }
                 self.injectTouch(action: .up, pointerId: ephemeralPid, normPos: cgPos)
                 self.activeEphemeralPointerIds.remove(ephemeralPid)
             }
@@ -521,6 +537,7 @@ public final class GameInputController: ObservableObject {
 
     private func processMultiClick(node: KeyMapNodeConfig) {
         guard let clickNodes = node.clickNodes, !clickNodes.isEmpty else { return }
+        let gen = modeGeneration
 
         var accumulatedDelay: Double = 0
         for (idx, click) in clickNodes.enumerated() {
@@ -529,12 +546,12 @@ public final class GameInputController: ObservableObject {
             let tempPid: UInt64 = 40 + UInt64(idx % 10)
 
             DispatchQueue.main.asyncAfter(deadline: .now() + accumulatedDelay) { [weak self] in
-                guard let self = self, self.isGameModeActive else { return }
+                guard let self = self, self.isGameModeActive, self.modeGeneration == gen else { return }
                 self.activeEphemeralPointerIds.insert(tempPid)
                 self.injectTouch(action: .down, pointerId: tempPid, normPos: pos)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + accumulatedDelay + 0.03) { [weak self] in
-                guard let self = self, self.isGameModeActive else { return }
+                guard let self = self, self.isGameModeActive, self.modeGeneration == gen else { return }
                 self.injectTouch(action: .up, pointerId: tempPid, normPos: pos)
                 self.activeEphemeralPointerIds.remove(tempPid)
             }
@@ -543,7 +560,17 @@ public final class GameInputController: ObservableObject {
 
     private func processDrag(node: KeyMapNodeConfig) {
         guard let start = node.startPos, let end = node.endPos else { return }
-        let dragPid = dragPointerId
+        let gen = modeGeneration
+        var dragPid: UInt64 = 55 + (nextDragPointerIndex % 5)
+        for offset: UInt64 in 0..<5 {
+            let candidate = 55 + ((nextDragPointerIndex + offset) % 5)
+            if !activeEphemeralPointerIds.contains(candidate) {
+                dragPid = candidate
+                break
+            }
+        }
+        nextDragPointerIndex = (nextDragPointerIndex + 1) % 5
+
         let startPos = CGPoint(x: start.x, y: start.y)
         let endPos = CGPoint(x: end.x, y: end.y)
 
@@ -551,11 +578,10 @@ public final class GameInputController: ObservableObject {
         let steps = 12
         let stepInterval = max(0.01, 0.15 / Double(steps))
 
-        isDragActive = true
-        lastDragEndPos = endPos
-
         DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay) { [weak self] in
-            guard let self = self, self.isGameModeActive else { return }
+            guard let self = self, self.isGameModeActive, self.modeGeneration == gen else { return }
+            self.activeEphemeralPointerIds.insert(dragPid)
+            self.activeDragEndPositions[dragPid] = endPos
             self.injectTouch(action: .down, pointerId: dragPid, normPos: startPos)
 
             for i in 1...steps {
@@ -565,15 +591,16 @@ public final class GameInputController: ObservableObject {
                     y: startPos.y + (endPos.y - startPos.y) * t
                 )
                 DispatchQueue.main.asyncAfter(deadline: .now() + stepInterval * Double(i)) { [weak self] in
-                    guard let self = self, self.isGameModeActive else { return }
+                    guard let self = self, self.isGameModeActive, self.modeGeneration == gen else { return }
                     self.injectTouch(action: .move, pointerId: dragPid, normPos: intermediate)
                 }
             }
 
             DispatchQueue.main.asyncAfter(deadline: .now() + stepInterval * Double(steps + 1)) { [weak self] in
-                guard let self = self, self.isGameModeActive else { return }
+                guard let self = self, self.isGameModeActive, self.modeGeneration == gen else { return }
                 self.injectTouch(action: .up, pointerId: dragPid, normPos: endPos)
-                self.isDragActive = false
+                self.activeEphemeralPointerIds.remove(dragPid)
+                self.activeDragEndPositions.removeValue(forKey: dragPid)
             }
         }
     }
@@ -607,16 +634,17 @@ public final class GameInputController: ObservableObject {
     }
 
     private func releaseAllTouches() {
+        isSmallEyesActive = false
         stopMouseLookTouch()
 
         if isSteerTouching {
             injectTouch(action: .up, pointerId: steerWheelPointerId, normPos: currentSteerPos)
             isSteerTouching = false
-            isSteerUpPressed = false
-            isSteerDownPressed = false
-            isSteerLeftPressed = false
-            isSteerRightPressed = false
         }
+        isSteerUpPressed = false
+        isSteerDownPressed = false
+        isSteerLeftPressed = false
+        isSteerRightPressed = false
 
         for (trigger, pid) in activePointerIds {
             if let node = clickNodesMap[trigger], let pos = node.pos {
@@ -625,16 +653,12 @@ public final class GameInputController: ObservableObject {
         }
         activePointerIds.removeAll()
 
-        // Clean up any in-flight ephemeral taps (clickTwice: 35...39, multiClick: 40...49)
+        // Clean up any in-flight ephemeral taps (clickTwice: 35...39, multiClick: 40...49, drag: 55...59)
         for pid in activeEphemeralPointerIds {
-            injectTouch(action: .up, pointerId: pid, normPos: .zero)
+            injectTouch(action: .up, pointerId: pid, normPos: activeDragEndPositions[pid] ?? .zero)
         }
         activeEphemeralPointerIds.removeAll()
-
-        if isDragActive {
-            injectTouch(action: .up, pointerId: dragPointerId, normPos: lastDragEndPos)
-            isDragActive = false
-        }
+        activeDragEndPositions.removeAll()
 
         lastSentMovePositions.removeAll()
     }

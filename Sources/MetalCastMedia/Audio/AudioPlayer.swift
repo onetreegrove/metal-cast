@@ -7,15 +7,35 @@ public final class AudioPlayer: @unchecked Sendable {
     private var isStopped = false
     private let lock = NSLock()
     private var bufferPool: [AudioQueueBufferRef] = []
+    private var allocatedBufferCount = 0
+    private let maxBuffers = 16
     private let bufferSize: UInt32 = 32768 // 32KB per buffer
-    public var isMuted: Bool = false {
-        didSet {
-            updateVolume()
+    private var _isMuted: Bool = false
+    private var _volume: Float = 1.0
+    public var isMuted: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _isMuted
+        }
+        set {
+            lock.lock()
+            _isMuted = newValue
+            updateVolumeLocked()
+            lock.unlock()
         }
     }
-    public var volume: Float = 1.0 {
-        didSet {
-            updateVolume()
+    public var volume: Float {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _volume
+        }
+        set {
+            lock.lock()
+            _volume = newValue
+            updateVolumeLocked()
+            lock.unlock()
         }
     }
 
@@ -62,38 +82,30 @@ public final class AudioPlayer: @unchecked Sendable {
         }
 
         // Pre-allocate 6 buffers in pool
+        lock.lock()
         for _ in 0..<6 {
             var buffer: AudioQueueBufferRef?
             if AudioQueueAllocateBuffer(queue, bufferSize, &buffer) == noErr, let buf = buffer {
                 bufferPool.append(buf)
+                allocatedBufferCount += 1
             }
         }
+        lock.unlock()
     }
 
     private func handleBufferCompleted(buffer: AudioQueueBufferRef) {
         lock.lock()
-        guard !isStopped, let queue = audioQueue else {
+        guard !isStopped, audioQueue != nil else {
             lock.unlock()
             return
         }
-
-        if bufferPool.count < 12 {
-            bufferPool.append(buffer)
-            lock.unlock()
-        } else {
-            lock.unlock()
-            AudioQueueFreeBuffer(queue, buffer)
-        }
+        bufferPool.append(buffer)
+        lock.unlock()
     }
 
-    private func updateVolume() {
-        lock.lock()
-        guard !isStopped, let queue = audioQueue else {
-            lock.unlock()
-            return
-        }
-        let effectiveVol: Float = isMuted ? 0.0 : max(0.0, min(1.0, volume))
-        lock.unlock()
+    private func updateVolumeLocked() {
+        guard !isStopped, let queue = audioQueue else { return }
+        let effectiveVol: Float = _isMuted ? 0.0 : max(0.0, min(1.0, _volume))
         AudioQueueSetParameter(queue, kAudioQueueParam_Volume, effectiveVol)
     }
 
@@ -105,31 +117,48 @@ public final class AudioPlayer: @unchecked Sendable {
 
         guard !isStopped, let queue = audioQueue else { return }
 
-        let buffer: AudioQueueBufferRef
-        if let pooled = bufferPool.popLast() {
-            buffer = pooled
-        } else {
-            var dynamicBuffer: AudioQueueBufferRef?
-            let allocStatus = AudioQueueAllocateBuffer(queue, max(bufferSize, UInt32(data.count)), &dynamicBuffer)
-            guard allocStatus == noErr, let buf = dynamicBuffer else { return }
-            buffer = buf
+        var offset = 0
+        var enqueuedAny = false
+        while offset < data.count {
+            let buffer: AudioQueueBufferRef
+            if let pooled = bufferPool.popLast() {
+                buffer = pooled
+            } else if allocatedBufferCount < maxBuffers {
+                var dynamicBuffer: AudioQueueBufferRef?
+                let remaining = UInt32(data.count - offset)
+                let allocSize = max(bufferSize, remaining)
+                let allocStatus = AudioQueueAllocateBuffer(queue, allocSize, &dynamicBuffer)
+                guard allocStatus == noErr, let buf = dynamicBuffer else { break }
+                allocatedBufferCount += 1
+                buffer = buf
+            } else {
+                // Drop incoming audio once all maxBuffers are in flight to cap latency and memory.
+                break
+            }
+
+            let capacity = Int(buffer.pointee.mAudioDataBytesCapacity)
+            let copyLength = min(capacity, data.count - offset)
+            guard copyLength > 0 else {
+                bufferPool.append(buffer)
+                break
+            }
+            data.withUnsafeBytes { rawPtr in
+                guard let baseAddress = rawPtr.baseAddress else { return }
+                memcpy(buffer.pointee.mAudioData, baseAddress.advanced(by: offset), copyLength)
+            }
+            buffer.pointee.mAudioDataByteSize = UInt32(copyLength)
+
+            let status = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
+            if status != noErr {
+                print("⚠️ [AudioPlayer] AudioQueueEnqueueBuffer 失败: \(status)")
+                bufferPool.append(buffer)
+                break
+            }
+            enqueuedAny = true
+            offset += copyLength
         }
 
-        let copyLength = min(Int(buffer.pointee.mAudioDataBytesCapacity), data.count)
-        data.withUnsafeBytes { rawPtr in
-            guard let baseAddress = rawPtr.baseAddress else { return }
-            memcpy(buffer.pointee.mAudioData, baseAddress, copyLength)
-        }
-        buffer.pointee.mAudioDataByteSize = UInt32(copyLength)
-
-        let status = AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
-        if status != noErr {
-            print("⚠️ [AudioPlayer] AudioQueueEnqueueBuffer 失败: \(status)")
-            bufferPool.append(buffer)
-            return
-        }
-
-        if !isRunning {
+        if enqueuedAny && !isRunning {
             let startStatus = AudioQueueStart(queue, nil)
             if startStatus == noErr {
                 isRunning = true
@@ -182,6 +211,7 @@ public final class AudioPlayer: @unchecked Sendable {
         isStopped = true
         isRunning = false
         bufferPool.removeAll()
+        allocatedBufferCount = 0
         lock.unlock()
         return queue
     }

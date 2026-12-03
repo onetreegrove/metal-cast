@@ -124,4 +124,28 @@ struct ADBTransferPlannerTests {
         let modDate = attrs[.modificationDate] as? Date
         #expect(abs((modDate?.timeIntervalSince1970 ?? 0) - 1_700_000_000) < 1.0)
     }
+
+    @Test("applyModificationTime handles extreme timestamps without integer overflow trap")
+    func applyModificationTimeExtremeDatesDoNotCrash() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("metalcast-mtime-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let (partURL, fd) = try ADBMacFilePublisher.createExclusivePartFile(in: tempDir)
+        defer {
+            Darwin.close(fd)
+            try? FileManager.default.removeItem(at: partURL)
+        }
+
+        let extremeDates = [
+            Date(timeIntervalSince1970: TimeInterval(Int64.max)),
+            Date(timeIntervalSince1970: TimeInterval(Int64.min)),
+            Date.distantFuture,
+            Date.distantPast
+        ]
+        for date in extremeDates {
+            ADBMacFilePublisher.applyModificationTime(fd: fd, mtime: date)
+        }
+    }
 }

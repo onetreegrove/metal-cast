@@ -40,37 +40,62 @@ public actor ADBLedgerStore {
     }
 
     public func upsert(_ entry: ADBLedgerEntry) throws {
+        let previous = ledger.entries
         if let idx = ledger.entries.firstIndex(where: { $0.id == entry.id }) {
             ledger.entries[idx] = entry
         } else {
             ledger.entries.insert(entry, at: 0)
         }
-        try persist()
+        do {
+            try persist()
+        } catch {
+            ledger.entries = previous
+            throw error
+        }
     }
 
     public func updateState(id: UUID, state: ADBLedgerEntryState) throws {
         guard let idx = ledger.entries.firstIndex(where: { $0.id == id }) else { return }
+        let previous = ledger.entries
         ledger.entries[idx].state = state
         ledger.entries[idx].updatedAt = Date()
-        try persist()
+        do {
+            try persist()
+        } catch {
+            ledger.entries = previous
+            throw error
+        }
     }
 
     public func updateFinalTargetName(id: UUID, finalTargetName: String) throws {
         guard let idx = ledger.entries.firstIndex(where: { $0.id == id }) else { return }
+        let previous = ledger.entries
         ledger.entries[idx].finalTargetName = finalTargetName
         ledger.entries[idx].updatedAt = Date()
-        try persist()
+        do {
+            try persist()
+        } catch {
+            ledger.entries = previous
+            throw error
+        }
     }
 
     public func remove(id: UUID) throws {
+        let previous = ledger.entries
         let before = ledger.entries.count
         ledger.entries.removeAll { $0.id == id }
         if ledger.entries.count != before {
-            try persist()
+            do {
+                try persist()
+            } catch {
+                ledger.entries = previous
+                throw error
+            }
         }
     }
 
     public func markUnfinishedForTermination() throws {
+        let previous = ledger.entries
         var changed = false
         let now = Date()
         for idx in ledger.entries.indices {
@@ -88,7 +113,12 @@ public actor ADBLedgerStore {
             }
         }
         if changed {
-            try persist()
+            do {
+                try persist()
+            } catch {
+                ledger.entries = previous
+                throw error
+            }
         }
     }
 

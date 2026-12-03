@@ -7,12 +7,14 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
+    private let cacheLock = NSLock()
     private var textureCache: CVMetalTextureCache?
+    private weak var metalView: MTKView?
 
     // Atomic latest frame slot for zero-latency drop-frame rendering
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
-    private var renderedFrameCount = 0
+    private var needsDisplayPending = false
     private var drawFrameCount = 0
 
     private static let embeddedShaderSource = """
@@ -51,14 +53,14 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         texture2d<float, access::sample> uvTexture [[texture(1)]]
     ) {
         constexpr sampler textureSampler (mag_filter::linear, min_filter::linear);
-        float y = yTexture.sample(textureSampler, in.texCoords).r;
-        float2 uv = uvTexture.sample(textureSampler, in.texCoords).rg - float2(0.5, 0.5);
+        float y = (yTexture.sample(textureSampler, in.texCoords).r - (16.0 / 255.0)) * (255.0 / 219.0);
+        float2 uv = (uvTexture.sample(textureSampler, in.texCoords).rg - float2(0.5, 0.5)) * (255.0 / 224.0);
 
         float3 rgb;
         rgb.r = y + 1.5748 * uv.y;
         rgb.g = y - 0.1873 * uv.x - 0.4681 * uv.y;
         rgb.b = y + 1.8556 * uv.x;
-        return float4(rgb, 1.0);
+        return float4(saturate(rgb), 1.0);
     }
     """
 
@@ -108,26 +110,26 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         }
 
         super.init()
+        self.metalView = metalView
         metalView.device = defaultDevice
         metalView.delegate = self
-        metalView.isPaused = false
-        metalView.enableSetNeedsDisplay = false
+        metalView.isPaused = true
+        metalView.enableSetNeedsDisplay = true
         metalView.framebufferOnly = true
     }
 
     /// Enqueues the latest decoded frame; overwrites older unrendered frames instantly
     public func enqueueFrame(_ pixelBuffer: CVPixelBuffer) {
-        let w = CVPixelBufferGetWidth(pixelBuffer)
-        let h = CVPixelBufferGetHeight(pixelBuffer)
-
         lock.lock()
         latestPixelBuffer = pixelBuffer
-        renderedFrameCount += 1
-        let count = renderedFrameCount
+        let shouldSchedule = !needsDisplayPending
+        needsDisplayPending = true
         lock.unlock()
 
-        if count == 1 || count % 60 == 0 {
-            print("🎨 [MetalRenderer] 收到第 \(count) 帧视频画面数据 (\(w)x\(h))")
+        if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in
+                self?.metalView?.needsDisplay = true
+            }
         }
     }
 
@@ -142,69 +144,106 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func clear() {
         lock.lock()
         latestPixelBuffer = nil
+        needsDisplayPending = false
+        lock.unlock()
+
+        cacheLock.lock()
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }
-        lock.unlock()
+        cacheLock.unlock()
     }
 
     public func draw(in view: MTKView) {
         lock.lock()
-        guard let pixelBuffer = latestPixelBuffer else {
-            lock.unlock()
-            return
-        }
+        let pixelBuffer = latestPixelBuffer
+        needsDisplayPending = false
+        lock.unlock()
 
-        guard let textureCache = textureCache,
+        guard let pixelBuffer,
               let drawable = view.currentDrawable,
               let renderPassDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            lock.unlock()
             return
         }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
+        let uvWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+        let uvHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
 
-        // Map Plane 0 (Y)
         var yTextureRef: CVMetalTexture?
-        CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            pixelBuffer,
-            nil,
-            .r8Unorm,
-            width,
-            height,
-            0,
-            &yTextureRef
-        )
-
-        // Map Plane 1 (UV)
         var uvTextureRef: CVMetalTexture?
-        CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            pixelBuffer,
-            nil,
-            .rg8Unorm,
-            width / 2,
-            height / 2,
-            1,
-            &uvTextureRef
-        )
 
-        drawFrameCount += 1
-        if drawFrameCount % 120 == 0 {
-            CVMetalTextureCacheFlush(textureCache, 0)
+        cacheLock.lock()
+        if let textureCache = textureCache {
+            // Map Plane 0 (Y)
+            CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                textureCache,
+                pixelBuffer,
+                nil,
+                .r8Unorm,
+                width,
+                height,
+                0,
+                &yTextureRef
+            )
+
+            // Map Plane 1 (UV)
+            if uvWidth > 0 && uvHeight > 0 {
+                CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault,
+                    textureCache,
+                    pixelBuffer,
+                    nil,
+                    .rg8Unorm,
+                    uvWidth,
+                    uvHeight,
+                    1,
+                    &uvTextureRef
+                )
+            }
+
+            drawFrameCount += 1
+            if drawFrameCount % 120 == 0 {
+                CVMetalTextureCacheFlush(textureCache, 0)
+            }
         }
-        lock.unlock()
+        cacheLock.unlock()
 
         guard let yTex = yTextureRef.flatMap(CVMetalTextureGetTexture),
               let uvTex = uvTextureRef.flatMap(CVMetalTextureGetTexture) else {
             encoder.endEncoding()
             return
+        }
+
+        let drawableSize = view.drawableSize
+        if width > 0 && height > 0 && drawableSize.width > 0 && drawableSize.height > 0 {
+            let deviceRatio = Double(width) / Double(height)
+            let viewRatio = Double(drawableSize.width) / Double(drawableSize.height)
+            var vpWidth = Double(drawableSize.width)
+            var vpHeight = Double(drawableSize.height)
+            var originX = 0.0
+            var originY = 0.0
+
+            if viewRatio > deviceRatio {
+                vpWidth = Double(drawableSize.height) * deviceRatio
+                originX = (Double(drawableSize.width) - vpWidth) / 2.0
+            } else {
+                vpHeight = Double(drawableSize.width) / deviceRatio
+                originY = (Double(drawableSize.height) - vpHeight) / 2.0
+            }
+
+            encoder.setViewport(MTLViewport(
+                originX: originX,
+                originY: originY,
+                width: vpWidth,
+                height: vpHeight,
+                znear: 0.0,
+                zfar: 1.0
+            ))
         }
 
         encoder.setRenderPipelineState(pipelineState)
@@ -224,8 +263,11 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        cacheLock.lock()
         if let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
         }
+        cacheLock.unlock()
+        view.needsDisplay = true
     }
 }

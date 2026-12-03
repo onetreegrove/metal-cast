@@ -6,7 +6,7 @@ public final class FileManagerWindowCoordinator: ObservableObject {
     public static let shared = FileManagerWindowCoordinator()
 
     @Published public private(set) var openWindowKeys: Set<String> = []
-    @Published public private(set) var activeServiceTaskIds: Set<UUID> = []
+    public private(set) var activeServiceTaskIds: Set<UUID> = []
 
     private var controllers: [String: FileManagerWindowController] = [:]
     private var observerTask: Task<Void, Never>?

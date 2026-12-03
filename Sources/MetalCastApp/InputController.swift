@@ -61,6 +61,7 @@ public final class InputController: @unchecked Sendable {
 
     // POINTER_ID_GENERIC_FINGER = -2 in scrcpy
     private let genericFingerId: UInt64 = 0xFFFFFFFFFFFFFFFE
+    private var isPrimaryTouchDown = false
 
     private var resolutionSize: ControlMessage.Size {
         let safeW = UInt16(clamping: max(0, Int(deviceSize.width)))
@@ -70,25 +71,35 @@ public final class InputController: @unchecked Sendable {
 
     public func handleMouseDown(at point: CGPoint, in viewSize: CGSize) {
         guard let androidPoint = mapPoint(point, in: viewSize, clamped: false) else { return }
+        isPrimaryTouchDown = true
         connection?.sendControlMessage(.injectTouch(action: .down, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize))
     }
 
     public func handleMouseDragged(to point: CGPoint, in viewSize: CGSize) {
-        guard let androidPoint = mapPoint(point, in: viewSize, clamped: true) else { return }
+        guard isPrimaryTouchDown, let androidPoint = mapPoint(point, in: viewSize, clamped: true) else { return }
         connection?.sendControlMessage(.injectTouch(action: .move, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize))
     }
 
     public func handleMouseUp(at point: CGPoint, in viewSize: CGSize) {
+        guard isPrimaryTouchDown else { return }
+        isPrimaryTouchDown = false
         let androidPoint = mapPoint(point, in: viewSize, clamped: true) ?? ControlMessage.Point(x: 0, y: 0)
         connection?.sendControlMessage(.injectTouch(action: .up, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize))
     }
 
-    public func handleScroll(at point: CGPoint, in viewSize: CGSize, deltaX: CGFloat, deltaY: CGFloat) {
+    public func handleScroll(
+        at point: CGPoint,
+        in viewSize: CGSize,
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        hasPreciseDeltas: Bool = true
+    ) {
         guard let androidPoint = mapPoint(point, in: viewSize) else { return }
 
-        // Normalize [-16, 16] to [-1.0, 1.0] and map to fixed point Int16 [-32768, 32767]
-        let hNorm = max(-1.0, min(1.0, Double(-deltaX) / 16.0))
-        let vNorm = max(-1.0, min(1.0, Double(-deltaY) / 16.0))
+        // Scale discrete mouse wheel vs trackpad pixel deltas and match macOS vertical scroll direction
+        let divisor = hasPreciseDeltas ? 40.0 : 3.0
+        let hNorm = max(-1.0, min(1.0, Double(-deltaX) / divisor))
+        let vNorm = max(-1.0, min(1.0, Double(deltaY) / divisor))
         let hScrollI16 = Int16(clamping: Int(round(hNorm * 32767.0)))
         let vScrollI16 = Int16(clamping: Int(round(vNorm * 32767.0)))
 
@@ -127,6 +138,10 @@ public final class InputController: @unchecked Sendable {
 
     public func sendText(_ text: String) {
         connection?.sendControlMessage(.injectText(text: text))
+    }
+
+    public func sendUnicodeText(_ text: String) {
+        connection?.sendControlMessage(.setClipboard(text: text, paste: true))
     }
 
     public func sendKeycode(_ keycode: UInt32, metaState: UInt32 = 0) {

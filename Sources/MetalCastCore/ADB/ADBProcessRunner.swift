@@ -6,23 +6,28 @@ public final class ADBProcessRunner: @unchecked Sendable {
 
     private let lock = NSLock()
     private var customAdbPath: String?
+    private var cachedDefaultAdbURL: URL?
+    private let usesCustomEnvironmentProvider: Bool
+    private let sharedIOQueue = DispatchQueue(label: "com.metalcast.adb.process.io")
     private let explicitEndpoint: ADBServerEndpoint?
     private let environmentProvider: @Sendable () -> [String: String]
 
     public init(
         customAdbPath: String? = nil,
         explicitEndpoint: ADBServerEndpoint? = nil,
-        environmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment }
+        environmentProvider: (@Sendable () -> [String: String])? = nil
     ) {
         self.customAdbPath = customAdbPath
         self.explicitEndpoint = explicitEndpoint
-        self.environmentProvider = environmentProvider
+        self.usesCustomEnvironmentProvider = (environmentProvider != nil)
+        self.environmentProvider = environmentProvider ?? { ProcessInfo.processInfo.environment }
     }
 
     public func setCustomAdbPath(_ path: String?) {
         lock.lock()
         defer { lock.unlock() }
         self.customAdbPath = path
+        self.cachedDefaultAdbURL = nil
     }
 
     /// Resolves the most appropriate ADB executable path (falls back to `"adb"` for display/legacy callers).
@@ -32,15 +37,22 @@ public final class ADBProcessRunner: @unchecked Sendable {
 
     /// Resolves an executable `adb` URL or throws `ADBFileError.adbServerStartFailed`.
     public func resolveExecutableAdbURL(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String]? = nil
     ) throws -> URL {
+        let canUseCache = (environment == nil && !usesCustomEnvironmentProvider)
         lock.lock()
         let custom = customAdbPath
+        let cached = canUseCache ? cachedDefaultAdbURL : nil
         lock.unlock()
 
         if let custom, FileManager.default.isExecutableFile(atPath: custom) {
             return URL(fileURLWithPath: custom)
         }
+        if let cached, FileManager.default.isExecutableFile(atPath: cached.path) {
+            return cached
+        }
+
+        let resolvedEnv = environment ?? ProcessInfo.processInfo.environment
 
         // 1. Check local Resources directory relative to executable or current bundle
         let possibleLocalPaths = [
@@ -55,7 +67,11 @@ public final class ADBProcessRunner: @unchecked Sendable {
         ].compactMap { $0 }
 
         for path in possibleLocalPaths where FileManager.default.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
+            let url = URL(fileURLWithPath: path)
+            if canUseCache {
+                lock.lock(); cachedDefaultAdbURL = url; lock.unlock()
+            }
+            return url
         }
 
         // 2. Common macOS installation paths
@@ -67,15 +83,23 @@ public final class ADBProcessRunner: @unchecked Sendable {
         ]
 
         for path in systemCandidates where FileManager.default.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
+            let url = URL(fileURLWithPath: path)
+            if canUseCache {
+                lock.lock(); cachedDefaultAdbURL = url; lock.unlock()
+            }
+            return url
         }
 
         // 3. Search PATH entries explicitly so we never pass bare "adb" to URL(fileURLWithPath:)
-        if let pathEnv = environment["PATH"] {
+        if let pathEnv = resolvedEnv["PATH"] {
             for dir in pathEnv.split(separator: ":") {
                 let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("adb").path
                 if FileManager.default.isExecutableFile(atPath: candidate) {
-                    return URL(fileURLWithPath: candidate)
+                    let url = URL(fileURLWithPath: candidate)
+                    if canUseCache {
+                        lock.lock(); cachedDefaultAdbURL = url; lock.unlock()
+                    }
+                    return url
                 }
             }
         }
@@ -90,7 +114,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
     ) throws -> (executableURL: URL, arguments: [String], environment: [String: String]) {
         let env = environmentProvider()
         let resolvedEndpoint = try ADBServerEndpoint.resolve(explicit: endpoint ?? explicitEndpoint, environment: env)
-        let executableURL = try resolveExecutableAdbURL(environment: env)
+        let executableURL = try resolveExecutableAdbURL(environment: usesCustomEnvironmentProvider ? env : nil)
         let finalArgs = resolvedEndpoint.cliArguments(prependedTo: args)
         let cleanedEnv = ADBServerEndpoint.sanitizedEnvironment(from: env)
         return (executableURL, finalArgs, cleanedEnv)
@@ -269,7 +293,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
 
         let outHandle = outPipe.fileHandleForReading
         let errHandle = errPipe.fileHandleForReading
-        let ioQueue = DispatchQueue(label: "com.metalcast.adb.process.io")
+        let ioQueue = sharedIOQueue
         let state = RunState()
 
         Self.configureNonBlocking(outHandle)

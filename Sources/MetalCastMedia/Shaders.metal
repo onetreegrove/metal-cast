@@ -40,14 +40,14 @@ fragment float4 fragmentShader(
 ) {
     constexpr sampler textureSampler (mag_filter::linear, min_filter::linear);
 
-    float y = yTexture.sample(textureSampler, in.texCoords).r;
-    float2 uv = uvTexture.sample(textureSampler, in.texCoords).rg - float2(0.5, 0.5);
+    // Limited-Range BT.709 (VideoRange NV12: Y in [16, 235], UV in [16, 240])
+    float y = (yTexture.sample(textureSampler, in.texCoords).r - (16.0 / 255.0)) * (255.0 / 219.0);
+    float2 uv = (uvTexture.sample(textureSampler, in.texCoords).rg - float2(0.5, 0.5)) * (255.0 / 224.0);
 
-    // Standard BT.709 (HDTV / Mobile screen standard) YUV to RGB matrix
     float3 rgb;
     rgb.r = y + 1.5748 * uv.y;
     rgb.g = y - 0.1873 * uv.x - 0.4681 * uv.y;
     rgb.b = y + 1.8556 * uv.x;
 
-    return float4(rgb, 1.0);
+    return float4(saturate(rgb), 1.0);
 }

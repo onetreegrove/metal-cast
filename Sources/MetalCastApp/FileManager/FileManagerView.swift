@@ -30,15 +30,16 @@ public struct FileManagerView: View {
                 .keyboardShortcut("a", modifiers: .command)
                 .hidden()
         )
-        .sheet(item: $viewModel.conflictSheet) { sheet in
-            BatchConflictSheet(viewModel: viewModel, sheet: sheet)
-        }
-        .sheet(item: $viewModel.deleteConfirmSheet) { sheet in
-            DeleteConfirmSheet(viewModel: viewModel, sheet: sheet)
-        }
-        .sheet(item: $viewModel.deleteReportSheet) { report in
-            DeleteResultReportSheet(results: report.results) {
-                viewModel.deleteReportSheet = nil
+        .sheet(item: $viewModel.activeSheet) { sheet in
+            switch sheet {
+            case .conflict(let conflict):
+                BatchConflictSheet(viewModel: viewModel, sheet: conflict)
+            case .deleteConfirm(let confirm):
+                DeleteConfirmSheet(viewModel: viewModel, sheet: confirm)
+            case .deleteReport(let report):
+                DeleteResultReportSheet(results: report.results) {
+                    viewModel.activeSheet = nil
+                }
             }
         }
     }
@@ -65,6 +66,7 @@ public struct FileManagerView: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 .buttonStyle(MCButtonStyle(.secondary, iconOnly: true))
+                .disabled(viewModel.viewState == .loading || viewModel.isOpeningSession)
                 .help("刷新当前目录")
             }
 
@@ -365,8 +367,8 @@ public struct FileManagerView: View {
                             kindLabel: viewModel.entryKindLabel(entry),
                             formattedSize: viewModel.formattedSize(entry),
                             formattedDate: entry.mtime.map { Self.dateFormatter.string(from: $0) } ?? "—",
-                            onSelect: { additive in
-                                viewModel.selectRow(entry, additive: additive)
+                            onSelect: { modifiers in
+                                viewModel.selectRow(entry, modifiers: modifiers)
                             },
                             onActivate: {
                                 Task { await viewModel.activateEntry(entry) }
@@ -537,6 +539,11 @@ public struct FileManagerView: View {
                     } else if task.state == .pendingConfirmation && task.kind == .upload {
                         Button("核对结果") {
                             Task { await viewModel.verifyPendingTask(id: task.id) }
+                        }
+                        .buttonStyle(MCButtonStyle(.primary, compact: true))
+                    } else if task.state == .pendingConfirmation && task.kind == .delete {
+                        Button("刷新并标记已核对") {
+                            Task { await viewModel.confirmPendingDeleteTask(id: task.id) }
                         }
                         .buttonStyle(MCButtonStyle(.primary, compact: true))
                     } else if task.state == .completed, let localURL = task.localOutputURL {
@@ -712,7 +719,7 @@ private struct FileRowView: View {
     let kindLabel: String
     let formattedSize: String
     let formattedDate: String
-    let onSelect: (Bool) -> Void
+    let onSelect: (NSEvent.ModifierFlags) -> Void
     let onActivate: () -> Void
 
     @State private var isHovered = false
@@ -774,8 +781,7 @@ private struct FileRowView: View {
             onActivate()
         }
         .onTapGesture(count: 1) {
-            let additive = NSEvent.modifierFlags.contains(.command) || NSEvent.modifierFlags.contains(.shift)
-            onSelect(additive)
+            onSelect(NSEvent.modifierFlags)
         }
     }
 
@@ -828,7 +834,7 @@ private struct BatchConflictSheet: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 ScrollView {
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 8) {
                         ForEach($sheet.rows) { $row in
                             MCCard(padding: 10, radius: MCRadius.control, backgroundColor: MCTheme.cardSubtle, borderColor: MCTheme.borderSubtle) {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -877,7 +883,7 @@ private struct BatchConflictSheet: View {
 
             HStack(spacing: 8) {
                 Button("取消") {
-                    viewModel.conflictSheet = nil
+                    viewModel.activeSheet = nil
                 }
                 .buttonStyle(MCButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
@@ -886,20 +892,17 @@ private struct BatchConflictSheet: View {
 
                 if sheet.applyAll {
                     Button("跳过冲突文件") {
-                        viewModel.conflictSheet = sheet
-                        Task { await viewModel.confirmConflictSheet(globalResolution: .skip) }
+                        Task { await viewModel.confirmConflictSheet(sheet, globalResolution: .skip) }
                     }
                     .buttonStyle(MCButtonStyle(.secondary))
 
                     Button("保留两份") {
-                        viewModel.conflictSheet = sheet
-                        Task { await viewModel.confirmConflictSheet(globalResolution: .keepBoth) }
+                        Task { await viewModel.confirmConflictSheet(sheet, globalResolution: .keepBoth) }
                     }
                     .buttonStyle(MCButtonStyle(.primary))
                 } else {
                     Button("按逐项选择执行") {
-                        viewModel.conflictSheet = sheet
-                        Task { await viewModel.confirmConflictSheet(globalResolution: nil) }
+                        Task { await viewModel.confirmConflictSheet(sheet, globalResolution: nil) }
                     }
                     .buttonStyle(MCButtonStyle(.primary))
                 }
@@ -946,7 +949,7 @@ private struct DeleteConfirmSheet: View {
                 }
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
+                    LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(sheet.targets.indices, id: \.self) { idx in
                             Text(ADBPathUtils.sanitizeControlCharactersForDisplay(sheet.targets[idx].remoteEntry.displayName).text)
                                 .font(.system(size: 12, design: .monospaced))
@@ -973,7 +976,7 @@ private struct DeleteConfirmSheet: View {
 
             HStack {
                 Button("取消") {
-                    viewModel.deleteConfirmSheet = nil
+                    viewModel.activeSheet = nil
                 }
                 .buttonStyle(MCButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
@@ -1012,7 +1015,7 @@ private struct DeleteResultReportSheet: View {
             Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
 
             ScrollView {
-                VStack(spacing: 6) {
+                LazyVStack(spacing: 6) {
                     ForEach(results) { item in
                         HStack {
                             Text(ADBPathUtils.sanitizeControlCharactersForDisplay(item.fileName).text)

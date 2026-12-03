@@ -323,32 +323,51 @@ public struct ADBSyncClient: Sendable {
                 }
             }
 
-            // 2. Writer task: streams <= 64 KiB DATA chunks sequentially, then sends DONE(mtime).
+            // 2. Writer task: streams <= 64 KiB DATA chunks sequentially using a reused staging buffer, then sends DONE(mtime).
             group.addTask {
                 var totalSent: UInt64 = 0
                 var lastProgressTime = Date.distantPast
                 var lastReportedBytes: UInt64 = 0
+                let fd = fileHandle.fileDescriptor
+                var packetBuffer = [UInt8](repeating: 0, count: 8 + Self.maxDataChunkBytes)
+                packetBuffer[0] = 0x44 // 'D'
+                packetBuffer[1] = 0x41 // 'A'
+                packetBuffer[2] = 0x54 // 'T'
+                packetBuffer[3] = 0x41 // 'A'
 
                 while true {
                     try Task.checkCancellation()
-                    let chunk: Data?
-                    do {
-                        chunk = try fileHandle.read(upToCount: Self.maxDataChunkBytes)
-                    } catch {
-                        throw ADBFileError.protocolError(stage: "SEND", detail: "读取本地文件失败: \(error.localizedDescription)")
+                    let bytesRead: Int = packetBuffer.withUnsafeMutableBytes { rawBuf in
+                        let payloadPtr = rawBuf.baseAddress!.advanced(by: 8)
+                        while true {
+                            let n = Darwin.read(fd, payloadPtr, Self.maxDataChunkBytes)
+                            if n == -1 && errno == EINTR {
+                                continue
+                            }
+                            return n
+                        }
                     }
 
-                    guard let chunk, !chunk.isEmpty else {
+                    if bytesRead < 0 {
+                        let errMsg = String(cString: strerror(errno))
+                        throw ADBFileError.protocolError(stage: "SEND", detail: "读取本地文件失败: \(errMsg)")
+                    }
+                    if bytesRead == 0 {
                         break
                     }
 
-                    var frame = Data(capacity: 8 + chunk.count)
-                    frame.append(contentsOf: "DATA".utf8)
-                    frame.appendUInt32LE(UInt32(chunk.count))
-                    frame.append(chunk)
+                    let len = UInt32(bytesRead)
+                    packetBuffer[4] = UInt8(len & 0xFF)
+                    packetBuffer[5] = UInt8((len >> 8) & 0xFF)
+                    packetBuffer[6] = UInt8((len >> 16) & 0xFF)
+                    packetBuffer[7] = UInt8((len >> 24) & 0xFF)
+
+                    let frame = packetBuffer.withUnsafeBytes { rawBuf in
+                        Data(bytes: rawBuf.baseAddress!, count: 8 + bytesRead)
+                    }
                     try await connection.writeAll(frame, timeout: idleTimeout, stage: "SEND")
 
-                    totalSent &+= UInt64(chunk.count)
+                    totalSent &+= UInt64(bytesRead)
                     let now = Date()
                     if now.timeIntervalSince(lastProgressTime) >= 0.08 {
                         lastProgressTime = now
@@ -425,14 +444,13 @@ public struct ADBSyncClient: Sendable {
 
         while true {
             try Task.checkCancellation()
-            let tagData = try await connection.readExact(4, timeout: idleTimeout, stage: "RECV")
-            guard let tag = String(data: tagData, encoding: .ascii) else {
+            let headerData = try await connection.readExact(8, timeout: idleTimeout, stage: "RECV")
+            let base = headerData.startIndex
+            guard let tag = String(data: headerData[base..<(base + 4)], encoding: .ascii) else {
                 throw ADBFileError.protocolError(stage: "RECV", detail: "非法下载响应标签")
             }
 
             if tag == "DONE" {
-                // Consume trailing 4-byte length/mtime field (0) of 8B DONE frame
-                _ = try await connection.readExact(4, timeout: idleTimeout, stage: "RECV")
                 if totalReceived != lastReportedBytes {
                     onProgress(totalReceived)
                 }
@@ -440,11 +458,12 @@ public struct ADBSyncClient: Sendable {
             }
 
             if tag == "FAIL" {
-                let message = try await readSyncFailMessage(
-                    connection: connection,
-                    timeout: idleTimeout,
-                    stage: "RECV"
-                )
+                let msgLen = Int(headerData.readUInt32LE(at: 4))
+                guard msgLen <= Self.maxFailMessageBytes else {
+                    throw ADBFileError.protocolError(stage: "RECV", detail: "Sync FAIL 消息长度 \(msgLen) 超出 64 KiB 上限")
+                }
+                let msgData = try await connection.readExact(msgLen, timeout: idleTimeout, stage: "RECV")
+                let message = String(data: msgData, encoding: .utf8) ?? "<non-utf8>"
                 throw Self.mapSyncFailure(stage: "RECV", message: message)
             }
 
@@ -452,8 +471,7 @@ public struct ADBSyncClient: Sendable {
                 throw ADBFileError.protocolError(stage: "RECV", detail: "未知下载响应标签: \(tag)")
             }
 
-            let lenData = try await connection.readExact(4, timeout: idleTimeout, stage: "RECV")
-            let dataLen = Int(lenData.readUInt32LE(at: 0))
+            let dataLen = Int(headerData.readUInt32LE(at: 4))
             guard dataLen <= Self.maxDataChunkBytes else {
                 throw ADBFileError.protocolError(stage: "RECV", detail: "DATA 分块长度 \(dataLen) 超过 64 KiB 上限")
             }
