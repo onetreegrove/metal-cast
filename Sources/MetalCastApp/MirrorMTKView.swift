@@ -9,6 +9,8 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     public let hudView = GameKeyMapHUDView()
 
     public var serial: String = ""
+    public var isReadOnly: Bool = false
+    public var rightClickAction: MirrorRightClickAction = .back
     private var markedTextStorage: String = ""
     private var trackingArea: NSTrackingArea?
 
@@ -86,6 +88,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        guard !isReadOnly else { return }
         if gameInputController.handleMouseDown(button: 0) {
             return
         }
@@ -94,6 +97,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     }
 
     public override func mouseUp(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.handleMouseUp(button: 0) {
             return
         }
@@ -103,14 +107,22 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        guard !isReadOnly else { return }
         if gameInputController.handleMouseDown(button: 1) {
             return
         }
-        // Normal mode: Right click defaults to Android BACK button
-        inputController.sendBack()
+        switch rightClickAction {
+        case .back:
+            inputController.sendBack()
+        case .home:
+            inputController.sendHome()
+        case .ignore:
+            break
+        }
     }
 
     public override func rightMouseUp(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.handleMouseUp(button: 1) {
             return
         }
@@ -118,24 +130,28 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func otherMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        guard !isReadOnly else { return }
         if gameInputController.handleMouseDown(button: event.buttonNumber) {
             return
         }
     }
 
     public override func otherMouseUp(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.handleMouseUp(button: event.buttonNumber) {
             return
         }
     }
 
     public override func mouseMoved(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY) {
             return
         }
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
             _ = gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY)
             return
@@ -145,6 +161,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     }
 
     public override func rightMouseDragged(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
             if gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY) {
                 return
@@ -153,6 +170,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     }
 
     public override func otherMouseDragged(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
             if gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY) {
                 return
@@ -161,6 +179,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     }
 
     public override func scrollWheel(with event: NSEvent) {
+        guard !isReadOnly else { return }
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
             return
         }
@@ -179,6 +198,11 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     public override func keyDown(with event: NSEvent) {
         // 1. Preserve Command shortcuts (Cmd+C, Cmd+V, Cmd+T, Cmd+B, etc.)
         if event.modifierFlags.contains(.command) {
+            super.keyDown(with: event)
+            return
+        }
+
+        guard !isReadOnly else {
             super.keyDown(with: event)
             return
         }
@@ -219,6 +243,10 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     }
 
     public override func keyUp(with event: NSEvent) {
+        guard !isReadOnly else {
+            super.keyUp(with: event)
+            return
+        }
         if gameInputController.handleKeyUp(with: event) {
             return
         }
@@ -227,6 +255,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
+        guard !isReadOnly else { return }
         let flags = event.modifierFlags
 
         switch event.keyCode {
@@ -260,6 +289,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public func insertText(_ string: Any, replacementRange: NSRange) {
         markedTextStorage = ""
+        guard !isReadOnly else { return }
         let text: String
         if let str = string as? String {
             text = str

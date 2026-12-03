@@ -3,6 +3,7 @@ import MetalCastCore
 
 public final class InputController: @unchecked Sendable {
     public var deviceSize: CGSize = CGSize(width: 720, height: 1600)
+    public var invertScroll: Bool = false
     public private(set) weak var connection: ScrcpyConnection?
 
     public init(connection: ScrcpyConnection? = nil) {
@@ -98,8 +99,9 @@ public final class InputController: @unchecked Sendable {
 
         // Scale discrete mouse wheel vs trackpad pixel deltas and match macOS vertical scroll direction
         let divisor = hasPreciseDeltas ? 40.0 : 3.0
+        let effectiveDeltaY = invertScroll ? -deltaY : deltaY
         let hNorm = max(-1.0, min(1.0, Double(-deltaX) / divisor))
-        let vNorm = max(-1.0, min(1.0, Double(deltaY) / divisor))
+        let vNorm = max(-1.0, min(1.0, Double(effectiveDeltaY) / divisor))
         let hScrollI16 = Int16(clamping: Int(round(hNorm * 32767.0)))
         let vScrollI16 = Int16(clamping: Int(round(vNorm * 32767.0)))
 
@@ -151,5 +153,21 @@ public final class InputController: @unchecked Sendable {
 
     public func setScreenPower(on: Bool) {
         connection?.sendControlMessage(.setScreenPower(on: on))
+    }
+
+    public func rotateDevice() {
+        connection?.sendControlMessage(.rotateDevice)
+    }
+
+    public func expandNotificationPanel() {
+        connection?.sendControlMessage(.expandNotificationPanel)
+    }
+
+    public func expandSettingsPanel() {
+        connection?.sendControlMessage(.expandSettingsPanel)
+    }
+
+    public func collapsePanels() {
+        connection?.sendControlMessage(.collapsePanels)
     }
 }

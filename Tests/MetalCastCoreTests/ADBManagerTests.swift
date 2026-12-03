@@ -129,4 +129,60 @@ struct ADBManagerTests {
         let ok = try await manager.connectWifi(ip: "192.168.1.50", port: 5555, timeout: 1.0)
         #expect(ok)
     }
+
+    @Test("buildServerArgs emits expected defaults and optional flags")
+    func buildServerArgsFlags() {
+        let defaultArgs = ADBManager.buildServerArgs(serial: "ABC123")
+        #expect(defaultArgs.contains("audio=true"))
+        #expect(defaultArgs.contains("control=true"))
+        #expect(defaultArgs.contains("audio_codec=raw"))
+        #expect(defaultArgs.contains("stay_awake=true"))
+        #expect(!defaultArgs.contains(where: { $0.hasPrefix("audio_dup=") }))
+        #expect(!defaultArgs.contains(where: { $0.hasPrefix("power_off_on_close=") }))
+        #expect(!defaultArgs.contains(where: { $0.hasPrefix("show_touches=") }))
+        #expect(!defaultArgs.contains(where: { $0.hasPrefix("clipboard_autosync=") }))
+        #expect(!defaultArgs.contains(where: { $0.hasPrefix("capture_orientation=") }))
+
+        let dupPlaybackArgs = ADBManager.buildServerArgs(
+            serial: "ABC123",
+            audio: true,
+            audioSource: "output",
+            audioDup: true,
+            stayAwake: false,
+            powerOffOnClose: true,
+            showTouches: true,
+            clipboardAutosync: false,
+            captureOrientation: "@90"
+        )
+        #expect(dupPlaybackArgs.contains("audio_source=playback"))
+        #expect(dupPlaybackArgs.contains("audio_dup=true"))
+        #expect(dupPlaybackArgs.contains("stay_awake=false"))
+        #expect(dupPlaybackArgs.contains("power_off_on_close=true"))
+        #expect(dupPlaybackArgs.contains("show_touches=true"))
+        #expect(dupPlaybackArgs.contains("clipboard_autosync=false"))
+        #expect(dupPlaybackArgs.contains("capture_orientation=@90"))
+
+        let micArgs = ADBManager.buildServerArgs(
+            serial: "ABC123",
+            audio: true,
+            audioSource: "mic",
+            audioDup: true
+        )
+        #expect(micArgs.contains("audio_source=mic"))
+        #expect(!micArgs.contains("audio_dup=true"))
+
+        let readOnlyArgs = ADBManager.buildServerArgs(
+            serial: "ABC123",
+            control: false,
+            stayAwake: true,
+            powerOffOnClose: true,
+            showTouches: true,
+            clipboardAutosync: false
+        )
+        #expect(readOnlyArgs.contains("control=false"))
+        #expect(!readOnlyArgs.contains(where: { $0.hasPrefix("stay_awake=") }))
+        #expect(!readOnlyArgs.contains(where: { $0.hasPrefix("power_off_on_close=") }))
+        #expect(!readOnlyArgs.contains(where: { $0.hasPrefix("show_touches=") }))
+        #expect(!readOnlyArgs.contains(where: { $0.hasPrefix("clipboard_autosync=") }))
+    }
 }

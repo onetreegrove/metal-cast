@@ -4,8 +4,18 @@ import MetalCastCore
 import MetalCastMedia
 
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate, DockToolbarDelegate {
+    private enum PrefKey {
+        static let originX = "MetalCast.MirrorWindow.OriginX"
+        static let originY = "MetalCast.MirrorWindow.OriginY"
+        static let videoHeight = "MetalCast.MirrorWindow.VideoHeight"
+        static let toolbarPosition = "MetalCast.MirrorWindow.ToolbarPosition"
+        static let toolbarHidden = "MetalCast.MirrorWindow.ToolbarHidden"
+    }
+
     public let serial: String
     public let deviceName: String
+    public let isReadOnly: Bool
+    public let isAudioEnabled: Bool
     private var initialWidth: CGFloat
     private var initialHeight: CGFloat
 
@@ -43,19 +53,77 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public var onClose: (() -> Void)?
 
-    public init(serial: String, deviceName: String, width: Int = 720, height: Int = 1600) {
+    public init(
+        serial: String,
+        deviceName: String,
+        width: Int = 720,
+        height: Int = 1600,
+        isReadOnly: Bool = false,
+        isAudioEnabled: Bool = true
+    ) {
         self.serial = serial
         self.deviceName = deviceName
+        self.isReadOnly = isReadOnly
+        self.isAudioEnabled = isAudioEnabled
         self.initialWidth = CGFloat(width)
         self.initialHeight = CGFloat(height)
 
-        let targetVideoHeight: CGFloat = 780
-        let targetVideoWidth = targetVideoHeight * (CGFloat(width) / CGFloat(height))
-        let initialWindowWidth = targetVideoWidth + rightToolbarWidth
-        let initialWindowHeight = targetVideoHeight
+        let defaults = UserDefaults.standard
+        let initialToolbarPosition: DockToolbarPosition = (defaults.string(forKey: PrefKey.toolbarPosition) == "bottom") ? .bottom : .right
+        let initialToolbarHidden = defaults.bool(forKey: PrefKey.toolbarHidden)
+        self.toolbarPosition = initialToolbarPosition
+        self.isToolbarHidden = initialToolbarHidden
+
+        let extraW: CGFloat = (initialToolbarPosition == .right && !initialToolbarHidden) ? rightToolbarWidth : 0
+        let extraH: CGFloat = (initialToolbarPosition == .bottom && !initialToolbarHidden) ? bottomToolbarHeight : 0
+
+        let rawVideoHeight: CGFloat = defaults.object(forKey: PrefKey.videoHeight) != nil
+            ? CGFloat(defaults.double(forKey: PrefKey.videoHeight))
+            : 780
+        let savedOrigin: NSPoint? = (defaults.object(forKey: PrefKey.originX) != nil && defaults.object(forKey: PrefKey.originY) != nil)
+            ? NSPoint(x: defaults.double(forKey: PrefKey.originX), y: defaults.double(forKey: PrefKey.originY))
+            : nil
+
+        let candidateScreen: NSScreen? = {
+            if let savedOrigin,
+               let matched = NSScreen.screens.first(where: {
+                   $0.visibleFrame.intersects(NSRect(origin: savedOrigin, size: NSSize(width: 240, height: 240)))
+               }) {
+                return matched
+            }
+            return NSScreen.main ?? NSScreen.screens.first
+        }()
+
+        var targetVideoHeight = max(240, rawVideoHeight)
+        var targetVideoWidth = round(targetVideoHeight * (CGFloat(width) / CGFloat(height)))
+        if let visible = candidateScreen?.visibleFrame {
+            let maxW = max(240, floor(visible.width * 0.90) - extraW)
+            let maxH = max(240, floor(visible.height * 0.90) - extraH)
+            if targetVideoWidth > maxW || targetVideoHeight > maxH {
+                let scale = min(maxW / max(1, targetVideoWidth), maxH / max(1, targetVideoHeight))
+                targetVideoWidth = floor(targetVideoWidth * scale)
+                targetVideoHeight = floor(targetVideoHeight * scale)
+            }
+        }
+
+        let initialWindowWidth = targetVideoWidth + extraW
+        let initialWindowHeight = targetVideoHeight + extraH
+
+        var initialOrigin = NSPoint(x: 120, y: 120)
+        if let savedOrigin,
+           let matchedScreen = NSScreen.screens.first(where: {
+               $0.visibleFrame.intersects(NSRect(origin: savedOrigin, size: NSSize(width: initialWindowWidth, height: initialWindowHeight)))
+           }) {
+            let visible = matchedScreen.visibleFrame
+            initialOrigin.x = max(visible.minX, min(savedOrigin.x, visible.maxX - initialWindowWidth))
+            initialOrigin.y = max(visible.minY, min(savedOrigin.y, visible.maxY - initialWindowHeight))
+        } else if let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            initialOrigin.x = max(visible.minX, min(initialOrigin.x, visible.maxX - initialWindowWidth))
+            initialOrigin.y = max(visible.minY, min(initialOrigin.y, visible.maxY - initialWindowHeight))
+        }
 
         let window = MirrorWindow(
-            contentRect: NSRect(x: 120, y: 120, width: initialWindowWidth, height: initialWindowHeight),
+            contentRect: NSRect(x: initialOrigin.x, y: initialOrigin.y, width: initialWindowWidth, height: initialWindowHeight),
             styleMask: [.closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -106,6 +174,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         // 1. Mirror MTKView - Pure Phone Video Surface
         mtkView = MirrorMTKView(frame: .zero)
         mtkView.serial = self.serial
+        mtkView.isReadOnly = self.isReadOnly
         mtkView.inputController.deviceSize = CGSize(width: initialWidth, height: initialHeight)
         mtkView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(mtkView)
@@ -120,7 +189,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         // 2. Dock Toolbar View - Completely Outside MTKView
         toolbarView = DockToolbarView(position: toolbarPosition)
         toolbarView.delegate = self
-        toolbarView.setAudioEnabled(SessionManager.shared.isAudioEnabled)
+        toolbarView.setAudioEnabled(self.isAudioEnabled)
+        toolbarView.setReadOnlyMode(self.isReadOnly)
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(toolbarView)
 
@@ -215,13 +285,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             if flags == .command {
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "b":
+                    guard !self.isReadOnly else { return event }
                     self.toolbarDidClickBack()
                     return nil
                 case "h":
+                    guard !self.isReadOnly else { return event }
                     self.toolbarDidClickHome()
                     return nil
                 case "s":
+                    guard !self.isReadOnly else { return event }
                     self.toolbarDidClickRecents()
+                    return nil
+                case "r":
+                    guard !self.isReadOnly else { return event }
+                    self.toolbarDidClickRotate()
+                    return nil
+                case "n":
+                    guard !self.isReadOnly else { return event }
+                    self.toolbarDidClickNotificationPanel()
                     return nil
                 case "t":
                     self.toggleToolbarVisibility()
@@ -232,10 +313,19 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             } else if flags == [.command, .shift] {
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "p":
+                    guard !self.isReadOnly else { return event }
                     self.toolbarView.toggleScreenPower()
                     return nil
                 case "s":
                     self.toolbarDidClickScreenshot()
+                    return nil
+                case "n":
+                    guard !self.isReadOnly else { return event }
+                    self.mtkView.inputController.expandSettingsPanel()
+                    return nil
+                case "c":
+                    guard !self.isReadOnly else { return event }
+                    self.mtkView.inputController.collapsePanels()
                     return nil
                 default:
                     break
@@ -264,18 +354,21 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         isToolbarHidden.toggle()
         applyLayoutConstraints()
 
-        var frame = window.frame
-        if toolbarPosition == .right {
-            let delta = isToolbarHidden ? -rightToolbarWidth : rightToolbarWidth
-            frame.size.width += delta
-            frame.origin.x -= delta / 2
-        } else {
-            let delta = isToolbarHidden ? -bottomToolbarHeight : bottomToolbarHeight
-            frame.size.height += delta
-            frame.origin.y -= delta / 2
+        if !window.styleMask.contains(.fullScreen) {
+            var frame = window.frame
+            if toolbarPosition == .right {
+                let delta = isToolbarHidden ? -rightToolbarWidth : rightToolbarWidth
+                frame.size.width += delta
+                frame.origin.x -= delta / 2
+            } else {
+                let delta = isToolbarHidden ? -bottomToolbarHeight : bottomToolbarHeight
+                frame.size.height += delta
+                frame.origin.y -= delta / 2
+            }
+            window.setFrame(frame, display: true, animate: true)
+            window.invalidateShadow()
         }
-        window.setFrame(frame, display: true, animate: true)
-        window.invalidateShadow()
+        saveWindowGeometry()
     }
 
     public func attachConnection(_ connection: ScrcpyConnection) {
@@ -289,6 +382,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func setScreenPowerVisual(isOff: Bool) {
         toolbarView.setScreenOff(isOff)
+    }
+
+    public func applyLiveInputPreferences(rightClickAction: MirrorRightClickAction, invertScroll: Bool) {
+        mtkView.rightClickAction = rightClickAction
+        mtkView.inputController.invertScroll = invertScroll
     }
 
     public func setAlwaysOnTop(_ enabled: Bool) {
@@ -397,6 +495,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowWillClose(_ notification: Notification) {
+        saveWindowGeometry()
         let closeHandler = onClose
         teardown()
         closeHandler?()
@@ -441,32 +540,66 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         window?.invalidateShadow()
     }
 
+    public func windowDidMove(_ notification: Notification) {
+        saveWindowGeometry()
+    }
+
     public func windowDidResize(_ notification: Notification) {
         window?.invalidateShadow()
+    }
+
+    public func windowDidEndLiveResize(_ notification: Notification) {
+        saveWindowGeometry()
+    }
+
+    private func saveWindowGeometry() {
+        let defaults = UserDefaults.standard
+        defaults.set(toolbarPosition == .bottom ? "bottom" : "right", forKey: PrefKey.toolbarPosition)
+        defaults.set(isToolbarHidden, forKey: PrefKey.toolbarHidden)
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        let videoHeight = currentVideoHeight(windowHeight: window.frame.height)
+        defaults.set(Double(window.frame.origin.x), forKey: PrefKey.originX)
+        defaults.set(Double(window.frame.origin.y), forKey: PrefKey.originY)
+        defaults.set(Double(videoHeight), forKey: PrefKey.videoHeight)
     }
 
     // MARK: - DockToolbarDelegate
 
     public func toolbarDidToggleGameKeyMap() {
+        guard !isReadOnly else { return }
         mtkView.gameInputController.toggleGameMode()
         toolbarView.setGameModeActive(mtkView.gameInputController.isGameModeActive)
     }
 
     public func toolbarDidClickBack() {
+        guard !isReadOnly else { return }
         mtkView.inputController.sendBack()
     }
 
     public func toolbarDidClickHome() {
+        guard !isReadOnly else { return }
         mtkView.inputController.sendHome()
     }
 
     public func toolbarDidClickRecents() {
+        guard !isReadOnly else { return }
         mtkView.inputController.sendAppSwitch()
     }
 
     public func toolbarDidToggleScreenPower(_ isOff: Bool) {
+        guard !isReadOnly else { return }
         print("🌙 [ScreenPower] 手机屏幕物理电源: \(isOff ? "熄灭 (投屏保持)" : "点亮")")
         mtkView.inputController.setScreenPower(on: !isOff)
+    }
+
+    public func toolbarDidClickRotate() {
+        guard !isReadOnly else { return }
+        mtkView.inputController.rotateDevice()
+    }
+
+    public func toolbarDidClickNotificationPanel() {
+        guard !isReadOnly else { return }
+        mtkView.inputController.expandNotificationPanel()
     }
 
     public func toolbarDidToggleAudioMute(_ isMuted: Bool) {
@@ -475,18 +608,23 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func toolbarDidClickVolumeUp() {
+        guard !isReadOnly else { return }
         mtkView.inputController.sendVolumeUp()
     }
 
     public func toolbarDidClickVolumeDown() {
+        guard !isReadOnly else { return }
         mtkView.inputController.sendVolumeDown()
     }
 
     public func toolbarDidClickPower() {
+        guard !isReadOnly else { return }
         mtkView.inputController.sendPower()
     }
 
     public func toolbarDidClickScreenshot() {
+        let copyOnly = SessionManager.shared.screenshotCopyOnly
+        let targetDir = SessionManager.shared.resolvedScreenshotDirectoryURL
         let pixelBuffer = renderer?.latestFrame()
         var fallbackImage: CGImage?
 
@@ -519,13 +657,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             let bitmap = NSBitmapImageRep(cgImage: cgImage)
             let pngData = bitmap.representation(using: .png, properties: [:])
 
-            if let pngData {
+            if !copyOnly, let pngData {
+                try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
                 let formatter = DateFormatter()
                 formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
                 let dateStr = formatter.string(from: Date())
-                let desktopUrl = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/MetalCast_\(dateStr).png")
-                try? pngData.write(to: desktopUrl)
-                print("📸 [Screenshot] 手机原画级无损截图已保存至桌面: \(desktopUrl.path) (\(cgImage.width)x\(cgImage.height))")
+                let targetUrl = targetDir.appendingPathComponent("MetalCast_\(dateStr).png")
+                try? pngData.write(to: targetUrl)
+                print("📸 [Screenshot] 手机原画级无损截图已保存: \(targetUrl.path) (\(cgImage.width)x\(cgImage.height))")
+            } else if copyOnly {
+                print("📸 [Screenshot] 已复制原画级截图至剪贴板 (\(cgImage.width)x\(cgImage.height))")
             }
 
             DispatchQueue.main.async {
@@ -546,20 +687,23 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         applyLayoutConstraints()
         toolbarView.setPosition(newPosition)
 
-        // Adjust window dimensions smoothly
-        var frame = window.frame
-        if newPosition == .bottom {
-            // Switched from right to bottom: remove right width, add bottom height
-            frame.size.width -= rightToolbarWidth
-            frame.size.height += bottomToolbarHeight
-        } else {
-            // Switched from bottom to right: remove bottom height, add right width
-            frame.size.height -= bottomToolbarHeight
-            frame.size.width += rightToolbarWidth
-        }
+        if !window.styleMask.contains(.fullScreen) {
+            // Adjust window dimensions smoothly
+            var frame = window.frame
+            if newPosition == .bottom {
+                // Switched from right to bottom: remove right width, add bottom height
+                frame.size.width -= rightToolbarWidth
+                frame.size.height += bottomToolbarHeight
+            } else {
+                // Switched from bottom to right: remove bottom height, add right width
+                frame.size.height -= bottomToolbarHeight
+                frame.size.width += rightToolbarWidth
+            }
 
-        window.setFrame(frame, display: true, animate: true)
-        window.invalidateShadow()
+            window.setFrame(frame, display: true, animate: true)
+            window.invalidateShadow()
+        }
+        saveWindowGeometry()
     }
 
     public func toolbarDidClickHide() {

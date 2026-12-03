@@ -4,6 +4,7 @@ import Network
 public final class ScrcpyConnection: @unchecked Sendable {
     public let port: UInt16
     public let audioEnabled: Bool
+    public let controlEnabled: Bool
 
     private var listener: NWListener?
     private var videoConnection: NWConnection?
@@ -29,9 +30,10 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private var isAudioDisabledByDevice = false
     private var hasDisconnected = false
 
-    public init(port: UInt16 = 27183, audioEnabled: Bool = true) {
+    public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true) {
         self.port = port
         self.audioEnabled = audioEnabled
+        self.controlEnabled = controlEnabled
     }
 
     /// Starts listening for incoming connections from scrcpy-server and awaits listener readiness.
@@ -106,7 +108,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             } else if self.audioEnabled && index == 2 {
                 self.audioConnection = connection
                 self.readAudioStream(connection)
-            } else if (!self.audioEnabled && index == 2) || (self.audioEnabled && index == 3) {
+            } else if self.controlEnabled && ((!self.audioEnabled && index == 2) || (self.audioEnabled && index == 3)) {
                 self.controlConnection = connection
                 self.readControlStream(connection)
             }

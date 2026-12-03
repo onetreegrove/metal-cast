@@ -364,7 +364,7 @@ public struct DashboardView: View {
             signalMetric("帧率", fpsLabel(session.selectedFps))
             signalMetric("码率", "\(session.selectedBitrate / 1_000_000) Mbps")
             signalMetric("编码", session.selectedCodec == "h265" ? "H.265" : "H.264")
-            signalMetric("音频", session.isAudioEnabled ? "Mac 转发" : "关闭")
+            signalMetric("音频", session.isAudioEnabled ? (session.audioSource == .mic ? "麦克风" : "Mac 转发") : "关闭")
             signalMetric("映射", shortKeyMapName)
         }
     }
@@ -470,6 +470,8 @@ public struct DashboardView: View {
                         description: "保持电脑端持续渲染与触控操作，显著降低手机发热",
                         isOn: $session.screenOffOnStart
                     )
+                    .disabled(session.readOnlyMode)
+                    .opacity(session.readOnlyMode ? 0.45 : 1.0)
 
                     insetToggleRow(
                         title: "投屏窗口置顶显示",
@@ -482,6 +484,8 @@ public struct DashboardView: View {
                         description: "投屏期间阻止设备自动休眠锁屏，避免中断操作",
                         isOn: $session.stayAwake
                     )
+                    .disabled(session.readOnlyMode)
+                    .opacity(session.readOnlyMode ? 0.45 : 1.0)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
@@ -700,6 +704,133 @@ public struct DashboardView: View {
                     description: "将本地 APK 拖入投屏画面自动静默安装；拖入普通文件则快速推送至手机 Download 目录。"
                 )
             }
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 12) {
+                MCCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("音频、画面与设备进阶")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(MCTheme.textPrimary)
+                            Spacer()
+                            Text("连接后生效 · 音量即时生效")
+                                .font(.system(size: 11))
+                                .foregroundColor(MCTheme.textTertiary)
+                        }
+
+                        audioVolumeRow
+                            .disabled(!session.isAudioEnabled)
+                            .opacity(session.isAudioEnabled ? 1.0 : 0.45)
+
+                        labeledSegment("音频来源") {
+                            MCSegmentedControl(
+                                options: MirrorAudioSource.allCases.map {
+                                    .init($0.title, value: $0)
+                                },
+                                selection: $session.audioSource
+                            )
+                        }
+                        .disabled(!session.isAudioEnabled)
+                        .opacity(session.isAudioEnabled ? 1.0 : 0.45)
+
+                        labeledSegment("采集方向锁定") {
+                            MCSegmentedControl(
+                                options: MirrorCaptureOrientation.allCases.map {
+                                    .init($0.title, value: $0)
+                                },
+                                selection: $session.captureOrientation
+                            )
+                        }
+
+                        insetToggleRow(
+                            title: "手机端保留发声",
+                            description: "Android 13+ 转发音频时保留手机扬声器同时播放",
+                            isOn: $session.audioDuplicate
+                        )
+                        .disabled(!session.isAudioEnabled || session.audioSource == .mic)
+                        .opacity((!session.isAudioEnabled || session.audioSource == .mic) ? 0.45 : 1.0)
+
+                        insetToggleRow(
+                            title: "关闭投屏时自动息屏",
+                            description: "结束投屏或关闭窗口时自动熄灭手机屏幕",
+                            isOn: $session.powerOffOnClose
+                        )
+                        .disabled(session.readOnlyMode)
+                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+
+                        insetToggleRow(
+                            title: "显示触控点",
+                            description: "在手机画面上显示触控白点，便于演示或键位调试",
+                            isOn: $session.showTouches
+                        )
+                        .disabled(session.readOnlyMode)
+                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                .frame(maxWidth: .infinity)
+
+                MCCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("输入、剪贴板与截图偏好")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(MCTheme.textPrimary)
+                            Spacer()
+                            Text("大部分支持实时生效")
+                                .font(.system(size: 11))
+                                .foregroundColor(MCTheme.textTertiary)
+                        }
+
+                        insetToggleRow(
+                            title: "双向剪贴板自动同步",
+                            description: "关闭后不再自动互通 Mac 与手机剪贴板内容",
+                            isOn: $session.clipboardSyncEnabled
+                        )
+                        .disabled(session.readOnlyMode)
+                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+
+                        insetToggleRow(
+                            title: "只读投屏模式",
+                            description: "仅观看画面并禁用键鼠触控回传，防止误操作",
+                            isOn: $session.readOnlyMode
+                        )
+
+                        insetToggleRow(
+                            title: "反转滚轮方向",
+                            description: "切换投屏窗口内的垂直滚轮滚动方向，即时生效",
+                            isOn: $session.invertScroll
+                        )
+                        .disabled(session.readOnlyMode)
+                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+
+                        labeledSegment("鼠标右键行为") {
+                            MCSegmentedControl(
+                                options: MirrorRightClickAction.allCases.map {
+                                    .init($0.title, value: $0)
+                                },
+                                selection: $session.rightClickAction
+                            )
+                        }
+                        .disabled(session.readOnlyMode)
+                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+
+                        insetToggleRow(
+                            title: "截图仅复制到剪贴板",
+                            description: "截图后直接写入剪贴板，不保存 PNG 文件到磁盘",
+                            isOn: $session.screenshotCopyOnly
+                        )
+
+                        screenshotDirectoryRow
+                            .disabled(session.screenshotCopyOnly)
+                            .opacity(session.screenshotCopyOnly ? 0.45 : 1.0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .fixedSize(horizontal: false, vertical: true)
 
             MCCard(padding: 16) {
                 VStack(alignment: .leading, spacing: 12) {
@@ -721,9 +852,13 @@ public struct DashboardView: View {
                         spacing: 10
                     ) {
                         shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
-                        shortcutRow("原画截图至桌面", keys: ["Cmd", "Shift", "S"])
+                        shortcutRow("原画级截图", keys: ["Cmd", "Shift", "S"])
                         shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
                         shortcutRow("键鼠视角锁定 / 释放", keys: ["~"])
+                        shortcutRow("旋转手机屏幕", keys: ["Cmd", "R"])
+                        shortcutRow("展开通知栏", keys: ["Cmd", "N"])
+                        shortcutRow("展开快捷设置", keys: ["Cmd", "Shift", "N"])
+                        shortcutRow("收起下拉面板", keys: ["Cmd", "Shift", "C"])
                         shortcutRow("返回（Back）", keys: ["Cmd", "B"])
                         shortcutRow("主屏幕（Home）", keys: ["Cmd", "H"])
                         shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
@@ -731,6 +866,79 @@ public struct DashboardView: View {
                 }
             }
         }
+    }
+
+    private var audioVolumeRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Mac 播放音量")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(MCTheme.textPrimary)
+                Spacer()
+                Text("\(Int(round(session.audioVolume * 100)))%")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(MCTheme.textSecondary)
+                    .monospacedDigit()
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: session.audioVolume <= 0.001 ? "speaker.slash" : "speaker.wave.2")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(MCTheme.textSecondary)
+                    .frame(width: 14)
+                Slider(value: $session.audioVolume, in: 0...1)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                .fill(MCTheme.cardSubtle)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+        )
+    }
+
+    private var screenshotDirectoryRow: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("截图保存目录")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(MCTheme.textPrimary)
+                Text(session.screenshotDirectoryDisplayName)
+                    .font(.system(size: 11))
+                    .foregroundColor(MCTheme.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 8)
+
+            if session.hasValidCustomScreenshotDirectory {
+                Button("默认") {
+                    session.screenshotDirectoryPath = ""
+                }
+                .buttonStyle(MCButtonStyle(.ghost, compact: true))
+            }
+
+            Button("选择…") {
+                chooseScreenshotDirectory()
+            }
+            .buttonStyle(MCButtonStyle(.secondary, compact: true))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                .fill(MCTheme.cardSubtle)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+        )
     }
 
     private func shortcutRow(_ label: String, keys: [String]) -> some View {
@@ -767,8 +975,9 @@ public struct DashboardView: View {
                     .foregroundColor(MCTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Bottom Status Bar
@@ -850,6 +1059,19 @@ public struct DashboardView: View {
             }
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir.path)
             keyMap.refreshPresets()
+        }
+    }
+
+    private func chooseScreenshotDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择截图保存目录"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = session.resolvedScreenshotDirectoryURL
+        if panel.runModal() == .OK, let url = panel.url {
+            session.screenshotDirectoryPath = url.path
         }
     }
 }

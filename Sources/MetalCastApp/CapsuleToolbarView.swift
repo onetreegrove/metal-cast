@@ -11,6 +11,8 @@ public protocol DockToolbarDelegate: AnyObject {
     func toolbarDidClickRecents()
     func toolbarDidToggleGameKeyMap()
     func toolbarDidToggleScreenPower(_ isOff: Bool)
+    func toolbarDidClickRotate()
+    func toolbarDidClickNotificationPanel()
     func toolbarDidToggleAudioMute(_ isMuted: Bool)
     func toolbarDidClickScreenshot()
     func toolbarDidClickVolumeUp()
@@ -28,9 +30,11 @@ public final class DockToolbarView: NSVisualEffectView {
     private var isAudioMuted = false
     private var isAudioEnabled = true
     private var isGameModeActive = false
+    private var isReadOnly = false
     private var moonButton: ToolBarButton?
     private var audioMuteButton: ToolBarButton?
     private var gameButton: ToolBarButton?
+    private var controlButtons: [ToolBarButton] = []
     private var stackView: NSStackView!
     private var scrollView: NSScrollView!
     private var documentContainer: FlippedToolbarDocumentView!
@@ -40,6 +44,18 @@ public final class DockToolbarView: NSVisualEffectView {
     public func setGameModeActive(_ isActive: Bool) {
         self.isGameModeActive = isActive
         self.gameButton?.activeTone = isActive ? .green : .none
+    }
+
+    public func setReadOnlyMode(_ readOnly: Bool) {
+        self.isReadOnly = readOnly
+        applyReadOnlyState()
+    }
+
+    private func applyReadOnlyState() {
+        for btn in controlButtons {
+            btn.isEnabled = !isReadOnly
+            btn.alphaValue = isReadOnly ? 0.35 : 1.0
+        }
     }
 
     public func setAudioEnabled(_ enabled: Bool) {
@@ -205,6 +221,8 @@ public final class DockToolbarView: NSVisualEffectView {
     }
 
     private func buildButtons() {
+        controlButtons.removeAll()
+
         // Navigation buttons
         let backBtn = createButton(systemName: "chevron.backward", fallbackText: "‹", tooltip: "返回 (Back · Cmd+B / Esc)") { [weak self] in
             self?.delegate?.toolbarDidClickBack()
@@ -235,7 +253,15 @@ public final class DockToolbarView: NSVisualEffectView {
         gameBtn.activeTone = isGameModeActive ? .green : .none
         self.gameButton = gameBtn
 
-        let snapBtn = createButton(systemName: "camera.fill", fallbackText: "⊞", tooltip: "保存高清截图至桌面并写入剪贴板 (Cmd+Shift+S)") { [weak self] in
+        let rotateBtn = createButton(systemName: "rotate.right", fallbackText: "↻", tooltip: "旋转手机屏幕 (Cmd+R)") { [weak self] in
+            self?.delegate?.toolbarDidClickRotate()
+        }
+
+        let notifBtn = createButton(systemName: "bell.badge", fallbackText: "☰", tooltip: "展开手机通知栏 (Cmd+N)") { [weak self] in
+            self?.delegate?.toolbarDidClickNotificationPanel()
+        }
+
+        let snapBtn = createButton(systemName: "camera.fill", fallbackText: "⊞", tooltip: "截图并写入剪贴板 (Cmd+Shift+S)") { [weak self] in
             self?.delegate?.toolbarDidClickScreenshot()
         }
 
@@ -285,10 +311,16 @@ public final class DockToolbarView: NSVisualEffectView {
             self?.delegate?.toolbarDidClickHide()
         }
 
+        controlButtons = [
+            backBtn, homeBtn, recentsBtn,
+            gameBtn, screenBtn, rotateBtn, notifBtn, volUpBtn, volDownBtn, powerBtn
+        ]
+        applyReadOnlyState()
+
         let items: [NSView] = [
             backBtn, homeBtn, recentsBtn,
             sep1,
-            gameBtn, screenBtn, snapBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
+            gameBtn, screenBtn, rotateBtn, notifBtn, snapBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
             sep2,
             posBtn, hideBtn
         ]
@@ -366,6 +398,15 @@ private final class ToolBarButton: NSButton {
         }
     }
 
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled {
+                isHovered = false
+            }
+            updateVisualAppearance()
+        }
+    }
+
     init(action: @escaping () -> Void) {
         self.actionClosure = action
         super.init(frame: .zero)
@@ -398,6 +439,7 @@ private final class ToolBarButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
         isHovered = true
         updateVisualAppearance()
     }
@@ -426,8 +468,9 @@ private final class ToolBarButton: NSButton {
                 layer?.borderColor = MCTheme.nsDockActiveDangerBorder.cgColor
                 layer?.borderWidth = 1
             case .none:
-                contentTintColor = isHovered ? .labelColor : MCTheme.nsDockIcon
-                layer?.backgroundColor = isHovered ? MCTheme.nsDockHover.cgColor : NSColor.clear.cgColor
+                let hovered = isHovered && isEnabled
+                contentTintColor = hovered ? .labelColor : MCTheme.nsDockIcon
+                layer?.backgroundColor = hovered ? MCTheme.nsDockHover.cgColor : NSColor.clear.cgColor
                 layer?.borderColor = NSColor.clear.cgColor
                 layer?.borderWidth = 0
             }

@@ -346,8 +346,8 @@ public actor ADBManager {
         }
     }
 
-    /// Launches the scrcpy-server on device using app_process
-    public func executeServer(
+    /// Builds the argument vector passed to `adb` for launching `scrcpy-server`.
+    public static func buildServerArgs(
         serial: String,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = "4.1",
@@ -358,11 +358,16 @@ public actor ADBManager {
         control: Bool = true,
         audio: Bool = true,
         audioCodec: String = "raw",
+        audioSource: String = "output",
+        audioDup: Bool = false,
         videoCodec: String = "h264",
         stayAwake: Bool = true,
-        scid: UInt32? = nil,
-        onLog: (@Sendable (String) -> Void)? = nil
-    ) throws -> Process {
+        powerOffOnClose: Bool = false,
+        showTouches: Bool = false,
+        clipboardAutosync: Bool = true,
+        captureOrientation: String? = nil,
+        scid: UInt32? = nil
+    ) -> [String] {
         var args = [
             "-s", serial, "shell",
             "CLASSPATH=\(serverRemotePath)",
@@ -373,12 +378,34 @@ public actor ADBManager {
             "video_codec=\(videoCodec)",
             "audio=\(audio)",
             "control=\(control)",
-            "stay_awake=\(stayAwake)",
             "log_level=info"
         ]
 
         if audio {
             args.append("audio_codec=\(audioCodec)")
+            if audioDup && audioSource != "mic" {
+                args.append("audio_source=playback")
+                args.append("audio_dup=true")
+            } else if audioSource != "output" {
+                args.append("audio_source=\(audioSource)")
+            }
+        }
+
+        if control {
+            args.append("stay_awake=\(stayAwake)")
+            if powerOffOnClose {
+                args.append("power_off_on_close=true")
+            }
+            if showTouches {
+                args.append("show_touches=true")
+            }
+            if !clipboardAutosync {
+                args.append("clipboard_autosync=false")
+            }
+        }
+
+        if let captureOrientation, !captureOrientation.isEmpty {
+            args.append("capture_orientation=\(captureOrientation)")
         }
 
         if let scid = scid {
@@ -395,6 +422,54 @@ public actor ADBManager {
         if tunnelForward {
             args.append("tunnel_forward=true")
         }
+
+        return args
+    }
+
+    /// Launches the scrcpy-server on device using app_process
+    public func executeServer(
+        serial: String,
+        serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
+        version: String = "4.1",
+        maxSize: UInt16 = 0,
+        bitRate: UInt32 = 16_000_000,
+        maxFps: UInt16 = 120,
+        tunnelForward: Bool = false,
+        control: Bool = true,
+        audio: Bool = true,
+        audioCodec: String = "raw",
+        audioSource: String = "output",
+        audioDup: Bool = false,
+        videoCodec: String = "h264",
+        stayAwake: Bool = true,
+        powerOffOnClose: Bool = false,
+        showTouches: Bool = false,
+        clipboardAutosync: Bool = true,
+        captureOrientation: String? = nil,
+        scid: UInt32? = nil,
+        onLog: (@Sendable (String) -> Void)? = nil
+    ) throws -> Process {
+        let args = Self.buildServerArgs(
+            serial: serial,
+            serverRemotePath: serverRemotePath,
+            version: version,
+            maxSize: maxSize,
+            bitRate: bitRate,
+            maxFps: maxFps,
+            tunnelForward: tunnelForward,
+            control: control,
+            audio: audio,
+            audioCodec: audioCodec,
+            audioSource: audioSource,
+            audioDup: audioDup,
+            videoCodec: videoCodec,
+            stayAwake: stayAwake,
+            powerOffOnClose: powerOffOnClose,
+            showTouches: showTouches,
+            clipboardAutosync: clipboardAutosync,
+            captureOrientation: captureOrientation,
+            scid: scid
+        )
 
         return try runner.spawn(args: args, onOutput: onLog)
     }

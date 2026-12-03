@@ -16,18 +16,188 @@ public final class SessionManager: ObservableObject {
     @Published public private(set) var mirroringSerial: String?
     @Published public var statusMessage = "就绪"
 
-    @Published public var selectedResolution: UInt16 = 0 // 0 = 原生
-    @Published public var selectedFps: UInt16 = 0        // 0 = 自适应
-    @Published public var selectedBitrate: UInt32 = 16_000_000
-    @Published public var selectedCodec: String = "h264" // "h264" 或 "h265"
-    @Published public var isAudioEnabled: Bool = true    // 低延迟音频转发开关
-    @Published public var screenOffOnStart: Bool = false
-    @Published public var stayAwake: Bool = true
+    private enum PrefKey {
+        static let selectedResolution = "MetalCast.Pref.selectedResolution"
+        static let selectedFps = "MetalCast.Pref.selectedFps"
+        static let selectedBitrate = "MetalCast.Pref.selectedBitrate"
+        static let selectedCodec = "MetalCast.Pref.selectedCodec"
+        static let isAudioEnabled = "MetalCast.Pref.isAudioEnabled"
+        static let screenOffOnStart = "MetalCast.Pref.screenOffOnStart"
+        static let stayAwake = "MetalCast.Pref.stayAwake"
+        static let alwaysOnTop = "MetalCast.Pref.alwaysOnTop"
+        static let audioVolume = "MetalCast.Pref.audioVolume"
+        static let audioSource = "MetalCast.Pref.audioSource"
+        static let audioDuplicate = "MetalCast.Pref.audioDuplicate"
+        static let clipboardSyncEnabled = "MetalCast.Pref.clipboardSyncEnabled"
+        static let powerOffOnClose = "MetalCast.Pref.powerOffOnClose"
+        static let showTouches = "MetalCast.Pref.showTouches"
+        static let readOnlyMode = "MetalCast.Pref.readOnlyMode"
+        static let captureOrientation = "MetalCast.Pref.captureOrientation"
+        static let rightClickAction = "MetalCast.Pref.rightClickAction"
+        static let invertScroll = "MetalCast.Pref.invertScroll"
+        static let screenshotCopyOnly = "MetalCast.Pref.screenshotCopyOnly"
+        static let screenshotDirectoryPath = "MetalCast.Pref.screenshotDirectoryPath"
+    }
+
+    @Published public var selectedResolution: UInt16 = 0 { // 0 = 原生
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(Int(selectedResolution), forKey: PrefKey.selectedResolution)
+        }
+    }
+    @Published public var selectedFps: UInt16 = 0 {        // 0 = 自适应
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(Int(selectedFps), forKey: PrefKey.selectedFps)
+        }
+    }
+    @Published public var selectedBitrate: UInt32 = 16_000_000 {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(Int(selectedBitrate), forKey: PrefKey.selectedBitrate)
+        }
+    }
+    @Published public var selectedCodec: String = "h264" { // "h264" 或 "h265"
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(selectedCodec, forKey: PrefKey.selectedCodec)
+        }
+    }
+    @Published public var isAudioEnabled: Bool = true {    // 低延迟音频转发开关
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(isAudioEnabled, forKey: PrefKey.isAudioEnabled)
+        }
+    }
+    @Published public var screenOffOnStart: Bool = false {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(screenOffOnStart, forKey: PrefKey.screenOffOnStart)
+        }
+    }
+    @Published public var stayAwake: Bool = true {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(stayAwake, forKey: PrefKey.stayAwake)
+        }
+    }
     @Published public var alwaysOnTop: Bool = false {
         didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(alwaysOnTop, forKey: PrefKey.alwaysOnTop)
             mirrorWindowController?.setAlwaysOnTop(alwaysOnTop)
         }
     }
+    @Published public var audioVolume: Float = 1.0 {
+        didSet {
+            let clamped = max(0, min(1, audioVolume))
+            if clamped != audioVolume {
+                audioVolume = clamped
+                return
+            }
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(clamped, forKey: PrefKey.audioVolume)
+            audioPlayer?.volume = clamped
+        }
+    }
+    @Published public var audioSource: MirrorAudioSource = .output {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(audioSource.rawValue, forKey: PrefKey.audioSource)
+        }
+    }
+    @Published public var audioDuplicate: Bool = false {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(audioDuplicate, forKey: PrefKey.audioDuplicate)
+        }
+    }
+    @Published public var clipboardSyncEnabled: Bool = true {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(clipboardSyncEnabled, forKey: PrefKey.clipboardSyncEnabled)
+            guard isRunning, !activeSessionReadOnly else { return }
+            if clipboardSyncEnabled, let activeConnection {
+                ClipboardManager.shared.startMonitoring(connection: activeConnection)
+            } else {
+                ClipboardManager.shared.stopMonitoring()
+            }
+        }
+    }
+    @Published public var powerOffOnClose: Bool = false {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(powerOffOnClose, forKey: PrefKey.powerOffOnClose)
+        }
+    }
+    @Published public var showTouches: Bool = false {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(showTouches, forKey: PrefKey.showTouches)
+        }
+    }
+    @Published public var readOnlyMode: Bool = false {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(readOnlyMode, forKey: PrefKey.readOnlyMode)
+        }
+    }
+    @Published public var captureOrientation: MirrorCaptureOrientation = .auto {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(captureOrientation.rawValue, forKey: PrefKey.captureOrientation)
+        }
+    }
+    @Published public var rightClickAction: MirrorRightClickAction = .back {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(rightClickAction.rawValue, forKey: PrefKey.rightClickAction)
+            mirrorWindowController?.applyLiveInputPreferences(rightClickAction: rightClickAction, invertScroll: invertScroll)
+        }
+    }
+    @Published public var invertScroll: Bool = false {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(invertScroll, forKey: PrefKey.invertScroll)
+            mirrorWindowController?.applyLiveInputPreferences(rightClickAction: rightClickAction, invertScroll: invertScroll)
+        }
+    }
+    @Published public var screenshotCopyOnly: Bool = false {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(screenshotCopyOnly, forKey: PrefKey.screenshotCopyOnly)
+        }
+    }
+    @Published public var screenshotDirectoryPath: String = "" {
+        didSet {
+            guard !isRestoringPreferences else { return }
+            UserDefaults.standard.set(screenshotDirectoryPath, forKey: PrefKey.screenshotDirectoryPath)
+        }
+    }
+
+    public var hasValidCustomScreenshotDirectory: Bool {
+        let trimmed = screenshotDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    public var resolvedScreenshotDirectoryURL: URL {
+        if hasValidCustomScreenshotDirectory {
+            let trimmed = screenshotDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            return URL(fileURLWithPath: trimmed)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+    }
+
+    public var screenshotDirectoryDisplayName: String {
+        guard hasValidCustomScreenshotDirectory else { return "桌面 (Desktop)" }
+        let trimmed = screenshotDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed as NSString).abbreviatingWithTildeInPath
+    }
+
+    private var isRestoringPreferences = false
+    private var activeSessionReadOnly = false
 
     private var activeConnection: ScrcpyConnection?
     private var activeProcess: Process?
@@ -42,7 +212,57 @@ public final class SessionManager: ObservableObject {
     private var isStartingTracking = false
     private var sessionGeneration: UInt64 = 0
 
-    public init() {}
+    public init() {
+        restorePreferences()
+    }
+
+    private func restorePreferences() {
+        isRestoringPreferences = true
+        defer { isRestoringPreferences = false }
+
+        let defaults = UserDefaults.standard
+        selectedResolution = loadUInt16(PrefKey.selectedResolution, from: defaults, default: 0)
+        selectedFps = loadUInt16(PrefKey.selectedFps, from: defaults, default: 0)
+        selectedBitrate = loadUInt32(PrefKey.selectedBitrate, from: defaults, default: 16_000_000)
+        if let codec = defaults.string(forKey: PrefKey.selectedCodec), codec == "h264" || codec == "h265" {
+            selectedCodec = codec
+        }
+        isAudioEnabled = loadBool(PrefKey.isAudioEnabled, from: defaults, default: true)
+        screenOffOnStart = loadBool(PrefKey.screenOffOnStart, from: defaults, default: false)
+        stayAwake = loadBool(PrefKey.stayAwake, from: defaults, default: true)
+        alwaysOnTop = loadBool(PrefKey.alwaysOnTop, from: defaults, default: false)
+        audioVolume = max(0, min(1, loadFloat(PrefKey.audioVolume, from: defaults, default: 1.0)))
+        audioSource = defaults.string(forKey: PrefKey.audioSource)
+            .flatMap(MirrorAudioSource.init(rawValue:)) ?? .output
+        audioDuplicate = loadBool(PrefKey.audioDuplicate, from: defaults, default: false)
+        clipboardSyncEnabled = loadBool(PrefKey.clipboardSyncEnabled, from: defaults, default: true)
+        powerOffOnClose = loadBool(PrefKey.powerOffOnClose, from: defaults, default: false)
+        showTouches = loadBool(PrefKey.showTouches, from: defaults, default: false)
+        readOnlyMode = loadBool(PrefKey.readOnlyMode, from: defaults, default: false)
+        captureOrientation = defaults.string(forKey: PrefKey.captureOrientation)
+            .flatMap(MirrorCaptureOrientation.init(rawValue:)) ?? .auto
+        rightClickAction = defaults.string(forKey: PrefKey.rightClickAction)
+            .flatMap(MirrorRightClickAction.init(rawValue:)) ?? .back
+        invertScroll = loadBool(PrefKey.invertScroll, from: defaults, default: false)
+        screenshotCopyOnly = loadBool(PrefKey.screenshotCopyOnly, from: defaults, default: false)
+        screenshotDirectoryPath = defaults.string(forKey: PrefKey.screenshotDirectoryPath) ?? ""
+    }
+
+    private func loadBool(_ key: String, from defaults: UserDefaults, default fallback: Bool) -> Bool {
+        defaults.object(forKey: key) != nil ? defaults.bool(forKey: key) : fallback
+    }
+
+    private func loadFloat(_ key: String, from defaults: UserDefaults, default fallback: Float) -> Float {
+        defaults.object(forKey: key) != nil ? defaults.float(forKey: key) : fallback
+    }
+
+    private func loadUInt16(_ key: String, from defaults: UserDefaults, default fallback: UInt16) -> UInt16 {
+        defaults.object(forKey: key) != nil ? UInt16(clamping: max(0, defaults.integer(forKey: key))) : fallback
+    }
+
+    private func loadUInt32(_ key: String, from defaults: UserDefaults, default fallback: UInt32) -> UInt32 {
+        defaults.object(forKey: key) != nil ? UInt32(clamping: max(0, defaults.integer(forKey: key))) : fallback
+    }
 
     private func resolveServerPath() -> String? {
         let candidates: [String?] = [
@@ -217,6 +437,24 @@ public final class SessionManager: ObservableObject {
         guard !isRunning else { return }
         sessionGeneration &+= 1
         let gen = sessionGeneration
+
+        let launchResolution = selectedResolution
+        let launchFps = selectedFps
+        let launchBitrate = selectedBitrate
+        let launchCodec = selectedCodec
+        let launchAudioEnabled = isAudioEnabled
+        let launchAudioSource = audioSource
+        let launchAudioDup = audioDuplicate && audioSource == .output
+        let launchAudioVolume = audioVolume
+        let launchReadOnly = readOnlyMode
+        let launchControl = !launchReadOnly
+        let launchStayAwake = stayAwake
+        let launchPowerOffOnClose = powerOffOnClose
+        let launchShowTouches = showTouches
+        let launchOrientation = captureOrientation
+        let launchScreenOffOnStart = screenOffOnStart
+
+        activeSessionReadOnly = launchReadOnly
         isRunning = true
         mirroringSerial = device.serial
         currentSerial = device.serial
@@ -227,6 +465,7 @@ public final class SessionManager: ObservableObject {
             guard let serverLocalPath = resolveServerPath() else {
                 statusMessage = "未找到 scrcpy-server 资源文件"
                 isRunning = false
+                activeSessionReadOnly = false
                 mirroringSerial = nil
                 currentSerial = nil
                 return
@@ -249,16 +488,22 @@ public final class SessionManager: ObservableObject {
             currentSocketName = socketName
 
             // 3. 构建解码流水线与音频输出
-            let targetVideoCodec: VideoCodec = (selectedCodec == "h265") ? .h265 : .h264
+            let targetVideoCodec: VideoCodec = (launchCodec == "h265") ? .h265 : .h264
             let parser = AnnexBParser(codec: targetVideoCodec)
             let decoder = VTDecoder()
             var localAudioPlayer: AudioPlayer?
-            if isAudioEnabled {
-                localAudioPlayer = AudioPlayer()
+            if launchAudioEnabled {
+                let player = AudioPlayer()
+                player.volume = launchAudioVolume
+                localAudioPlayer = player
             }
 
             // 4. 建立 TCP 服务
-            let connection = ScrcpyConnection(port: localPort, audioEnabled: isAudioEnabled)
+            let connection = ScrcpyConnection(
+                port: localPort,
+                audioEnabled: launchAudioEnabled,
+                controlEnabled: launchControl
+            )
             connection.onVideoData = { chunk in
                 parser.parsePacket(chunk)
             }
@@ -269,9 +514,10 @@ public final class SessionManager: ObservableObject {
                 }
             }
 
-            connection.onDeviceMessage = { msg in
+            connection.onDeviceMessage = { [weak self] msg in
                 if case .clipboard(let text) = msg {
-                    Task { @MainActor in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.clipboardSyncEnabled, !self.activeSessionReadOnly else { return }
                         ClipboardManager.shared.handleDeviceClipboard(text)
                     }
                 }
@@ -311,14 +557,20 @@ public final class SessionManager: ObservableObject {
                 proc = try await ADBManager.shared.executeServer(
                     serial: device.serial,
                     serverRemotePath: serverRemotePath,
-                    maxSize: selectedResolution,
-                    bitRate: selectedBitrate,
-                    maxFps: selectedFps,
-                    control: true,
-                    audio: isAudioEnabled,
+                    maxSize: launchResolution,
+                    bitRate: launchBitrate,
+                    maxFps: launchFps,
+                    control: launchControl,
+                    audio: launchAudioEnabled,
                     audioCodec: "raw",
-                    videoCodec: selectedCodec,
-                    stayAwake: stayAwake,
+                    audioSource: launchAudioSource.rawValue,
+                    audioDup: launchAudioDup,
+                    videoCodec: launchCodec,
+                    stayAwake: launchStayAwake,
+                    powerOffOnClose: launchPowerOffOnClose,
+                    showTouches: launchShowTouches,
+                    clipboardAutosync: true,
+                    captureOrientation: launchOrientation.serverArg,
                     scid: scid,
                     onLog: { log in
                         let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -349,8 +601,14 @@ public final class SessionManager: ObservableObject {
             self.activeConnection = connection
             self.activeProcess = proc
 
-            let winController = MirrorWindowController(serial: device.serial, deviceName: device.model ?? "Android")
+            let winController = MirrorWindowController(
+                serial: device.serial,
+                deviceName: device.model ?? "Android",
+                isReadOnly: launchReadOnly,
+                isAudioEnabled: launchAudioEnabled
+            )
             winController.setAlwaysOnTop(alwaysOnTop)
+            winController.applyLiveInputPreferences(rightClickAction: rightClickAction, invertScroll: invertScroll)
             self.mirrorWindowController = winController
 
             winController.onClose = { [weak self] in
@@ -383,16 +641,18 @@ public final class SessionManager: ObservableObject {
             }
 
             // 6. 激活剪贴板监控
-            ClipboardManager.shared.startMonitoring(connection: connection)
+            if launchControl && clipboardSyncEnabled {
+                ClipboardManager.shared.startMonitoring(connection: connection)
+            }
 
             winController.showWindow(nil)
             winController.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
 
-            statusMessage = "投屏运行中 (音频: \(isAudioEnabled ? "开启" : "关闭"), 编码: \(selectedCodec.uppercased()))"
+            statusMessage = "投屏运行中 (音频: \(launchAudioEnabled ? "开启" : "关闭"), 编码: \(launchCodec.uppercased())\(launchReadOnly ? ", 只读" : ""))"
 
             // 7. 熄屏参数处理
-            if screenOffOnStart {
+            if launchControl && launchScreenOffOnStart {
                 Task { @MainActor [weak self, weak winController] in
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     guard let self, let winController,
@@ -445,6 +705,7 @@ public final class SessionManager: ObservableObject {
         guard isRunning else { return nil }
         sessionGeneration &+= 1
         isRunning = false
+        activeSessionReadOnly = false
         mirroringSerial = nil
         print("🛑 [Session] 正在停止投屏会话...")
 
