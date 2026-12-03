@@ -45,6 +45,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var keyMonitor: Any?
     private var appResignObserver: Any?
     private var isTornDown = false
+    private var isRotatingDevice = false
+    private var lastRequestedRotation: Int?
 
     private let rightToolbarWidth: CGFloat = 44
     private let bottomToolbarHeight: CGFloat = 40
@@ -400,6 +402,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            if (self.initialWidth > self.initialHeight) != (width > height) {
+                self.lastRequestedRotation = nil
+            }
             self.initialWidth = CGFloat(width)
             self.initialHeight = CGFloat(height)
             self.mtkView.inputController.deviceSize = CGSize(width: width, height: height)
@@ -407,11 +412,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             guard let window = self.window, !window.styleMask.contains(.fullScreen) else { return }
             let extraW = (self.toolbarPosition == .right && !self.isToolbarHidden) ? self.rightToolbarWidth : 0
             let extraH = (self.toolbarPosition == .bottom && !self.isToolbarHidden) ? self.bottomToolbarHeight : 0
+            let curWidth = self.currentVideoWidth(windowWidth: window.frame.width)
             let curHeight = self.currentVideoHeight(windowHeight: window.frame.height)
-            var targetVideoHeight = curHeight
-            var targetVideoWidth = round(targetVideoHeight * (CGFloat(width) / CGFloat(height)))
+            let longEdge = max(240, max(curWidth, curHeight))
+
+            var targetVideoWidth: CGFloat
+            var targetVideoHeight: CGFloat
+            if width >= height {
+                targetVideoWidth = longEdge
+                targetVideoHeight = round(longEdge * (CGFloat(height) / CGFloat(width)))
+            } else {
+                targetVideoHeight = longEdge
+                targetVideoWidth = round(longEdge * (CGFloat(width) / CGFloat(height)))
+            }
 
             var frame = window.frame
+            let oldCenterX = frame.midX
+            let oldCenterY = frame.midY
+
             if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
                 let maxW = max(240, floor(visible.width * 0.90) - extraW)
                 let maxH = max(240, floor(visible.height * 0.90) - extraH)
@@ -422,11 +440,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 }
                 frame.size.width = targetVideoWidth + extraW
                 frame.size.height = targetVideoHeight + extraH
+                frame.origin.x = round(oldCenterX - frame.size.width / 2)
+                frame.origin.y = round(oldCenterY - frame.size.height / 2)
                 frame.origin.x = max(visible.minX, min(frame.origin.x, visible.maxX - frame.size.width))
                 frame.origin.y = max(visible.minY, min(frame.origin.y, visible.maxY - frame.size.height))
             } else {
                 frame.size.width = targetVideoWidth + extraW
                 frame.size.height = targetVideoHeight + extraH
+                frame.origin.x = round(oldCenterX - frame.size.width / 2)
+                frame.origin.y = round(oldCenterY - frame.size.height / 2)
             }
             window.setFrame(frame, display: true, animate: true)
             window.invalidateShadow()
@@ -438,6 +460,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         let activeRenderer = _renderer
         rendererLock.unlock()
         activeRenderer?.enqueueFrame(pixelBuffer)
+    }
+
+    private func currentVideoWidth(windowWidth: CGFloat) -> CGFloat {
+        if toolbarPosition == .right && !isToolbarHidden {
+            return max(100, windowWidth - rightToolbarWidth)
+        }
+        return windowWidth
     }
 
     private func currentVideoHeight(windowHeight: CGFloat) -> CGFloat {
@@ -593,8 +622,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func toolbarDidClickRotate() {
-        guard !isReadOnly else { return }
-        mtkView.inputController.rotateDevice()
+        guard !isReadOnly, !isRotatingDevice else { return }
+        let targetSerial = serial
+        let targetRotation = ADBManager.nextLockedRotation(
+            isCurrentlyLandscape: initialWidth > initialHeight,
+            lastRequestedRotation: lastRequestedRotation
+        )
+        isRotatingDevice = true
+        lastRequestedRotation = targetRotation
+
+        Task { @MainActor [weak self] in
+            defer { self?.isRotatingDevice = false }
+            do {
+                try await ADBManager.shared.setLockedDeviceRotation(serial: targetSerial, rotation: targetRotation)
+            } catch {
+                print("⚠️ [Rotate] 锁定旋转失败，回退 scrcpy 控制消息: \(error.localizedDescription)")
+                self?.mtkView.inputController.rotateDevice()
+            }
+        }
     }
 
     public func toolbarDidClickNotificationPanel() {

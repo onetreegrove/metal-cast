@@ -185,4 +185,67 @@ struct ADBManagerTests {
         #expect(!readOnlyArgs.contains(where: { $0.hasPrefix("show_touches=") }))
         #expect(!readOnlyArgs.contains(where: { $0.hasPrefix("clipboard_autosync=") }))
     }
+
+    @Test("nextLockedRotation toggles reliably and recovers when portrait-locked apps ignore previous request")
+    func nextLockedRotationToggleBehavior() {
+        #expect(ADBManager.nextLockedRotation(isCurrentlyLandscape: false, lastRequestedRotation: nil) == 1)
+        #expect(ADBManager.nextLockedRotation(isCurrentlyLandscape: true, lastRequestedRotation: nil) == 0)
+        #expect(ADBManager.nextLockedRotation(isCurrentlyLandscape: false, lastRequestedRotation: 1) == 0)
+        #expect(ADBManager.nextLockedRotation(isCurrentlyLandscape: false, lastRequestedRotation: 0) == 1)
+        #expect(ADBManager.nextLockedRotation(isCurrentlyLandscape: true, lastRequestedRotation: 1) == 0)
+    }
+
+    @Test("setLockedDeviceRotation uses wm user-rotation lock natively and skips settings fallback on success")
+    func setLockedDeviceRotationUsesWmNative() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logFile = dir.appendingPathComponent("adb-calls.log")
+        let mockAdb = try makeMockExecutable(in: dir, scriptBody: """
+        echo "$*" >> "\(logFile.path)"
+        exit 0
+        """)
+
+        let runner = ADBProcessRunner(
+            customAdbPath: mockAdb.path,
+            explicitEndpoint: try ADBServerEndpoint(),
+            environmentProvider: { ["PATH": "/usr/bin:/bin"] }
+        )
+        let manager = ADBManager(runner: runner)
+
+        try await manager.setLockedDeviceRotation(serial: "ABC123", rotation: 1)
+
+        let calls = try String(contentsOf: logFile, encoding: .utf8)
+        #expect(calls.contains("-s ABC123 shell wm user-rotation lock 1"))
+        #expect(!calls.contains("settings put"))
+    }
+
+    @Test("setLockedDeviceRotation falls back to settings put when wm user-rotation is unsupported")
+    func setLockedDeviceRotationFallsBackToSettingsPut() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logFile = dir.appendingPathComponent("adb-calls.log")
+        let mockAdb = try makeMockExecutable(in: dir, scriptBody: """
+        echo "$*" >> "\(logFile.path)"
+        if echo "$*" | grep -q "wm user-rotation"; then
+          echo "Unknown command: user-rotation" >&2
+          exit 1
+        fi
+        exit 0
+        """)
+
+        let runner = ADBProcessRunner(
+            customAdbPath: mockAdb.path,
+            explicitEndpoint: try ADBServerEndpoint(),
+            environmentProvider: { ["PATH": "/usr/bin:/bin"] }
+        )
+        let manager = ADBManager(runner: runner)
+
+        try await manager.setLockedDeviceRotation(serial: "ABC123", rotation: 1)
+
+        let calls = try String(contentsOf: logFile, encoding: .utf8)
+        #expect(calls.contains("-s ABC123 shell wm user-rotation lock 1"))
+        #expect(calls.contains("settings put system accelerometer_rotation 0 && settings put system user_rotation 1"))
+    }
 }

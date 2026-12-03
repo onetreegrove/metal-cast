@@ -338,6 +338,47 @@ public actor ADBManager {
         return ip
     }
 
+    /// Computes the next locked rotation (`0` = portrait, `1` = landscape 90°) for a toggle action.
+    public static func nextLockedRotation(
+        isCurrentlyLandscape: Bool,
+        lastRequestedRotation: Int?
+    ) -> Int {
+        if let last = lastRequestedRotation {
+            let targetWasLandscape = (last == 1 || last == 3)
+            if targetWasLandscape != isCurrentlyLandscape {
+                return targetWasLandscape ? 0 : 1
+            }
+        }
+        return isCurrentlyLandscape ? 0 : 1
+    }
+
+    /// Disables auto-rotate and locks display rotation (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
+    public func setLockedDeviceRotation(serial: String, rotation: Int) async throws {
+        let normalized = ((rotation % 4) + 4) % 4
+        let wmResult = try await runCommand(
+            args: ["-s", serial, "shell", "wm", "user-rotation", "lock", "\(normalized)"],
+            timeout: Self.defaultCommandTimeout,
+            timeoutMessage: "切换手机屏幕方向超时"
+        )
+        let wmOutput = "\(wmResult.stdout)\n\(wmResult.stderr)".lowercased()
+        if wmResult.exitCode == 0 && !wmOutput.contains("error") && !wmOutput.contains("unknown command") {
+            return
+        }
+
+        let fallbackResult = try await runCommand(
+            args: [
+                "-s", serial, "shell",
+                "settings put system accelerometer_rotation 0 && settings put system user_rotation \(normalized)"
+            ],
+            timeout: Self.defaultCommandTimeout,
+            timeoutMessage: "切换手机屏幕方向超时"
+        )
+        guard fallbackResult.exitCode == 0 else {
+            let detail = fallbackResult.stderr.isEmpty ? fallbackResult.stdout : fallbackResult.stderr
+            throw ADBError.commandFailed(detail.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
     /// Installs an APK silently
     public func installApk(serial: String, apkPath: String) async throws {
         let result = try await runner.run(args: ["-s", serial, "install", "-r", apkPath])

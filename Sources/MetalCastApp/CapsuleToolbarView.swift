@@ -253,7 +253,7 @@ public final class DockToolbarView: NSVisualEffectView {
         gameBtn.activeTone = isGameModeActive ? .green : .none
         self.gameButton = gameBtn
 
-        let rotateBtn = createButton(systemName: "rotate.right", fallbackText: "↻", tooltip: "旋转手机屏幕 (Cmd+R)") { [weak self] in
+        let rotateBtn = createButton(systemName: "rotate.right", fallbackText: "↻", tooltip: "切换手机横竖屏 (自动锁定方向 · Cmd+R)") { [weak self] in
             self?.delegate?.toolbarDidClickRotate()
         }
 
