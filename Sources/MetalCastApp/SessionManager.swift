@@ -286,6 +286,8 @@ public final class SessionManager: ObservableObject {
     private var activeConnection: ScrcpyConnection?
     private var activeProcess: Process?
     private var mirrorWindowController: MirrorWindowController?
+    @Published private(set) var autoClickActive = false
+    func stopAutoClick() { mirrorWindowController?.stopAutoClick() }
     private var currentSocketName: String?
     private var currentSerial: String?
     private var currentParser: AnnexBParser?
@@ -820,6 +822,10 @@ public final class SessionManager: ObservableObject {
             winController.setAlwaysOnTop(alwaysOnTop)
             winController.applyLiveInputPreferences(rightClickAction: rightClickAction, invertScroll: invertScroll)
             self.mirrorWindowController = winController
+            winController.onAutoClickActivity = { [weak self] active in
+                guard let self, self.sessionGeneration == gen, self.autoClickActive != active else { return }
+                self.autoClickActive = active
+            }
 
             winController.onClose = { [weak self] in
                 Task { @MainActor in
@@ -978,6 +984,8 @@ public final class SessionManager: ObservableObject {
 
         ClipboardManager.shared.stopMonitoring()
 
+        mirrorWindowController?.endAutoClickSession()
+        autoClickActive = false
         activeConnection?.stop()
         activeConnection = nil
 

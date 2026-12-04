@@ -1113,6 +1113,8 @@ public struct DashboardView: View {
                 drawerGroup(title: "画面、截图与面板") {
                     flatInsetGroup {
                         shortcutRow("原画级截图", keys: ["Cmd", "Shift", "S"])
+                        shortcutRow("开始 / 停止连点", keys: ["Cmd", "Shift", "A"])
+                        shortcutRow("开始 / 结束宏录制", keys: ["Cmd", "Shift", "R"])
                         flatDivider
                         shortcutRow("旋转手机屏幕", keys: ["Cmd", "R"])
                         flatDivider

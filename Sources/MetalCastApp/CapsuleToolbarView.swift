@@ -10,6 +10,7 @@ public protocol DockToolbarDelegate: AnyObject {
     func toolbarDidClickHome()
     func toolbarDidClickRecents()
     func toolbarDidToggleGameKeyMap()
+    func toolbarDidToggleAutoClicker()
     func toolbarDidToggleScreenPower(_ isOff: Bool)
     func toolbarDidClickRotate()
     func toolbarDidClickNotificationPanel()
@@ -34,6 +35,12 @@ public final class DockToolbarView: NSVisualEffectView {
     private var moonButton: ToolBarButton?
     private var audioMuteButton: ToolBarButton?
     private var gameButton: ToolBarButton?
+    private var autoClickButton: ToolBarButton?
+    private var autoClickTone = DockActiveTone.none
+    func setAutoClickState(running: Bool, recording: Bool) {
+        autoClickTone = recording ? .danger : running ? .amber : .none
+        if autoClickButton?.activeTone != autoClickTone { autoClickButton?.activeTone = autoClickTone }
+    }
     private var controlButtons: [ToolBarButton] = []
     private var stackView: NSStackView!
     private var scrollView: NSScrollView!
@@ -253,6 +260,11 @@ public final class DockToolbarView: NSVisualEffectView {
         gameBtn.activeTone = isGameModeActive ? .green : .none
         self.gameButton = gameBtn
 
+        let autoBtn = createButton(systemName: "hand.tap.fill", fallbackText: "◎", tooltip: "连点器与宏录制 (⌘⇧A 运行/停止 · ⌘⇧R 录制)") { [weak self] in
+            self?.delegate?.toolbarDidToggleAutoClicker()
+        }
+        autoBtn.activeTone = autoClickTone; autoClickButton = autoBtn
+
         let rotateBtn = createButton(systemName: "rotate.right", fallbackText: "↻", tooltip: "切换手机横竖屏 (自动锁定方向 · Cmd+R)") { [weak self] in
             self?.delegate?.toolbarDidClickRotate()
         }
@@ -313,14 +325,14 @@ public final class DockToolbarView: NSVisualEffectView {
 
         controlButtons = [
             backBtn, homeBtn, recentsBtn,
-            gameBtn, screenBtn, rotateBtn, notifBtn, volUpBtn, volDownBtn, powerBtn
+            gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, volUpBtn, volDownBtn, powerBtn
         ]
         applyReadOnlyState()
 
         let items: [NSView] = [
             backBtn, homeBtn, recentsBtn,
             sep1,
-            gameBtn, screenBtn, rotateBtn, notifBtn, snapBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
+            gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, snapBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
             sep2,
             posBtn, hideBtn
         ]

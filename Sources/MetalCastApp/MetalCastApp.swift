@@ -41,6 +41,7 @@ private struct MenuBarMenuView: View {
             Button("显示投屏窗口") {
                 session.focusMirrorWindow()
             }
+            if session.autoClickActive { Button("停止连点或录制") { session.stopAutoClick() } }
             Button("停止投屏") {
                 session.stopMirroring()
             }

@@ -5,6 +5,7 @@ on:
     branches: [ main ]
     paths:
       - 'Sources/**'
+      - 'Tests/**'
       - 'Resources/**'
       - 'Package.swift'
       - 'build_app.sh'
@@ -21,6 +22,9 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v5
+
+      - name: Run Swift tests
+        run: swift test
 
       - name: Verify Build Script & Universal Compilation
         run: |

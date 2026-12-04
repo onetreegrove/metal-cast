@@ -1,8 +1,15 @@
 import AppKit
 import MetalCastCore
 
-public final class InputController: @unchecked Sendable {
-    public var deviceSize: CGSize = CGSize(width: 720, height: 1600)
+public final class InputController: ScriptSink, @unchecked Sendable {
+    private let geometryLock = NSLock()
+    private var size = CGSize(width: 720, height: 1600)
+    public var deviceSize: CGSize {
+        get { geometryLock.withLock { size } }
+        set { geometryLock.withLock { size = newValue } }
+    }
+    var recorder: MacroRecorder?
+    var onManualPress: (() -> Void)?
     public var invertScroll: Bool = false
     public private(set) weak var connection: ScrcpyConnection?
 
@@ -15,7 +22,44 @@ public final class InputController: @unchecked Sendable {
     }
 
     public func sendControlMessage(_ message: ControlMessage) {
-        connection?.sendControlMessage(message)
+        send(message, source: .user)
+    }
+
+    func send(_ message: ControlMessage, source: InputSource) {
+        _ = send([message], source: source, before: .infinity)
+    }
+
+    private func send(_ messages: [ControlMessage], source: InputSource, before deadline: Double) -> BatchResult {
+        guard let connection else { return .unavailable }
+        if case .autoClick(let run) = source {
+            return connection.playbackControl.submit(messages, run: run, before: deadline)
+        }
+        for message in messages {
+            if case .injectTouch(.down, _, _, _) = message, source == .user { onManualPress?() }
+            recorder?.capture(message, source: source, at: Int(ScriptRunner.monotonicMS()))
+            connection.sendControlMessage(message)
+        }
+        return .sent
+    }
+
+    public func open() throws -> UUID {
+        guard let connection else { throw ScriptError("设备未连接") }; return try connection.playbackControl.open()
+    }
+    public func submit(_ events: [TouchEvent], run: UUID, before: Double) -> BatchResult {
+        let size = resolutionSize
+        let messages = events.flatMap { $0.messages(width: size.width, height: size.height) }
+        return send(messages, source: .autoClick(run), before: before)
+    }
+    public func close(_ run: UUID, resolution: ControlMessage.Size?) -> Bool {
+        connection?.playbackControl.close(run, resolution: resolution ?? resolutionSize) ?? true
+    }
+
+    public func videoRect(in viewSize: CGSize) -> CGRect {
+        let size = deviceSize
+        guard size.width > 0, size.height > 0 else { return .zero }
+        let scale = min(viewSize.width / size.width, viewSize.height / size.height)
+        let w = size.width * scale, h = size.height * scale
+        return CGRect(x: (viewSize.width-w)/2, y: (viewSize.height-h)/2, width: w, height: h)
     }
 
     /// Converts view point (top-left origin if flipped) to Android coordinates
@@ -23,26 +67,9 @@ public final class InputController: @unchecked Sendable {
         guard deviceSize.width > 0 && deviceSize.height > 0,
               viewSize.width > 0 && viewSize.height > 0 else { return nil }
 
-        let deviceRatio = deviceSize.width / deviceSize.height
-        let viewRatio = viewSize.width / viewSize.height
-
-        var videoWidth = viewSize.width
-        var videoHeight = viewSize.height
-        var offsetX: CGFloat = 0
-        var offsetY: CGFloat = 0
-
-        if viewRatio > deviceRatio {
-            // Pillarbox (black bars on left & right)
-            videoWidth = viewSize.height * deviceRatio
-            offsetX = (viewSize.width - videoWidth) / 2.0
-        } else {
-            // Letterbox (black bars on top & bottom)
-            videoHeight = viewSize.width / deviceRatio
-            offsetY = (viewSize.height - videoHeight) / 2.0
-        }
-
-        var relativeX = point.x - offsetX
-        var relativeY = point.y - offsetY
+        let rect = videoRect(in: viewSize), videoWidth = rect.width, videoHeight = rect.height
+        var relativeX = point.x - rect.minX
+        var relativeY = point.y - rect.minY
 
         if clamped {
             relativeX = max(0, min(videoWidth, relativeX))
@@ -54,8 +81,8 @@ public final class InputController: @unchecked Sendable {
             }
         }
 
-        let androidX = Int32((relativeX / videoWidth) * deviceSize.width)
-        let androidY = Int32((relativeY / videoHeight) * deviceSize.height)
+        let androidX = Int32(min(deviceSize.width-1, (relativeX / videoWidth) * deviceSize.width))
+        let androidY = Int32(min(deviceSize.height-1, (relativeY / videoHeight) * deviceSize.height))
 
         return ControlMessage.Point(x: androidX, y: androidY)
     }
@@ -65,27 +92,28 @@ public final class InputController: @unchecked Sendable {
     private var isPrimaryTouchDown = false
 
     private var resolutionSize: ControlMessage.Size {
-        let safeW = UInt16(clamping: max(0, Int(deviceSize.width)))
-        let safeH = UInt16(clamping: max(0, Int(deviceSize.height)))
+        let snapshot = deviceSize
+        let safeW = UInt16(clamping: max(1, Int(snapshot.width)))
+        let safeH = UInt16(clamping: max(1, Int(snapshot.height)))
         return ControlMessage.Size(width: safeW, height: safeH)
     }
 
     public func handleMouseDown(at point: CGPoint, in viewSize: CGSize) {
         guard let androidPoint = mapPoint(point, in: viewSize, clamped: false) else { return }
         isPrimaryTouchDown = true
-        connection?.sendControlMessage(.injectTouch(action: .down, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize))
+        send(.injectTouch(action: .down, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
     }
 
     public func handleMouseDragged(to point: CGPoint, in viewSize: CGSize) {
         guard isPrimaryTouchDown, let androidPoint = mapPoint(point, in: viewSize, clamped: true) else { return }
-        connection?.sendControlMessage(.injectTouch(action: .move, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize))
+        send(.injectTouch(action: .move, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
     }
 
     public func handleMouseUp(at point: CGPoint, in viewSize: CGSize) {
         guard isPrimaryTouchDown else { return }
         isPrimaryTouchDown = false
         let androidPoint = mapPoint(point, in: viewSize, clamped: true) ?? ControlMessage.Point(x: 0, y: 0)
-        connection?.sendControlMessage(.injectTouch(action: .up, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize))
+        send(.injectTouch(action: .up, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
     }
 
     public func handleScroll(
@@ -105,7 +133,7 @@ public final class InputController: @unchecked Sendable {
         let hScrollI16 = Int16(clamping: Int(round(hNorm * 32767.0)))
         let vScrollI16 = Int16(clamping: Int(round(vNorm * 32767.0)))
 
-        connection?.sendControlMessage(.injectScroll(position: androidPoint, resolution: resolutionSize, hScroll: hScrollI16, vScroll: vScrollI16))
+        send(.injectScroll(position: androidPoint, resolution: resolutionSize, hScroll: hScrollI16, vScroll: vScrollI16), source: .user)
     }
 
     public func sendBack() {
@@ -139,35 +167,39 @@ public final class InputController: @unchecked Sendable {
     }
 
     public func sendText(_ text: String) {
-        connection?.sendControlMessage(.injectText(text: text))
+        send(.injectText(text: text), source: .user)
     }
 
     public func sendUnicodeText(_ text: String) {
-        connection?.sendControlMessage(.setClipboard(text: text, paste: true))
+        send(.setClipboard(text: text, paste: true), source: .user)
     }
 
     public func sendKeycode(_ keycode: UInt32, metaState: UInt32 = 0) {
-        connection?.sendControlMessage(.injectKeycode(action: .down, keycode: keycode, metaState: metaState))
-        connection?.sendControlMessage(.injectKeycode(action: .up, keycode: keycode, metaState: metaState))
+        sendKeycode(keycode, metaState: metaState, source: .user)
+    }
+
+    func sendKeycode(_ keycode: UInt32, metaState: UInt32 = 0, source: InputSource) {
+        send(.injectKeycode(action: .down, keycode: keycode, metaState: metaState), source: source)
+        send(.injectKeycode(action: .up, keycode: keycode, metaState: metaState), source: source)
     }
 
     public func setScreenPower(on: Bool) {
-        connection?.sendControlMessage(.setScreenPower(on: on))
+        send(.setScreenPower(on: on), source: .user)
     }
 
     public func rotateDevice() {
-        connection?.sendControlMessage(.rotateDevice)
+        send(.rotateDevice, source: .user)
     }
 
     public func expandNotificationPanel() {
-        connection?.sendControlMessage(.expandNotificationPanel)
+        send(.expandNotificationPanel, source: .user)
     }
 
     public func expandSettingsPanel() {
-        connection?.sendControlMessage(.expandSettingsPanel)
+        send(.expandSettingsPanel, source: .user)
     }
 
     public func collapsePanels() {
-        connection?.sendControlMessage(.collapsePanels)
+        send(.collapsePanels, source: .user)
     }
 }

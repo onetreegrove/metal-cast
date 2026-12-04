@@ -5,6 +5,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
     public let port: UInt16
     public let audioEnabled: Bool
     public let controlEnabled: Bool
+    public let playbackControl = PlaybackControl()
 
     private var listener: NWListener?
     private var videoConnection: NWConnection?
@@ -38,7 +39,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     /// Starts listening for incoming connections from scrcpy-server and awaits listener readiness.
     public func startListening() async throws {
-        let parameters = NWParameters.tcp
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcp)
         parameters.allowLocalEndpointReuse = true
 
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
@@ -100,6 +103,20 @@ public final class ScrcpyConnection: @unchecked Sendable {
             self.incomingConnections.append(connection)
             let index = self.incomingConnections.count
             print("[ScrcpyConnection] 建立新 Socket 连接 #\(index)")
+            let isControl = self.controlEnabled && index == (self.audioEnabled ? 3 : 2)
+            if isControl {
+                connection.stateUpdateHandler = { [weak self, weak connection] state in
+                    guard let self, let connection, !self.hasDisconnected else { return }
+                    if case .ready = state {
+                        self.playbackControl.connected(write: { [weak self] data, done in
+                            connection.send(content: data, completion: .contentProcessed { error in
+                                if error != nil { self?.handleDisconnect() }
+                                done()
+                            })
+                        }, abort: { connection.cancel() })
+                    }
+                }
+            }
             connection.start(queue: self.queue)
 
             if index == 1 {
@@ -340,11 +357,14 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private func handleDisconnect() {
         guard !hasDisconnected else { return }
         hasDisconnected = true
+        playbackControl.disconnected()
         onDisconnected?()
     }
 
     public func stop() {
+        playbackControl.disconnected()
         queue.async { [weak self] in
+            self?.playbackControl.disconnected()
             self?.listener?.cancel()
             self?.listener = nil
             self?.videoConnection?.cancel()

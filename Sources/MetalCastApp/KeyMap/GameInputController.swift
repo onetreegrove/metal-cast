@@ -492,7 +492,7 @@ public final class GameInputController: ObservableObject {
         // Handle android keycode injection if specified
         if let ak = node.androidKey, ak > 0 {
             if isDown {
-                inputController?.sendKeycode(UInt32(ak))
+                inputController?.sendKeycode(UInt32(ak), source: .gameMap)
             }
             return
         }
@@ -694,6 +694,6 @@ public final class GameInputController: ObservableObject {
         let pt = ControlMessage.Point(x: androidX, y: androidY)
         let res = ControlMessage.Size(width: safeW, height: safeH)
 
-        ic.sendControlMessage(.injectTouch(action: action, pointerId: pointerId, position: pt, resolution: res))
+        ic.send(.injectTouch(action: action, pointerId: pointerId, position: pt, resolution: res), source: .gameMap)
     }
 }

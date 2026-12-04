@@ -52,7 +52,6 @@ public final class ClipboardManager {
 
         guard let text = pboard.string(forType: .string), !text.isEmpty else { return }
         lastSentText = text
-        print("📋 [Clipboard] 检测到 Mac 剪贴板复制: \(text.prefix(20))...")
         connection?.sendControlMessage(.setClipboard(text: text, paste: false))
     }
 
@@ -61,7 +60,6 @@ public final class ClipboardManager {
         if text == lastSentText || text == NSPasteboard.general.string(forType: .string) {
             return
         }
-        print("📋 [Clipboard] 收到 Android 剪贴板更新: \(text.prefix(20))...")
         isUpdatingFromDevice = true
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)

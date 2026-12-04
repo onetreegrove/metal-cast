@@ -36,6 +36,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
     private var toolbarView: DockToolbarView!
+    private var autoClick: AutoClickModel?
+    private var autoPanel: AutoClickPanelController?
+    private var autoOverlay: AutoClickOverlay?
+    var onAutoClickActivity: ((Bool) -> Void)?
     private var windowControls: MirrorWindowControls!
 
     private var toolbarPosition: DockToolbarPosition = .right
@@ -317,6 +321,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 }
             } else if flags == [.command, .shift] {
                 switch event.charactersIgnoringModifiers?.lowercased() {
+                case "a", "r":
+                    guard let model = self.autoClick else { return event }
+                    if !event.isARepeat {
+                        if event.charactersIgnoringModifiers?.lowercased() == "a" { model.toggleRun() } else { model.toggleRecording() }
+                    }
+                    return nil
                 case "p":
                     guard !self.isReadOnly else { return event }
                     self.toolbarView.toggleScreenPower()
@@ -377,7 +387,28 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func attachConnection(_ connection: ScrcpyConnection) {
         mtkView.inputController.setConnection(connection)
+        guard !isReadOnly else { return }
+        let model = AutoClickModel(input: mtkView.inputController, device: deviceName)
+        autoClick = model; autoOverlay = AutoClickOverlay(model: model, in: mtkView)
+        model.changed = { [weak self, weak model] in
+            guard let self, let model else { return }; self.autoOverlay?.refresh()
+            self.toolbarView.setAutoClickState(running: model.running, recording: model.recording)
+            self.onAutoClickActivity?(model.busy)
+        }
+        model.ripple = { [weak self] in self?.autoOverlay?.flash($0) }
+        model.showPanel = { [weak self] in self?.showAutoClickPanel() }
     }
+
+    private func showAutoClickPanel() {
+        guard let window, let autoClick, !isTornDown else { return }
+        if autoPanel == nil { autoPanel = AutoClickPanelController(model: autoClick) }
+        autoPanel?.present(nextTo: window)
+    }
+    public func toolbarDidToggleAutoClicker() {
+        if autoPanel?.window?.isVisible == true { autoPanel?.close() } else { showAutoClickPanel() }
+    }
+    func stopAutoClick() { autoClick?.stop() }
+    func endAutoClickSession() { autoClick?.teardown() }
 
     public func setKeyMapProfile(_ profile: KeyMapProfile?, name: String) {
         mtkView.gameInputController.setProfile(profile, name: name)
@@ -405,6 +436,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if (self.initialWidth > self.initialHeight) != (width > height) {
+                self.autoClick?.directionWillChange(to: .init(width: UInt16(clamping: width), height: UInt16(clamping: height)))
                 self.lastRequestedRotation = nil
             }
             self.initialWidth = CGFloat(width)
@@ -562,6 +594,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        endAutoClickSession(); autoPanel?.close(); autoPanel = nil
         onClose = nil
         mtkView?.isPaused = true
         mtkView?.delegate = nil
@@ -632,6 +665,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidResize(_ notification: Notification) {
+        if let window, autoPanel?.window?.isVisible == true { autoPanel?.align(to: window) }
         if window?.inLiveResize == false { window?.invalidateShadow() }
         guard let window,
               !window.styleMask.contains(.fullScreen),
