@@ -49,6 +49,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var lastRequestedRotation: Int?
     private var isApplyingProgrammaticFrame = false
     private var isCorrectingWindowFrame = false
+    private var liveResizeUsesWidth: Bool?
 
     private let rightToolbarWidth: CGFloat = 44
     private let bottomToolbarHeight: CGFloat = 40
@@ -521,7 +522,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         } else {
             let dw = abs(proposedSize.width - window.frame.width)
             let dh = abs(proposedSize.height - window.frame.height)
-            if dw > dh {
+            // Keep the driving axis stable as AppKit feeds the constrained size back.
+            if liveResizeUsesWidth == nil && (dw > 0 || dh > 0) {
+                liveResizeUsesWidth = dw > dh
+            }
+            if liveResizeUsesWidth == true {
                 targetVideoW = max(minVideoEdge, proposedSize.width - extraW)
                 targetVideoH = max(minVideoEdge, round(targetVideoW / aspect))
             } else {
@@ -627,7 +632,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidResize(_ notification: Notification) {
-        window?.invalidateShadow()
+        if window?.inLiveResize == false { window?.invalidateShadow() }
         guard let window,
               !window.styleMask.contains(.fullScreen),
               !window.inLiveResize,
@@ -677,6 +682,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidEndLiveResize(_ notification: Notification) {
+        liveResizeUsesWidth = nil
+        window?.invalidateShadow()
         saveWindowGeometry()
     }
 

@@ -59,6 +59,22 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         }
     }
 
+    public override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        // Let Core Animation scale the current surface while frames keep arriving.
+        autoResizeDrawable = false
+    }
+
+    public override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        autoResizeDrawable = true
+        let backingSize = convertToBacking(bounds).size
+        if backingSize.width > 0 && backingSize.height > 0 {
+            drawableSize = backingSize
+        }
+        needsDisplay = true
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.acceptsMouseMovedEvents = true

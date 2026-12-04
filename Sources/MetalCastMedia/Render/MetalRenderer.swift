@@ -263,11 +263,6 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        cacheLock.lock()
-        if let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
-        }
-        cacheLock.unlock()
         view.needsDisplay = true
     }
 }
