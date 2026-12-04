@@ -182,18 +182,6 @@ public struct DashboardView: View {
                 .keyboardShortcut("/", modifiers: .command)
                 .help("投屏窗口快捷键速查 (⌘/)")
             }
-
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.fixed, placement: .automatic)
-                ToolbarItem(placement: .automatic) {
-                    toolbarStatusBadge
-                }
-                .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItem(placement: .automatic) {
-                    toolbarStatusBadge
-                }
-            }
         }
         .onAppear {
             Task {
@@ -209,21 +197,6 @@ public struct DashboardView: View {
                 WirelessConnectSheet(session: session)
             }
         }
-    }
-
-    private var toolbarStatusBadge: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(session.isRunning ? MCTheme.success : MCTheme.textTertiary)
-                .frame(width: 7, height: 7)
-            Text(session.isRunning ? "投屏" : "待机")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(session.isRunning ? MCTheme.success : MCTheme.textSecondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 4)
-        .fixedSize()
-        .accessibilityLabel(session.isRunning ? "当前状态：投屏中" : "当前状态：待机")
     }
 
     // MARK: - Left Sidebar (Connected Devices Only + Compact Wireless Sheet Trigger)
@@ -465,7 +438,7 @@ public struct DashboardView: View {
                 }
             }) {
                 Label(
-                    isThisDeviceMirroring ? "停止投屏" : "开启原生投屏",
+                    isThisDeviceMirroring ? "停止投屏" : "开始投屏",
                     systemImage: isThisDeviceMirroring ? "stop.fill" : "play.fill"
                 )
                 .lineLimit(1)
