@@ -1489,34 +1489,142 @@ private struct WirelessSheetBodyHeightKey: PreferenceKey {
 }
 
 private struct WirelessConnectSheet: View {
+    private enum ManualWirelessMode: String, CaseIterable {
+        case connect
+        case pair
+    }
+
+    private enum FeedbackTone {
+        case success
+        case warning
+        case danger
+
+        var color: Color {
+            switch self {
+            case .success: return MCTheme.success
+            case .warning: return MCTheme.warning
+            case .danger: return MCTheme.danger
+            }
+        }
+    }
+
     @ObservedObject var session: SessionManager
     @Environment(\.dismiss) private var dismiss
 
-    private let maxBodyHeight: CGFloat = 460
+    private let maxBodyHeight: CGFloat = 480
 
+    @State private var manualMode: ManualWirelessMode = .connect
     @State private var wifiIpInput = ""
+    @State private var previousWifiIpLength = 0
     @State private var wifiPortInput = "5555"
+    @State private var manualPairIpInput = ""
+    @State private var previousManualPairIpLength = 0
+    @State private var manualPairPortInput = ""
+    @State private var manualPairCodeInput = ""
     @State private var pairingTarget: DiscoveredWirelessDevice?
     @State private var pairCodeInput = ""
     @State private var isSubmittingPair = false
     @State private var isConnecting = false
     @State private var feedbackMessage: String?
-    @State private var feedbackIsError = false
+    @State private var feedbackTone: FeedbackTone = .success
     @State private var measuredBodyHeight: CGFloat = 0
 
-    private var isManualIpValid: Bool {
-        let trimmed = wifiIpInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var isPairBusy: Bool {
+        isSubmittingPair || session.isPairingWireless
+    }
+
+    private static func isValidHost(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && !trimmed.hasSuffix(".")
     }
 
-    private var parsedManualPort: Int? {
-        let trimmed = wifiPortInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func parseValidPort(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let port = Int(trimmed), (1...65535).contains(port) else { return nil }
         return port
     }
 
+    /// Resolves `(ip, port)` from the IP + Port fields, prioritizing an explicit `host:port` embedded in the IP field.
+    private static func resolveEndpointInput(ipInput: String, portInput: String) -> (ip: String, port: Int)? {
+        let parsed = DiscoveredWirelessDevice.parseEndpoint(ipInput)
+        if let embeddedPort = parsed.port, (1...65535).contains(embeddedPort), isValidHost(parsed.ip) {
+            return (parsed.ip, embeddedPort)
+        }
+        let trimmedHost = ipInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidHost(trimmedHost), let port = parseValidPort(portInput) else { return nil }
+        return (trimmedHost, port)
+    }
+
+    /// Auto-splits pasted `host:port` strings into separate fields without disrupting character-by-character typing.
+    private static func splitPastedEndpoint(
+        ipText: inout String,
+        portText: inout String,
+        previousLength: inout Int
+    ) {
+        let currentLength = ipText.count
+        let delta = currentLength - previousLength
+        defer { previousLength = ipText.count }
+        guard delta > 1 else { return }
+
+        let parsed = DiscoveredWirelessDevice.parseEndpoint(ipText)
+        if let port = parsed.port, (1...65535).contains(port), isValidHost(parsed.ip) {
+            ipText = parsed.ip
+            portText = String(port)
+        }
+    }
+
     private var isManualEndpointValid: Bool {
-        isManualIpValid && parsedManualPort != nil
+        Self.resolveEndpointInput(ipInput: wifiIpInput, portInput: wifiPortInput) != nil
+    }
+
+    private var isManualPairValid: Bool {
+        Self.resolveEndpointInput(ipInput: manualPairIpInput, portInput: manualPairPortInput) != nil
+            && !manualPairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func submitPair(address: String, code: String, clearInlineTarget: Bool) {
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAddress.isEmpty, !trimmedCode.isEmpty, !isPairBusy else { return }
+        isSubmittingPair = true
+        feedbackMessage = nil
+        Task {
+            let outcome = await session.pairAndConnectWirelessDevice(address: trimmedAddress, code: trimmedCode)
+            isSubmittingPair = false
+            handlePairOutcome(outcome, clearInlineTarget: clearInlineTarget)
+        }
+    }
+
+    private func handlePairOutcome(_ outcome: SessionManager.WirelessPairOutcome, clearInlineTarget: Bool) {
+        switch outcome {
+        case .pairedAndConnected(_, let connectedTarget):
+            if clearInlineTarget {
+                pairingTarget = nil
+                pairCodeInput = ""
+            }
+            manualPairCodeInput = ""
+            manualPairPortInput = ""
+            feedbackTone = .success
+            feedbackMessage = "已完成配对并连接 \(connectedTarget)"
+            dismiss()
+        case .pairedOnly(_, let hostIP, let message):
+            if clearInlineTarget {
+                pairingTarget = nil
+                pairCodeInput = ""
+            }
+            manualPairCodeInput = ""
+            manualPairPortInput = ""
+            if !hostIP.isEmpty {
+                wifiIpInput = hostIP
+                wifiPortInput = ""
+            }
+            manualMode = .connect
+            feedbackTone = .warning
+            feedbackMessage = message
+        case .failed(let message):
+            feedbackTone = .danger
+            feedbackMessage = message
+        }
     }
 
     var body: some View {
@@ -1530,7 +1638,7 @@ private struct WirelessConnectSheet: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(MCTheme.textPrimary)
                 }
-                Text("局域网 mDNS 自动发现配对与手动 IP 连接统一收口在此面板，不占用主侧栏空间。")
+                Text("局域网 mDNS 自动发现与手动配对 / IP 连接统一收口在此面板，不占用主侧栏空间。")
                     .font(.system(size: 12))
                     .foregroundColor(MCTheme.textSecondary)
             }
@@ -1579,12 +1687,10 @@ private struct WirelessConnectSheet: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(MCTheme.cardSurface)
         .onAppear {
-            if session.discoveredWirelessDevices.isEmpty {
-                Task { await session.scanWirelessDevices() }
-            }
+            Task { await session.scanWirelessDevices() }
         }
         .onChange(of: session.discoveredWirelessDevices.map(\.id)) { ids in
-            if let target = pairingTarget, !ids.contains(target.id) {
+            if !isPairBusy, let target = pairingTarget, !ids.contains(target.id) {
                 pairingTarget = nil
                 pairCodeInput = ""
             }
@@ -1628,7 +1734,7 @@ private struct WirelessConnectSheet: View {
                             }
                         }
                         .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                        .disabled(session.isScanningWireless || isConnecting || isSubmittingPair)
+                        .disabled(session.isScanningWireless || isConnecting || isPairBusy)
                     }
 
                     if session.discoveredWirelessDevices.isEmpty {
@@ -1668,7 +1774,7 @@ private struct WirelessConnectSheet: View {
                                             feedbackMessage = nil
                                         }
                                         .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                                        .disabled(isConnecting || isSubmittingPair)
+                                        .disabled(isConnecting || isPairBusy)
                                     } else {
                                         Button("连接") {
                                             isConnecting = true
@@ -1679,13 +1785,13 @@ private struct WirelessConnectSheet: View {
                                                 if ok {
                                                     dismiss()
                                                 } else {
-                                                    feedbackIsError = true
+                                                    feedbackTone = .danger
                                                     feedbackMessage = session.statusMessage
                                                 }
                                             }
                                         }
                                         .buttonStyle(MCButtonStyle(.primary, compact: true))
-                                        .disabled(isConnecting || isSubmittingPair)
+                                        .disabled(isConnecting || isPairBusy)
                                     }
                                 }
                                 .padding(.horizontal, 10)
@@ -1715,7 +1821,7 @@ private struct WirelessConnectSheet: View {
                                     pairCodeInput = ""
                                 }
                                 .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                                .disabled(isSubmittingPair)
+                                .disabled(isPairBusy)
                             }
 
                             HStack(alignment: .bottom, spacing: 8) {
@@ -1729,29 +1835,13 @@ private struct WirelessConnectSheet: View {
                                 }
 
                                 Button {
-                                    let code = pairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !code.isEmpty else { return }
-                                    isSubmittingPair = true
-                                    feedbackMessage = nil
-                                    Task {
-                                        let ok = await session.pairWirelessDevice(address: target.address, code: code)
-                                        isSubmittingPair = false
-                                        if ok {
-                                            pairingTarget = nil
-                                            pairCodeInput = ""
-                                            feedbackIsError = false
-                                            feedbackMessage = "已完成配对 \(target.address)"
-                                        } else {
-                                            feedbackIsError = true
-                                            feedbackMessage = session.statusMessage
-                                        }
-                                    }
+                                    submitPair(address: target.address, code: pairCodeInput, clearInlineTarget: true)
                                 } label: {
-                                    Text(isSubmittingPair ? "配对中…" : "立即配对")
+                                    Text(isPairBusy ? "配对连接中…" : "配对并连接")
                                         .frame(minHeight: 18)
                                 }
                                 .buttonStyle(MCButtonStyle(.primary))
-                                .disabled(pairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmittingPair || isConnecting)
+                                .disabled(pairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairBusy || isConnecting)
                             }
                         }
                         .padding(12)
@@ -1767,59 +1857,139 @@ private struct WirelessConnectSheet: View {
                 }
             }
 
-            // Section 2: Manual IP Connect
+            // Section 2: Manual IP Connect / Manual adb pair
             MCCard(padding: 14, backgroundColor: MCTheme.cardSubtle, borderColor: MCTheme.borderSubtle) {
                 VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("手动输入 IP 连接")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Text("适用于已知 IP 的 tcpip 5555 或固定端口设备")
-                            .font(.system(size: 11))
-                            .foregroundColor(MCTheme.textTertiary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Text("手动无线配对与连接")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(MCTheme.textPrimary)
+                            Spacer()
+                        }
+
+                        MCSegmentedControl(
+                            options: [
+                                .init("IP 端口连接", value: ManualWirelessMode.connect),
+                                .init("配对码配对 (adb pair)", value: ManualWirelessMode.pair)
+                            ],
+                            selection: $manualMode
+                        )
+
+                        Text(
+                            manualMode == .connect
+                                ? "适用于已知 IP 的 tcpip 5555 或无线调试连接端口（支持直接粘贴 IP:端口）"
+                                : "在手机「无线调试 → 使用配对码配对设备」中查看配对 IP:端口 与 6 位配对码"
+                        )
+                        .font(.system(size: 11))
+                        .foregroundColor(MCTheme.textTertiary)
                     }
 
-                    HStack(alignment: .bottom, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("IP 地址")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(MCTheme.textSecondary)
-                            TextField("例如 192.168.1.50", text: $wifiIpInput)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .mcInputField(height: 32)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("端口")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(MCTheme.textSecondary)
-                            TextField("5555", text: $wifiPortInput)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .mcInputField(height: 32)
-                        }
-                        .frame(width: 90)
-
-                        Button {
-                            let ip = wifiIpInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !ip.isEmpty, !ip.hasSuffix("."), let port = parsedManualPort else { return }
-                            isConnecting = true
-                            feedbackMessage = nil
-                            Task {
-                                let ok = await session.connectWifi(ip: ip, port: port)
-                                isConnecting = false
-                                if ok {
-                                    dismiss()
-                                } else {
-                                    feedbackIsError = true
-                                    feedbackMessage = session.statusMessage
-                                }
+                    if manualMode == .connect {
+                        HStack(alignment: .bottom, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("IP 地址")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(MCTheme.textSecondary)
+                                TextField("例如 192.168.1.50", text: $wifiIpInput)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .mcInputField(height: 32)
+                                    .onChange(of: wifiIpInput) { _ in
+                                        Self.splitPastedEndpoint(
+                                            ipText: &wifiIpInput,
+                                            portText: &wifiPortInput,
+                                            previousLength: &previousWifiIpLength
+                                        )
+                                    }
                             }
-                        } label: {
-                            Text(isConnecting ? "连接中…" : "连接")
-                                .frame(minHeight: 18)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("端口")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(MCTheme.textSecondary)
+                                TextField("5555", text: $wifiPortInput)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .mcInputField(height: 32)
+                            }
+                            .frame(width: 90)
+
+                            Button {
+                                guard let endpoint = Self.resolveEndpointInput(ipInput: wifiIpInput, portInput: wifiPortInput) else { return }
+                                wifiIpInput = endpoint.ip
+                                wifiPortInput = String(endpoint.port)
+                                isConnecting = true
+                                feedbackMessage = nil
+                                Task {
+                                    let ok = await session.connectWifi(ip: endpoint.ip, port: endpoint.port)
+                                    isConnecting = false
+                                    if ok {
+                                        dismiss()
+                                    } else {
+                                        feedbackTone = .danger
+                                        feedbackMessage = session.statusMessage
+                                    }
+                                }
+                            } label: {
+                                Text(isConnecting ? "连接中…" : "连接")
+                                    .frame(minHeight: 18)
+                            }
+                            .buttonStyle(MCButtonStyle(.primary))
+                            .disabled(!isManualEndpointValid || isConnecting || isPairBusy)
                         }
-                        .buttonStyle(MCButtonStyle(.primary))
-                        .disabled(!isManualEndpointValid || isConnecting || isSubmittingPair)
+                    } else {
+                        VStack(spacing: 8) {
+                            HStack(alignment: .bottom, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("配对 IP 地址")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(MCTheme.textSecondary)
+                                    TextField("例如 192.168.1.50（可粘贴 IP:端口）", text: $manualPairIpInput)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .mcInputField(height: 32)
+                                        .onChange(of: manualPairIpInput) { _ in
+                                            Self.splitPastedEndpoint(
+                                                ipText: &manualPairIpInput,
+                                                portText: &manualPairPortInput,
+                                                previousLength: &previousManualPairIpLength
+                                            )
+                                        }
+                                }
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("配对端口")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(MCTheme.textSecondary)
+                                    TextField("如 37123", text: $manualPairPortInput)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .mcInputField(height: 32)
+                                }
+                                .frame(width: 100)
+                            }
+
+                            HStack(alignment: .bottom, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("6 位无线配对码")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(MCTheme.textSecondary)
+                                    TextField("输入手机显示的 6 位配对码", text: $manualPairCodeInput)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .mcInputField(height: 32)
+                                }
+
+                                Button {
+                                    guard let endpoint = Self.resolveEndpointInput(ipInput: manualPairIpInput, portInput: manualPairPortInput) else { return }
+                                    manualPairIpInput = endpoint.ip
+                                    manualPairPortInput = String(endpoint.port)
+                                    let target = ADBManager.formatEndpointTarget(ip: endpoint.ip, port: endpoint.port)
+                                    submitPair(address: target, code: manualPairCodeInput, clearInlineTarget: false)
+                                } label: {
+                                    Text(isPairBusy ? "配对连接中…" : "配对并连接")
+                                        .frame(minHeight: 18)
+                                }
+                                .buttonStyle(MCButtonStyle(.primary))
+                                .disabled(!isManualPairValid || isConnecting || isPairBusy)
+                            }
+                        }
                     }
                 }
             }
@@ -1827,7 +1997,7 @@ private struct WirelessConnectSheet: View {
             if let msg = feedbackMessage {
                 Text(msg)
                     .font(.system(size: 11.5))
-                    .foregroundColor(feedbackIsError ? MCTheme.danger : MCTheme.success)
+                    .foregroundColor(feedbackTone.color)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

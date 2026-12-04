@@ -248,4 +248,133 @@ struct ADBManagerTests {
         #expect(calls.contains("-s ABC123 shell wm user-rotation lock 1"))
         #expect(calls.contains("settings put system accelerometer_rotation 0 && settings put system user_rotation 1"))
     }
+
+    @Test("pairDeviceDetailed parses pairing GUID and formats IPv6 endpoints")
+    func pairDeviceDetailedSuccessAndGuid() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logFile = dir.appendingPathComponent("adb-calls.log")
+        let mockAdb = try makeMockExecutable(in: dir, scriptBody: """
+        echo "$*" >> "\(logFile.path)"
+        shift 2
+        if [ "$1" = "pair" ]; then
+          echo "Successfully paired to $2 [guid=adb-2A123456-xyz]"
+          exit 0
+        fi
+        exit 1
+        """)
+
+        let runner = ADBProcessRunner(
+            customAdbPath: mockAdb.path,
+            explicitEndpoint: try ADBServerEndpoint(),
+            environmentProvider: { ["PATH": "/usr/bin:/bin"] }
+        )
+        let manager = ADBManager(runner: runner)
+
+        let res = try await manager.pairDeviceDetailed(ip: "fe80::1", port: 37123, code: "482910")
+        #expect(res.success)
+        #expect(res.pairedGuid == "adb-2A123456-xyz")
+
+        let calls = try String(contentsOf: logFile, encoding: .utf8)
+        #expect(calls.contains("pair [fe80::1]:37123 482910"))
+    }
+
+    @Test("pairDeviceDetailed keeps stderr error details when stdout contains daemon startup banner")
+    func pairDeviceDetailedPreservesStderrOnFailure() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mockAdb = try makeMockExecutable(in: dir, scriptBody: """
+        echo "* daemon started successfully"
+        echo "Failed: Wrong password or connection dropped" >&2
+        exit 1
+        """)
+
+        let runner = ADBProcessRunner(
+            customAdbPath: mockAdb.path,
+            explicitEndpoint: try ADBServerEndpoint(),
+            environmentProvider: { ["PATH": "/usr/bin:/bin"] }
+        )
+        let manager = ADBManager(runner: runner)
+
+        let res = try await manager.pairDeviceDetailed(address: "192.168.1.50:37123", code: "000000")
+        #expect(!res.success)
+        #expect(res.pairedGuid == nil)
+        #expect(res.message.contains("Wrong password or connection dropped"))
+    }
+
+    @Test("DiscoveredWirelessDevice endpoint parsing and post-pair candidate selection")
+    func wirelessEndpointAndCandidateSelection() {
+        let ipv4 = DiscoveredWirelessDevice.parseEndpoint("192.168.1.50:37123")
+        #expect(ipv4.ip == "192.168.1.50")
+        #expect(ipv4.port == 37123)
+
+        let bracketedIpv6 = DiscoveredWirelessDevice.parseEndpoint("[fe80::1]:42345")
+        #expect(bracketedIpv6.ip == "fe80::1")
+        #expect(bracketedIpv6.port == 42345)
+
+        let bareIpv6 = DiscoveredWirelessDevice.parseEndpoint("fe80::1")
+        #expect(bareIpv6.ip == "fe80::1")
+        #expect(bareIpv6.port == nil)
+
+        let discovered = [
+            DiscoveredWirelessDevice(id: "p1", name: "adb-2A123456-xyz", serviceType: "_adb-tls-pairing._tcp", address: "192.168.1.50:37123"),
+            DiscoveredWirelessDevice(id: "c_other", name: "adb-OTHER-111", serviceType: "_adb-tls-connect._tcp", address: "192.168.1.50:40001"),
+            DiscoveredWirelessDevice(id: "c_guid", name: "adb-2A123456-xyz", serviceType: "_adb-tls-connect._tcp", address: "192.168.1.50:42345")
+        ]
+
+        let byGuid = DiscoveredWirelessDevice.selectConnectCandidate(
+            from: discovered,
+            pairedHostIP: "192.168.1.50",
+            pairedGuid: "adb-2A123456-xyz"
+        )
+        #expect(byGuid?.id == "c_guid")
+
+        let byIpFallback = DiscoveredWirelessDevice.selectConnectCandidate(
+            from: [discovered[0], discovered[1]],
+            pairedHostIP: "192.168.1.50",
+            pairedGuid: nil
+        )
+        #expect(byIpFallback?.id == "c_other")
+
+        let existing = ADBDevice(serial: "192.168.1.50:5555", state: .device)
+        let autoByGuid = ADBDevice(serial: "adb-2A123456-xyz._adb-tls-connect._tcp", state: .device)
+        let selected = ADBDevice.selectAutoConnectedDevice(
+            from: [existing, autoByGuid],
+            pairedHostIP: "192.168.1.50",
+            pairedGuid: "adb-2A123456-xyz",
+            previousOnlineSerials: ["192.168.1.50:5555"]
+        )
+        #expect(selected?.serial == autoByGuid.serial)
+    }
+
+    @Test("getMdnsServices deduplicates identical rows and keeps distinct service types")
+    func getMdnsServicesDeduplicates() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mockAdb = try makeMockExecutable(in: dir, scriptBody: """
+        shift 2
+        if [ "$1" = "mdns" ] && [ "$2" = "services" ]; then
+          echo "List of discovered mdns services"
+          printf "adb-123\t_adb-tls-connect._tcp\t192.168.1.50:42345\n"
+          printf "adb-123\t_adb-tls-connect._tcp\t192.168.1.50:42345\n"
+          printf "adb-123\t_adb-tls-pairing._tcp\t192.168.1.50:42345\n"
+          exit 0
+        fi
+        exit 1
+        """)
+
+        let runner = ADBProcessRunner(
+            customAdbPath: mockAdb.path,
+            explicitEndpoint: try ADBServerEndpoint(),
+            environmentProvider: { ["PATH": "/usr/bin:/bin"] }
+        )
+        let manager = ADBManager(runner: runner)
+
+        let services = try await manager.getMdnsServices()
+        #expect(services.count == 2)
+        #expect(Set(services.map(\.id)).count == 2)
+    }
 }

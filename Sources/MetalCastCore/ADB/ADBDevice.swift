@@ -80,4 +80,26 @@ public struct ADBDevice: Identifiable, Sendable, Equatable, Hashable {
             transportId: transportId
         )
     }
+
+    /// Finds an online device that was auto-connected via mDNS or newly appeared on the paired host IP.
+    public static func selectAutoConnectedDevice(
+        from devices: [ADBDevice],
+        pairedHostIP: String,
+        pairedGuid: String?,
+        previousOnlineSerials: Set<String>
+    ) -> ADBDevice? {
+        let online = devices.filter { $0.state == .device }
+        if let guid = pairedGuid, !guid.isEmpty,
+           let guidMatched = online.first(where: { $0.serial.contains(guid) }) {
+            return guidMatched
+        }
+
+        let normalizedHost = DiscoveredWirelessDevice.parseEndpoint(pairedHostIP).ip
+        guard !normalizedHost.isEmpty else { return nil }
+        return online.first { device in
+            device.isWifi &&
+            !previousOnlineSerials.contains(device.serial) &&
+            DiscoveredWirelessDevice.parseEndpoint(device.serial).ip == normalizedHost
+        }
+    }
 }

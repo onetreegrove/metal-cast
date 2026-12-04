@@ -15,7 +15,7 @@ public actor ADBManager {
         self.runner = runner
     }
 
-    private func runCommand(
+    nonisolated private func runCommand(
         args: [String],
         timeout: TimeInterval,
         timeoutMessage: String
@@ -109,11 +109,12 @@ public actor ADBManager {
         )
     }
 
-    private static func formatEndpointTarget(ip: String, port: Int) -> String {
-        if ip.contains(":") && !ip.hasPrefix("[") {
-            return "[\(ip)]:\(port)"
+    public static func formatEndpointTarget(ip: String, port: Int) -> String {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
+            return "[\(trimmed)]:\(port)"
         }
-        return "\(ip):\(port)"
+        return "\(trimmed):\(port)"
     }
 
     /// Connects to a device via Wi-Fi IP and Port
@@ -189,6 +190,7 @@ public actor ADBManager {
         guard result.exitCode == 0 else { return [] }
 
         var list: [DiscoveredWirelessDevice] = []
+        var seenIds = Set<String>()
         let lines = result.stdout.components(separatedBy: .newlines)
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -208,8 +210,10 @@ public actor ADBManager {
             let name = parts[0]
             let type = parts[1]
             let addr = parts[2]
+            let deviceId = "\(name)_\(type)_\(addr)"
+            guard seenIds.insert(deviceId).inserted else { continue }
             let device = DiscoveredWirelessDevice(
-                id: "\(name)_\(addr)",
+                id: deviceId,
                 name: name,
                 serviceType: type,
                 address: addr
@@ -219,16 +223,62 @@ public actor ADBManager {
         return list
     }
 
-    /// Pairs with an Android 11+ wireless debugging device using a 6-digit code
-    public func pairDevice(address: String, code: String) async throws -> (success: Bool, message: String) {
+    public struct ADBPairResult: Sendable, Equatable {
+        public let success: Bool
+        public let message: String
+        public let pairedGuid: String?
+
+        public init(success: Bool, message: String, pairedGuid: String? = nil) {
+            self.success = success
+            self.message = message
+            self.pairedGuid = pairedGuid
+        }
+    }
+
+    /// Extracts the ADB pairing GUID from `adb pair` output, e.g. `Successfully paired to ... [guid=adb-xxx-yyy]`.
+    public static func parsePairingGuid(from output: String) -> String? {
+        let pattern = #"\[guid=([^\]]+)\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: output, range: NSRange(output.startIndex..., in: output)),
+              let range = Range(match.range(at: 1), in: output) else {
+            return nil
+        }
+        let guid = String(output[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return guid.isEmpty ? nil : guid
+    }
+
+    /// Pairs with an Android 11+ wireless debugging device using IP, pairing port, and pairing code.
+    public func pairDeviceDetailed(ip: String, port: Int, code: String) async throws -> ADBPairResult {
+        let target = Self.formatEndpointTarget(ip: ip, port: port)
+        return try await pairDeviceDetailed(address: target, code: code)
+    }
+
+    /// Pairs with an Android 11+ wireless debugging device using `host:port` and a 6-digit code.
+    public func pairDeviceDetailed(address: String, code: String) async throws -> ADBPairResult {
+        let normalizedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedAddress.isEmpty, !normalizedCode.isEmpty else {
+            return ADBPairResult(success: false, message: "请输入有效的配对地址与配对码")
+        }
+
         let result = try await runCommand(
-            args: ["pair", address, code],
+            args: ["pair", normalizedAddress, normalizedCode],
             timeout: Self.wifiPairTimeout,
             timeoutMessage: "无线配对超时，请检查配对地址与 6 位配对码是否有效"
         )
-        let output = result.stdout.isEmpty ? result.stderr : result.stdout
-        let isSuccess = result.exitCode == 0 && output.contains("Successfully paired")
-        return (isSuccess, output.trimmingCharacters(in: .whitespacesAndNewlines))
+        let combined = [result.stdout, result.stderr]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        let isSuccess = result.exitCode == 0 && combined.localizedCaseInsensitiveContains("Successfully paired")
+        let guid = isSuccess ? Self.parsePairingGuid(from: combined) : nil
+        return ADBPairResult(success: isSuccess, message: combined, pairedGuid: guid)
+    }
+
+    /// Pairs with an Android 11+ wireless debugging device using a 6-digit code
+    public func pairDevice(address: String, code: String) async throws -> (success: Bool, message: String) {
+        let res = try await pairDeviceDetailed(address: address, code: code)
+        return (res.success, res.message)
     }
 
     /// Enables TCP/IP debugging on a currently connected USB device
