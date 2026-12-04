@@ -738,6 +738,9 @@ public final class SessionManager: ObservableObject {
                 ClipboardManager.shared.startMonitoring(connection: connection)
             }
 
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
             winController.showWindow(nil)
             winController.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -784,6 +787,26 @@ public final class SessionManager: ObservableObject {
             guard isRunning && sessionGeneration == gen else { return }
             stopMirroring(finalStatus: "启动失败: \(error.localizedDescription)")
         }
+    }
+
+    public var mirroringDeviceDisplayName: String? {
+        guard isRunning, let serial = mirroringSerial else { return nil }
+        if let device = devices.first(where: { $0.serial == serial }) {
+            return device.model ?? device.serial
+        }
+        return serial
+    }
+
+    public func focusMirrorWindow() {
+        guard let window = mirrorWindowController?.window else { return }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     public func updateActiveKeyMapProfile() {
@@ -856,7 +879,7 @@ public final class SessionManager: ObservableObject {
         if let winController = mirrorWindowController {
             mirrorWindowController = nil
             winController.teardown()
-            if winController.window?.isVisible == true {
+            if let win = winController.window, win.isVisible || win.isMiniaturized {
                 winController.close()
             }
         }

@@ -5,28 +5,236 @@ import SwiftUI
 @main
 struct MetalCastApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("MetalCast 控制中心") {
+        Window("MetalCast 控制中心", id: AppDelegate.dashboardWindowID) {
             DashboardView()
+                .onAppear {
+                    appDelegate.registerDashboardOpener { [openWindow] in
+                        openWindow(id: AppDelegate.dashboardWindowID)
+                    }
+                    appDelegate.ensureRegularPolicy()
+                }
         }
         .defaultSize(width: 960, height: 640)
-        .commands {
-            CommandGroup(replacing: .newItem) {}
+
+        MenuBarExtra("MetalCast", systemImage: "rectangle.on.rectangle") {
+            MenuBarMenuView {
+                appDelegate.registerDashboardOpener { [openWindow] in
+                    openWindow(id: AppDelegate.dashboardWindowID)
+                }
+                appDelegate.openDashboard()
+            }
+        }
+    }
+}
+
+private struct MenuBarMenuView: View {
+    @ObservedObject private var session = SessionManager.shared
+    @ObservedObject private var fileCoordinator = FileManagerWindowCoordinator.shared
+    let onOpenDashboard: () -> Void
+
+    var body: some View {
+        if session.isRunning {
+            Text("投屏中 · \(session.mirroringDeviceDisplayName ?? "设备")")
+            Button("显示投屏窗口") {
+                session.focusMirrorWindow()
+            }
+            Button("停止投屏") {
+                session.stopMirroring()
+            }
+            Divider()
+        }
+
+        Button("打开控制中心") {
+            onOpenDashboard()
+        }
+
+        if !fileCoordinator.openWindowDescriptors.isEmpty {
+            Divider()
+            ForEach(fileCoordinator.openWindowDescriptors, id: \.key) { item in
+                Button("文件管理：\(item.title)") {
+                    fileCoordinator.focusWindow(forKey: item.key)
+                }
+            }
+        }
+
+        Divider()
+        Button("退出 MetalCast") {
+            NSApp.terminate(nil)
         }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    static let dashboardWindowID = "dashboard"
+
     private var isCompletingTermination = false
+    private var openDashboardHandler: (@MainActor () -> Void)?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var pendingPolicySync: DispatchWorkItem?
+
+    deinit {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         _ = FileManagerWindowCoordinator.shared
+
+        for name in [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didDeminiaturizeNotification,
+        ] {
+            let observer = NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let window = notification.object as? NSWindow,
+                          self.isUserWindow(window) else { return }
+                    self.ensureRegularPolicy()
+                }
+            }
+            windowObservers.append(observer)
+        }
+
+        let closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self,
+                      let window = notification.object as? NSWindow,
+                      self.isUserWindow(window) else { return }
+                self.schedulePolicySync(excluding: window)
+            }
+        }
+        windowObservers.append(closeObserver)
+    }
+
+    @MainActor
+    func registerDashboardOpener(_ handler: @escaping @MainActor () -> Void) {
+        openDashboardHandler = handler
+    }
+
+    @MainActor
+    func ensureRegularPolicy() {
+        pendingPolicySync?.cancel()
+        pendingPolicySync = nil
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
+    @MainActor
+    func openDashboard() {
+        ensureRegularPolicy()
+        if let openDashboardHandler {
+            openDashboardHandler()
+        } else if let dashboard = findDashboardWindow() {
+            if dashboard.isMiniaturized {
+                dashboard.deminiaturize(nil)
+            }
+            dashboard.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let dashboard = self.findDashboardWindow() {
+                    if dashboard.isMiniaturized {
+                        dashboard.deminiaturize(nil)
+                    }
+                    dashboard.makeKeyAndOrderFront(nil)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    @MainActor
+    func schedulePolicySync(excluding closingWindow: NSWindow? = nil) {
+        pendingPolicySync?.cancel()
+        let workItem = DispatchWorkItem { [weak self, weak closingWindow] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingPolicySync = nil
+                guard !self.isCompletingTermination, NSApp.modalWindow == nil else { return }
+                let targetPolicy: NSApplication.ActivationPolicy = self.hasOpenUserWindow(excluding: closingWindow) ? .regular : .accessory
+                if NSApp.activationPolicy() != targetPolicy {
+                    NSApp.setActivationPolicy(targetPolicy)
+                }
+            }
+        }
+        pendingPolicySync = workItem
+        DispatchQueue.main.async(execute: workItem)
+    }
+
+    @MainActor
+    private func isUserWindow(_ window: NSWindow) -> Bool {
+        if window is MirrorWindow || window.windowController is FileManagerWindowController {
+            return true
+        }
+        if window is NSPanel || window.sheetParent != nil || !window.canBecomeMain || window.level != .normal {
+            return false
+        }
+        let className = NSStringFromClass(type(of: window))
+        if className.contains("StatusBar") || className.contains("Menu") {
+            return false
+        }
+        return true
+    }
+
+    @MainActor
+    private func hasOpenUserWindow(excluding excluded: NSWindow? = nil) -> Bool {
+        NSApp.windows.contains { window in
+            window !== excluded && isUserWindow(window) && (window.isVisible || window.isMiniaturized)
+        }
+    }
+
+    @MainActor
+    private func findDashboardWindow() -> NSWindow? {
+        if let matchedByID = NSApp.windows.first(where: { $0.identifier?.rawValue == Self.dashboardWindowID }) {
+            return matchedByID
+        }
+        return NSApp.windows.first { window in
+            isUserWindow(window)
+                && !(window is MirrorWindow)
+                && !(window.windowController is FileManagerWindowController)
+                && window.title == "MetalCast 控制中心"
+        }
+    }
+
+    @MainActor
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if flag {
+            ensureRegularPolicy()
+            return true
+        }
+
+        if let miniaturized = NSApp.windows.first(where: { isUserWindow($0) && $0.isMiniaturized }) {
+            ensureRegularPolicy()
+            miniaturized.deminiaturize(nil)
+            miniaturized.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return false
+        }
+
+        openDashboard()
+        return false
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Keep running in background / menubar even if dashboard window is closed
+        // Keep running in background / menubar even if all windows are closed
         false
     }
 
@@ -47,6 +255,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateNow
         }
 
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "存在进行中的手机文件操作"
@@ -55,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "确认退出")
 
         guard alert.runModal() == .alertSecondButtonReturn else {
+            schedulePolicySync()
             return .terminateCancel
         }
 

@@ -42,14 +42,40 @@ public final class FileManagerWindowCoordinator: ObservableObject {
         !activeServiceTaskIds.isEmpty || controllers.values.contains { $0.viewModel.hasActiveOrCommittingWork }
     }
 
+    public var openWindowDescriptors: [(key: String, title: String)] {
+        controllers
+            .map { (key: $0.key, title: $0.value.viewModel.windowTitle) }
+            .sorted {
+                if $0.title != $1.title {
+                    return $0.title < $1.title
+                }
+                return $0.key < $1.key
+            }
+    }
+
+    public func focusWindow(forKey key: String) {
+        guard let controller = controllers[key], controller.window != nil else { return }
+        focusController(controller)
+    }
+
+    private func focusController(_ controller: FileManagerWindowController) {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if let window = controller.window, window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     public func openOrFocus(device: ADBDevice) {
         guard device.state == .device, device.transportId != nil else { return }
         let key = device.selectionKey
 
         if let existing = controllers[key] {
-            existing.showWindow(nil)
-            existing.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            focusController(existing)
             return
         }
 
@@ -58,9 +84,7 @@ public final class FileManagerWindowCoordinator: ObservableObject {
             let oldKey = existingSameSerial.viewModel.bindingKey
             rebindWindowKey(from: oldKey, to: key)
             existingSameSerial.viewModel.updateReboundDevice(device)
-            existingSameSerial.showWindow(nil)
-            existingSameSerial.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            focusController(existingSameSerial)
             return
         }
 
@@ -75,9 +99,7 @@ public final class FileManagerWindowCoordinator: ObservableObject {
         controllers[key] = controller
         openWindowKeys.insert(key)
 
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        focusController(controller)
 
         Task { @MainActor in
             await viewModel.openInitialSession()
