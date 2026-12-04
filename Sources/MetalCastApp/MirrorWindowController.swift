@@ -47,6 +47,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var isTornDown = false
     private var isRotatingDevice = false
     private var lastRequestedRotation: Int?
+    private var isApplyingProgrammaticFrame = false
+    private var isCorrectingWindowFrame = false
 
     private let rightToolbarWidth: CGFloat = 44
     private let bottomToolbarHeight: CGFloat = 40
@@ -367,8 +369,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 frame.size.height += delta
                 frame.origin.y -= delta / 2
             }
-            window.setFrame(frame, display: true, animate: true)
-            window.invalidateShadow()
+            applyWindowFrame(frame, animate: true)
         }
         saveWindowGeometry()
     }
@@ -450,9 +451,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 frame.origin.x = round(oldCenterX - frame.size.width / 2)
                 frame.origin.y = round(oldCenterY - frame.size.height / 2)
             }
-            window.setFrame(frame, display: true, animate: true)
-            window.invalidateShadow()
+            self.applyWindowFrame(frame, animate: true)
         }
+    }
+
+    private func applyWindowFrame(_ frame: NSRect, animate: Bool) {
+        guard let window else { return }
+        isApplyingProgrammaticFrame = true
+        defer { isApplyingProgrammaticFrame = false }
+        window.setFrame(frame, display: true, animate: animate)
+        window.invalidateShadow()
     }
 
     nonisolated public func renderFrame(_ pixelBuffer: CVPixelBuffer) {
@@ -476,29 +484,74 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         return windowHeight
     }
 
-    // MARK: - Window Delegate (Aspect Ratio Maintenance)
+    // MARK: - Window Delegate (Aspect Ratio Maintenance & Tiling Clamping)
 
-    public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        guard initialWidth > 0 && initialHeight > 0 else { return frameSize }
+    private func constrainedWindowSize(for proposedSize: NSSize, in window: NSWindow, isLiveResize: Bool) -> NSSize {
+        guard initialWidth > 0, initialHeight > 0 else { return proposedSize }
 
         let extraW: CGFloat = (toolbarPosition == .right && !isToolbarHidden) ? rightToolbarWidth : 0
         let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
         let aspect = initialWidth / initialHeight
+        let minVideoEdge: CGFloat = 120
 
-        let dw = abs(frameSize.width - sender.frame.width)
-        let dh = abs(frameSize.height - sender.frame.height)
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+        let maxVideoW = visible.map { max(minVideoEdge, floor($0.width) - extraW) } ?? .greatestFiniteMagnitude
+        let maxVideoH = visible.map { max(minVideoEdge, floor($0.height) - extraH) } ?? .greatestFiniteMagnitude
 
-        let targetVideoWidth: CGFloat
-        let targetVideoHeight: CGFloat
-        if dw > dh {
-            targetVideoWidth = max(100, frameSize.width - extraW)
-            targetVideoHeight = max(100, round(targetVideoWidth / aspect))
+        var targetVideoW: CGFloat
+        var targetVideoH: CGFloat
+
+        if !isLiveResize {
+            let boxW = min(max(minVideoEdge, proposedSize.width - extraW), maxVideoW)
+            let boxH = min(max(minVideoEdge, proposedSize.height - extraH), maxVideoH)
+
+            if boxW / max(1, boxH) > aspect {
+                targetVideoH = floor(boxH)
+                targetVideoW = max(minVideoEdge, round(targetVideoH * aspect))
+            } else {
+                targetVideoW = floor(boxW)
+                targetVideoH = max(minVideoEdge, round(targetVideoW / aspect))
+            }
+
+            if targetVideoW > boxW || targetVideoH > boxH {
+                let scale = min(boxW / max(1, targetVideoW), boxH / max(1, targetVideoH))
+                targetVideoW = max(minVideoEdge, floor(targetVideoW * scale))
+                targetVideoH = max(minVideoEdge, floor(targetVideoH * scale))
+            }
         } else {
-            targetVideoHeight = max(100, frameSize.height - extraH)
-            targetVideoWidth = max(100, round(targetVideoHeight * aspect))
+            let dw = abs(proposedSize.width - window.frame.width)
+            let dh = abs(proposedSize.height - window.frame.height)
+            if dw > dh {
+                targetVideoW = max(minVideoEdge, proposedSize.width - extraW)
+                targetVideoH = max(minVideoEdge, round(targetVideoW / aspect))
+            } else {
+                targetVideoH = max(minVideoEdge, proposedSize.height - extraH)
+                targetVideoW = max(minVideoEdge, round(targetVideoH * aspect))
+            }
+
+            if targetVideoW > maxVideoW || targetVideoH > maxVideoH {
+                let scale = min(maxVideoW / max(1, targetVideoW), maxVideoH / max(1, targetVideoH))
+                targetVideoW = max(minVideoEdge, floor(targetVideoW * scale))
+                targetVideoH = max(minVideoEdge, floor(targetVideoH * scale))
+            }
         }
 
-        return NSSize(width: targetVideoWidth + extraW, height: targetVideoHeight + extraH)
+        return NSSize(width: targetVideoW + extraW, height: targetVideoH + extraH)
+    }
+
+    public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard !sender.styleMask.contains(.fullScreen) else { return frameSize }
+        return constrainedWindowSize(for: frameSize, in: sender, isLiveResize: sender.inLiveResize)
+    }
+
+    public func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
+        guard !window.styleMask.contains(.fullScreen) else { return newFrame }
+        let size = constrainedWindowSize(for: newFrame.size, in: window, isLiveResize: false)
+        var x = round(newFrame.midX - size.width / 2)
+        var y = round(newFrame.midY - size.height / 2)
+        x = max(newFrame.minX, min(x, newFrame.maxX - size.width))
+        y = max(newFrame.minY, min(y, newFrame.maxY - size.height))
+        return NSRect(origin: NSPoint(x: x, y: y), size: size)
     }
 
     public func teardown() {
@@ -575,6 +628,52 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func windowDidResize(_ notification: Notification) {
         window?.invalidateShadow()
+        guard let window,
+              !window.styleMask.contains(.fullScreen),
+              !window.inLiveResize,
+              !isApplyingProgrammaticFrame,
+              !isCorrectingWindowFrame,
+              initialWidth > 0,
+              initialHeight > 0,
+              let visible = (window.screen ?? NSScreen.main)?.visibleFrame else {
+            return
+        }
+
+        let frame = window.frame
+        let extraW: CGFloat = (toolbarPosition == .right && !isToolbarHidden) ? rightToolbarWidth : 0
+        let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
+        let videoW = max(1, frame.width - extraW)
+        let videoH = max(1, frame.height - extraH)
+        let currentAspect = videoW / videoH
+        let targetAspect = initialWidth / initialHeight
+        let aspectDrift = abs(currentAspect - targetAspect) / max(0.01, targetAspect)
+        let exceedsBounds = frame.width > visible.width + 2 || frame.height > visible.height + 2
+
+        guard exceedsBounds || aspectDrift > 0.03 else { return }
+
+        isCorrectingWindowFrame = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            defer { self.isCorrectingWindowFrame = false }
+            guard let win = self.window,
+                  !win.styleMask.contains(.fullScreen),
+                  !win.inLiveResize,
+                  !self.isApplyingProgrammaticFrame else { return }
+
+            let currentFrame = win.frame
+            let vis = (win.screen ?? NSScreen.main)?.visibleFrame ?? visible
+            let targetSize = self.constrainedWindowSize(for: currentFrame.size, in: win, isLiveResize: false)
+
+            var x = round(currentFrame.midX - targetSize.width / 2)
+            var y = (currentFrame.maxY >= vis.maxY - 8)
+                ? round(vis.maxY - targetSize.height)
+                : round(currentFrame.midY - targetSize.height / 2)
+            x = max(vis.minX, min(x, vis.maxX - targetSize.width))
+            y = max(vis.minY, min(y, vis.maxY - targetSize.height))
+
+            self.applyWindowFrame(NSRect(origin: NSPoint(x: x, y: y), size: targetSize), animate: false)
+            self.saveWindowGeometry()
+        }
     }
 
     public func windowDidEndLiveResize(_ notification: Notification) {
@@ -586,7 +685,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         defaults.set(toolbarPosition == .bottom ? "bottom" : "right", forKey: PrefKey.toolbarPosition)
         defaults.set(isToolbarHidden, forKey: PrefKey.toolbarHidden)
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
-        let videoHeight = currentVideoHeight(windowHeight: window.frame.height)
+        let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
+        let maxVideoH: CGFloat = ((window.screen ?? NSScreen.main)?.visibleFrame.height).map { max(240, floor($0) - extraH) } ?? .greatestFiniteMagnitude
+        let videoHeight = min(max(240, currentVideoHeight(windowHeight: window.frame.height)), maxVideoH)
         defaults.set(Double(window.frame.origin.x), forKey: PrefKey.originX)
         defaults.set(Double(window.frame.origin.y), forKey: PrefKey.originY)
         defaults.set(Double(videoHeight), forKey: PrefKey.videoHeight)
@@ -745,8 +846,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 frame.size.width += rightToolbarWidth
             }
 
-            window.setFrame(frame, display: true, animate: true)
-            window.invalidateShadow()
+            applyWindowFrame(frame, animate: true)
         }
         saveWindowGeometry()
     }
