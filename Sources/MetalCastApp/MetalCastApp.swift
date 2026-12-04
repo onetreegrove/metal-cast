@@ -83,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        applyDevelopmentAppIconIfNeeded()
         _ = FileManagerWindowCoordinator.shared
 
         for name in [
@@ -279,5 +280,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    private func applyDevelopmentAppIconIfNeeded() {
+        guard Bundle.main.bundleURL.pathExtension != "app" else { return }
+
+        let candidates: [String?] = [
+            Bundle.main.resourcePath.map { "\($0)/AppIcon.icns" },
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("Resources/AppIcon.icns").path,
+            URL(fileURLWithPath: #file)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources/AppIcon.icns").path,
+        ]
+
+        for path in candidates.compactMap({ $0 }) {
+            if FileManager.default.fileExists(atPath: path),
+               let icon = NSImage(contentsOfFile: path) {
+                NSApp.applicationIconImage = icon
+                return
+            }
+        }
     }
 }
