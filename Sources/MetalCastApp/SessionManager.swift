@@ -3,6 +3,87 @@ import CoreMedia
 import MetalCastCore
 import MetalCastMedia
 
+public struct LiveStreamTelemetry: Equatable, Sendable {
+    public var fps: Double = 0
+    public var bitrateMbps: Double = 0
+    public var decodeLatencyMs: Double = 0
+    public var width: Int = 0
+    public var height: Int = 0
+    public var elapsedSeconds: Int = 0
+    public var codecName: String = "H.264"
+
+    public init(
+        fps: Double = 0,
+        bitrateMbps: Double = 0,
+        decodeLatencyMs: Double = 0,
+        width: Int = 0,
+        height: Int = 0,
+        elapsedSeconds: Int = 0,
+        codecName: String = "H.264"
+    ) {
+        self.fps = fps
+        self.bitrateMbps = bitrateMbps
+        self.decodeLatencyMs = decodeLatencyMs
+        self.width = width
+        self.height = height
+        self.elapsedSeconds = elapsedSeconds
+        self.codecName = codecName
+    }
+}
+
+private final class StreamTelemetryAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var windowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var videoBytes: Int = 0
+    private var decodedFrames: Int = 0
+    private var latencySumMs: Double = 0
+    private var width: Int = 0
+    private var height: Int = 0
+
+    func recordVideoBytes(_ count: Int) {
+        lock.lock()
+        videoBytes += count
+        lock.unlock()
+    }
+
+    func recordDecodedFrame(latencyMs: Double) {
+        lock.lock()
+        decodedFrames += 1
+        latencySumMs += latencyMs
+        lock.unlock()
+    }
+
+    func recordResolution(width: Int, height: Int) {
+        guard width > 0 && height > 0 else { return }
+        lock.lock()
+        self.width = width
+        self.height = height
+        lock.unlock()
+    }
+
+    func snapshotAndResetWindow() -> (fps: Double, bitrateMbps: Double, latencyMs: Double, width: Int, height: Int) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let dt = max(0.25, now - windowStart)
+        let frames = decodedFrames
+        let bytes = videoBytes
+        let latencySum = latencySumMs
+        let w = width
+        let h = height
+
+        windowStart = now
+        decodedFrames = 0
+        videoBytes = 0
+        latencySumMs = 0
+        lock.unlock()
+
+        let fps = Double(frames) / dt
+        let bitrateMbps = (Double(bytes) * 8.0) / (dt * 1_000_000.0)
+        let avgLatencyMs = frames > 0 ? latencySum / Double(frames) : 0
+        return (fps, bitrateMbps, avgLatencyMs, w, h)
+    }
+}
+
 @MainActor
 public final class SessionManager: ObservableObject {
     public static let shared = SessionManager()
@@ -14,6 +95,7 @@ public final class SessionManager: ObservableObject {
     @Published public var isSwitchingWireless = false
     @Published public var isRunning = false
     @Published public private(set) var mirroringSerial: String?
+    @Published public private(set) var liveTelemetry = LiveStreamTelemetry()
     @Published public var statusMessage = "就绪"
 
     private enum PrefKey {
@@ -209,6 +291,7 @@ public final class SessionManager: ObservableObject {
     private var audioPlayer: AudioPlayer?
     private var deviceTracker: ADBDeviceTracker?
     private var trackingTask: Task<Void, Never>?
+    private var telemetryTask: Task<Void, Never>?
     private var isStartingTracking = false
     private var sessionGeneration: UInt64 = 0
 
@@ -458,6 +541,8 @@ public final class SessionManager: ObservableObject {
         isRunning = true
         mirroringSerial = device.serial
         currentSerial = device.serial
+        liveTelemetry = LiveStreamTelemetry(codecName: launchCodec == "h265" ? "H.265" : "H.264")
+        let telemetryAccumulator = StreamTelemetryAccumulator()
         statusMessage = "正在初始化推流服务..."
 
         do {
@@ -468,6 +553,7 @@ public final class SessionManager: ObservableObject {
                 activeSessionReadOnly = false
                 mirroringSerial = nil
                 currentSerial = nil
+                liveTelemetry = LiveStreamTelemetry()
                 return
             }
 
@@ -505,6 +591,7 @@ public final class SessionManager: ObservableObject {
                 controlEnabled: launchControl
             )
             connection.onVideoData = { chunk in
+                telemetryAccumulator.recordVideoBytes(chunk.count)
                 parser.parsePacket(chunk)
             }
 
@@ -622,9 +709,14 @@ public final class SessionManager: ObservableObject {
                 winController?.renderFrame(pixelBuffer)
             }
 
+            decoder.onFrameDecoded = { latencyMs in
+                telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs)
+            }
+
             parser.onFormatDescription = { [weak winController, weak decoder] formatDesc in
                 let dim = CMVideoFormatDescriptionGetDimensions(formatDesc)
                 print("📐 [Session] 提取到视频格式描述: \(dim.width)x\(dim.height)")
+                telemetryAccumulator.recordResolution(width: Int(dim.width), height: Int(dim.height))
                 decoder?.updateFormatDescription(formatDesc)
                 DispatchQueue.main.async {
                     winController?.updateResolution(width: Int(dim.width), height: Int(dim.height))
@@ -635,6 +727,7 @@ public final class SessionManager: ObservableObject {
 
             connection.onDeviceName = { [weak winController] name, codec, w, h in
                 print("🎉 [Session] 成功握手设备: \(name) (\(codec), \(w)x\(h))")
+                telemetryAccumulator.recordResolution(width: w, height: h)
                 DispatchQueue.main.async {
                     winController?.updateResolution(width: w, height: h)
                 }
@@ -648,6 +741,28 @@ public final class SessionManager: ObservableObject {
             winController.showWindow(nil)
             winController.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+
+            telemetryTask?.cancel()
+            telemetryTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.isRunning,
+                          self.sessionGeneration == gen else { break }
+                    let snap = telemetryAccumulator.snapshotAndResetWindow()
+                    var next = self.liveTelemetry
+                    next.fps = snap.fps
+                    next.bitrateMbps = snap.bitrateMbps
+                    next.decodeLatencyMs = snap.latencyMs
+                    if snap.width > 0 && snap.height > 0 {
+                        next.width = snap.width
+                        next.height = snap.height
+                    }
+                    next.elapsedSeconds += 1
+                    self.liveTelemetry = next
+                }
+            }
 
             statusMessage = "投屏运行中 (音频: \(launchAudioEnabled ? "开启" : "关闭"), 编码: \(launchCodec.uppercased())\(launchReadOnly ? ", 只读" : ""))"
 
@@ -707,6 +822,9 @@ public final class SessionManager: ObservableObject {
         isRunning = false
         activeSessionReadOnly = false
         mirroringSerial = nil
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        liveTelemetry = LiveStreamTelemetry()
         print("🛑 [Session] 正在停止投屏会话...")
 
         audioPlayer?.stopAsync()

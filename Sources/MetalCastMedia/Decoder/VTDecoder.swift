@@ -9,6 +9,7 @@ public final class VTDecoder: @unchecked Sendable {
     private var lastRecoveryTime: CFAbsoluteTime = 0
     private var isInvalidated = false
     public var onPixelBuffer: ((CVPixelBuffer) -> Void)?
+    public var onFrameDecoded: ((_ decodeLatencyMs: Double) -> Void)?
 
     public init() {}
 
@@ -23,6 +24,7 @@ public final class VTDecoder: @unchecked Sendable {
         decompressionSession = nil
         lastFormatDesc = nil
         onPixelBuffer = nil
+        onFrameDecoded = nil
         lock.unlock()
 
         if let session {
@@ -39,6 +41,7 @@ public final class VTDecoder: @unchecked Sendable {
         decompressionSession = nil
         lastFormatDesc = nil
         onPixelBuffer = nil
+        onFrameDecoded = nil
         lock.unlock()
 
         guard let session else { return }
@@ -73,12 +76,19 @@ public final class VTDecoder: @unchecked Sendable {
         ]
 
         var outputCallback = VTDecompressionOutputCallbackRecord(
-            decompressionOutputCallback: { (decompressionOutputRefCon, _, status, _, imageBuffer, _, _) in
+            decompressionOutputCallback: { (decompressionOutputRefCon, sourceFrameRefCon, status, _, imageBuffer, _, _) in
                 guard let refCon = decompressionOutputRefCon, status == noErr, let buffer = imageBuffer else { return }
                 let decoder = Unmanaged<VTDecoder>.fromOpaque(refCon).takeUnretainedValue()
                 decoder.lock.lock()
                 let handler = decoder.isInvalidated ? nil : decoder.onPixelBuffer
+                let latencyHandler = decoder.isInvalidated ? nil : decoder.onFrameDecoded
                 decoder.lock.unlock()
+                if let latencyHandler, let sourceFrameRefCon {
+                    let startNs = UInt64(UInt(bitPattern: sourceFrameRefCon))
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    let latencyMs = nowNs >= startNs ? min(500.0, Double(nowNs - startNs) / 1_000_000.0) : 0.0
+                    latencyHandler(latencyMs)
+                }
                 handler?(buffer)
             },
             decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
@@ -120,12 +130,15 @@ public final class VTDecoder: @unchecked Sendable {
             ._1xRealTimePlayback
         ]
 
+        let startToken = UInt(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds) | 1
+        let frameRefcon = UnsafeMutableRawPointer(bitPattern: startToken)
+
         var flagOut: VTDecodeInfoFlags = []
         let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: flags,
-            frameRefcon: nil,
+            frameRefcon: frameRefcon,
             infoFlagsOut: &flagOut
         )
 
@@ -145,12 +158,14 @@ public final class VTDecoder: @unchecked Sendable {
                 let newSession = isInvalidated ? nil : decompressionSession
                 lock.unlock()
                 if let newSession {
+                    let retryToken = UInt(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds) | 1
+                    let retryRefcon = UnsafeMutableRawPointer(bitPattern: retryToken)
                     var retryFlags: VTDecodeInfoFlags = []
                     VTDecompressionSessionDecodeFrame(
                         newSession,
                         sampleBuffer: sampleBuffer,
                         flags: flags,
-                        frameRefcon: nil,
+                        frameRefcon: retryRefcon,
                         infoFlagsOut: &retryFlags
                     )
                 }

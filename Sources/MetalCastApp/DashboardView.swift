@@ -9,6 +9,7 @@ public struct DashboardView: View {
     @State private var showingWirelessSheet = false
     @State private var showingPreferencesDrawer = false
     @State private var showingShortcutsModal = false
+    @State private var showingKeyMapPopover = false
 
     public init() {}
 
@@ -16,19 +17,24 @@ public struct DashboardView: View {
         showingPreferencesDrawer || showingShortcutsModal
     }
 
+    private var nonDefaultAdvancedPreferenceCount: Int {
+        var count = 0
+        if session.audioSource != .output { count += 1 }
+        if session.audioDuplicate { count += 1 }
+        if session.captureOrientation != .auto { count += 1 }
+        if !session.stayAwake { count += 1 }
+        if session.powerOffOnClose { count += 1 }
+        if session.showTouches { count += 1 }
+        if session.readOnlyMode { count += 1 }
+        if !session.clipboardSyncEnabled { count += 1 }
+        if session.invertScroll { count += 1 }
+        if session.rightClickAction != .back { count += 1 }
+        if session.screenshotCopyOnly || session.hasValidCustomScreenshotDirectory { count += 1 }
+        return count
+    }
+
     private var hasAnyNonDefaultAdvancedPreference: Bool {
-        session.audioSource != .output
-            || session.audioDuplicate
-            || session.captureOrientation != .auto
-            || !session.stayAwake
-            || session.powerOffOnClose
-            || session.showTouches
-            || session.readOnlyMode
-            || !session.clipboardSyncEnabled
-            || session.invertScroll
-            || session.rightClickAction != .back
-            || session.screenshotCopyOnly
-            || session.hasValidCustomScreenshotDirectory
+        nonDefaultAdvancedPreferenceCount > 0
     }
 
     private func resetAdvancedPreferencesToDefaults() {
@@ -134,6 +140,15 @@ public struct DashboardView: View {
                         Text("进阶偏好")
                             .font(.system(size: 12, weight: .medium))
                             .lineLimit(1)
+                        if nonDefaultAdvancedPreferenceCount > 0 {
+                            Text("\(nonDefaultAdvancedPreferenceCount)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 16, minHeight: 16)
+                                .background(Capsule().fill(MCTheme.accent))
+                        }
                     }
                     .padding(.leading, 4)
                     .padding(.trailing, 6)
@@ -201,7 +216,7 @@ public struct DashboardView: View {
             Circle()
                 .fill(session.isRunning ? MCTheme.success : MCTheme.textTertiary)
                 .frame(width: 7, height: 7)
-            Text(session.isRunning ? "投屏中" : "待机")
+            Text(session.isRunning ? "投屏" : "待机")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(session.isRunning ? MCTheme.success : MCTheme.textSecondary)
                 .lineLimit(1)
@@ -295,18 +310,19 @@ public struct DashboardView: View {
 
     private var workspaceView: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 heroDeviceCard
 
-                signalSummaryStrip
+                workspaceStatusSlot
 
                 coreWorkbenchGrid
 
-                keyMapStripCard
+                keyMapCard
 
                 workspaceFootnote
             }
-            .padding(18)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -460,83 +476,200 @@ public struct DashboardView: View {
         }
     }
 
-    private var signalSummaryStrip: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 16) {
-                signalMetricsGroup
+    @ViewBuilder
+    private var workspaceStatusSlot: some View {
+        if session.isRunning {
+            liveTelemetryStrip
+        } else {
+            activeOverrideStrip
+        }
+    }
+
+    private var liveTelemetryStrip: some View {
+        let telemetry = session.liveTelemetry
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                liveTelemetryMetricsGroup(telemetry)
                 Spacer(minLength: 8)
-                Text("VideoToolbox · Metal NV12 (0-Copy)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(MCTheme.textTertiary)
-                    .lineLimit(1)
-                    .fixedSize()
+                HStack(spacing: 8) {
+                    Text("Metal NV12 0-Copy")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(MCTheme.textTertiary)
+                        .lineLimit(1)
+                    liveTelemetryTimerBadge(telemetry.elapsedSeconds)
+                }
+                .fixedSize()
             }
 
-            HStack {
-                signalMetricsGroup
-                Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                liveTelemetryMetricsGroup(telemetry)
+                Spacer(minLength: 8)
+                liveTelemetryTimerBadge(telemetry.elapsedSeconds)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                signalMetricsGroup
+                HStack(spacing: 8) {
+                    liveTelemetryMetricsGroup(telemetry)
+                    liveTelemetryTimerBadge(telemetry.elapsedSeconds)
+                }
             }
             .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
                 .fill(MCTheme.cardSubtle)
         )
         .overlay(
             RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+                .strokeBorder(MCTheme.success.opacity(0.28), lineWidth: 1)
         )
     }
 
-    private var signalMetricsGroup: some View {
-        HStack(spacing: 14) {
-            signalMetric("分辨率", resolutionLabel(session.selectedResolution))
-            signalMetric("帧率", fpsLabel(session.selectedFps))
-            signalMetric("码率", "\(session.selectedBitrate / 1_000_000) Mbps")
-            signalMetric("编码", session.selectedCodec == "h265" ? "H.265" : "H.264")
-            signalMetric("音频", session.isAudioEnabled ? (session.audioSource == .mic ? "麦克风" : "Mac 转发") : "关闭")
-            signalMetric("映射", session.readOnlyMode ? "只读已禁用" : shortKeyMapName)
-            if session.readOnlyMode {
-                MCPillBadge("只读模式", tone: .warning)
-                    .fixedSize()
+    private func liveTelemetryMetricsGroup(_ t: LiveStreamTelemetry) -> some View {
+        HStack(spacing: 7) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(MCTheme.success)
+                    .frame(width: 6, height: 6)
+                Text("实时串流")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(MCTheme.success)
             }
+            .fixedSize()
+
+            telemetryDotSeparator
+
+            Text(t.fps > 0.1 ? String(format: "%.1f fps", t.fps) : "-- fps")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(MCTheme.textPrimary)
+                .monospacedDigit()
+
+            telemetryDotSeparator
+
+            Text(t.bitrateMbps > 0.05 ? String(format: "%.1f Mbps", t.bitrateMbps) : "-- Mbps")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(MCTheme.textPrimary)
+                .monospacedDigit()
+
+            telemetryDotSeparator
+
+            HStack(spacing: 3) {
+                Text("解码")
+                    .font(.system(size: 11))
+                    .foregroundColor(MCTheme.textTertiary)
+                Text(t.decodeLatencyMs > 0.05 ? String(format: "%.1f ms", t.decodeLatencyMs) : "--")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(MCTheme.textPrimary)
+                    .monospacedDigit()
+            }
+
+            if t.width > 0 && t.height > 0 {
+                telemetryDotSeparator
+                Text("\(t.width)×\(t.height)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(MCTheme.textPrimary)
+                    .monospacedDigit()
+            }
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var telemetryDotSeparator: some View {
+        Text("·")
+            .font(.system(size: 11))
+            .foregroundColor(MCTheme.textTertiary.opacity(0.75))
+    }
+
+    private func liveTelemetryTimerBadge(_ seconds: Int) -> some View {
+        Text(formatDuration(seconds))
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .monospacedDigit()
+            .foregroundColor(MCTheme.textSecondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(MCTheme.controlWell)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+            )
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var activeOverrideStrip: some View {
+        let hasMicOverride = session.isAudioEnabled && session.audioSource == .mic
+        let hasOrientationOverride = session.captureOrientation != .auto
+        if session.readOnlyMode || hasMicOverride || hasOrientationOverride {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    if session.readOnlyMode {
+                        overrideAlertPill("只读模式已开启（键鼠与熄屏已禁用）· 点击调整", isWarning: true)
+                    }
+                    if hasMicOverride {
+                        overrideAlertPill("音频来源：手机麦克风 · 点击调整", isWarning: false)
+                    }
+                    if hasOrientationOverride {
+                        overrideAlertPill("采集方向锁定：\(session.captureOrientation.title) · 点击调整", isWarning: false)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func signalMetric(_ title: String, _ value: String) -> some View {
-        HStack(spacing: 5) {
-            Text(title)
-                .font(.system(size: 11.5))
-                .foregroundColor(MCTheme.textSecondary)
-                .lineLimit(1)
-            Text(value)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(MCTheme.textPrimary)
-                .monospacedDigit()
-                .lineLimit(1)
+    private func overrideAlertPill(_ text: String, isWarning: Bool) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.2)) {
+                showingShortcutsModal = false
+                showingPreferencesDrawer = true
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(text)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isWarning ? MCTheme.warning : MCTheme.accent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(isWarning ? MCTheme.warningSoft : MCTheme.accentSoft)
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isWarning ? MCTheme.warning.opacity(0.35) : MCTheme.accentBorder,
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(Capsule())
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .buttonStyle(.plain)
+        .help("点击打开进阶偏好设置调整此项覆盖")
     }
 
     // MARK: - Core Workbench (Left Video + Right Core Audio/Behavior)
 
     private var coreWorkbenchGrid: some View {
-        HStack(alignment: .top, spacing: 12) {
-            MCCard(padding: 15) {
-                VStack(alignment: .leading, spacing: 11) {
+        HStack(alignment: .top, spacing: 11) {
+            MCCard(padding: 13) {
+                VStack(alignment: .leading, spacing: 9) {
                     HStack {
                         Text("画面与编码参数")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                         Spacer()
                         Text("下一次连接生效")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10.5))
                             .foregroundColor(MCTheme.textTertiary)
                     }
 
@@ -587,15 +720,15 @@ public struct DashboardView: View {
             }
             .frame(maxWidth: .infinity)
 
-            MCCard(padding: 15) {
-                VStack(alignment: .leading, spacing: 11) {
+            MCCard(padding: 13) {
+                VStack(alignment: .leading, spacing: 9) {
                     HStack {
                         Text("常用音频与设备行为")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                         Spacer()
                         Text("音量与置顶即时生效")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10.5))
                             .foregroundColor(MCTheme.textTertiary)
                     }
 
@@ -638,61 +771,111 @@ public struct DashboardView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    // MARK: - Compact KeyMap Strip & Footnote
+    // MARK: - KeyMap Card (Lightweight Subtitle Row) & Footnote
 
-    private var keyMapStripCard: some View {
-        MCCard(padding: 12) {
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Text("键鼠映射")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(MCTheme.textPrimary)
+    private var keyMapCard: some View {
+        let selectedPreset = keyMap.selectedPreset
+        let isDimmed = session.readOnlyMode || !keyMap.isEnabled
+
+        return MCCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("键鼠映射")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(MCTheme.textPrimary)
+                            .fixedSize()
+
+                        Toggle("", isOn: $keyMap.isEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(session.readOnlyMode)
+
+                        if session.readOnlyMode {
+                            MCPillBadge("只读已暂停", tone: .warning)
+                                .fixedSize()
+                        }
+
+                        KeyMapSelectorTriggerButton(
+                            preset: selectedPreset,
+                            totalCount: keyMap.availablePresets.count,
+                            isMappingEnabled: keyMap.isEnabled
+                        ) {
+                            showingKeyMapPopover.toggle()
+                        }
+                        .disabled(session.readOnlyMode)
+                        .popover(isPresented: $showingKeyMapPopover, arrowEdge: .top) {
+                            KeyMapPickerPopoverView(
+                                keyMap: keyMap,
+                                onOpenDirectory: openCustomKeyMapDirectory
+                            )
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            keyMap.refreshPresets()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                        .help("重新扫描内置与自定义 JSON 方案")
+
+                        Button(action: openCustomKeyMapDirectory) {
+                            Label("配置 JSON", systemImage: "folder")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
                         .fixedSize()
-                    if session.readOnlyMode {
-                        Text("只读已暂停")
-                            .font(.system(size: 11))
-                            .foregroundColor(MCTheme.warning)
+                        .help("打开 ~/Library/Application Support/MetalCast/keymap 目录添加或编辑 JSON 配置文件")
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Text(keyMapMetaHintText(selectedPreset: selectedPreset))
+                        .font(.system(size: 11))
+                        .foregroundColor(MCTheme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(keyMapMetaHintText(selectedPreset: selectedPreset))
+
+                    Spacer(minLength: 8)
+
+                    if let preset = selectedPreset, !session.readOnlyMode {
+                        Text(preset.fileName)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(MCTheme.textTertiary.opacity(0.8))
+                            .lineLimit(1)
                             .fixedSize()
                     }
                 }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        KeyMapPresetPill(
-                            title: "关闭映射",
-                            tooltip: "普通桌面鼠标与触控透传模式",
-                            isSelected: keyMap.selectedPresetId == "none"
-                        ) {
-                            keyMap.selectedPresetId = "none"
-                        }
-                        ForEach(keyMap.availablePresets) { preset in
-                            KeyMapPresetPill(
-                                title: shortPresetTitle(preset.displayName),
-                                tooltip: preset.displayName,
-                                isSelected: keyMap.selectedPresetId == preset.id
-                            ) {
-                                keyMap.selectedPresetId = preset.id
-                            }
-                        }
-                    }
-                    .padding(.vertical, 1)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .disabled(session.readOnlyMode)
-                .opacity(session.readOnlyMode ? 0.45 : 1.0)
-                .onChange(of: keyMap.selectedPresetId) { _ in
-                    session.updateActiveKeyMapProfile()
-                }
-
-                Button(action: openCustomKeyMapDirectory) {
-                    Label("配置 JSON", systemImage: "folder")
-                        .lineLimit(1)
-                }
-                .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                .fixedSize()
-                .help("打开 ~/Library/Application Support/MetalCast/keymap 目录添加或编辑 JSON 配置文件")
+                .opacity(isDimmed ? 0.55 : 1.0)
             }
         }
+        .onChange(of: keyMap.selectedPresetId) { _ in
+            session.updateActiveKeyMapProfile()
+        }
+        .onChange(of: keyMap.isEnabled) { _ in
+            session.updateActiveKeyMapProfile()
+        }
+    }
+
+    private func keyMapMetaHintText(selectedPreset: KeyMapPreset?) -> String {
+        if session.readOnlyMode {
+            return "只读保护中，已禁用键鼠回传"
+        }
+        guard let preset = selectedPreset else {
+            return "请在目录中添加或刷新 JSON 映射方案"
+        }
+        if !keyMap.isEnabled {
+            return "开关开启后自动恢复「\(preset.shortTitle)」"
+        }
+        let switchPart = preset.switchKeyLabel.map { " · \($0) 锁视角" } ?? ""
+        return "\(preset.keysCount) 键\(switchPart) · \(preset.summary)"
     }
 
     private var footnoteCapabilityStatus: String {
@@ -1042,7 +1225,7 @@ public struct DashboardView: View {
                 .controlSize(.small)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 7.5)
     }
 
     private var flatAudioVolumeRow: some View {
@@ -1068,7 +1251,7 @@ public struct DashboardView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 7.5)
     }
 
     private var screenshotDirectoryRow: some View {
@@ -1163,23 +1346,12 @@ public struct DashboardView: View {
         }
     }
 
-    private func resolutionLabel(_ maxRes: UInt16) -> String {
-        maxRes == 0 ? "原生原画" : "\(maxRes)P"
-    }
-
-    private func fpsLabel(_ fps: UInt16) -> String {
-        fps == 0 ? "自适应" : "\(fps) fps"
-    }
-
-    private var shortKeyMapName: String {
-        guard let preset = keyMap.activePreset else { return "关闭" }
-        return shortPresetTitle(preset.displayName)
-    }
-
-    private func shortPresetTitle(_ displayName: String) -> String {
-        displayName.split(separator: "/").first.map {
-            String($0).trimmingCharacters(in: .whitespaces)
-        } ?? displayName
+    private func formatDuration(_ totalSeconds: Int) -> String {
+        let clamped = max(0, totalSeconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let seconds = clamped % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
     }
 
     private func openCustomKeyMapDirectory() {
@@ -1204,54 +1376,6 @@ public struct DashboardView: View {
         if panel.runModal() == .OK, let url = panel.url {
             session.screenshotDirectoryPath = url.path
         }
-    }
-}
-
-// MARK: - KeyMap Preset Pill
-
-private struct KeyMapPresetPill: View {
-    let title: String
-    let tooltip: String
-    let isSelected: Bool
-    let action: () -> Void
-
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                .foregroundColor(isSelected ? MCTheme.textPrimary : MCTheme.textSecondary)
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    ZStack {
-                        RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
-                            .fill(isSelected ? MCTheme.accentSoft : MCTheme.cardSubtle)
-                        if isHovered && isEnabled {
-                            RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
-                                .fill(MCTheme.hoverFill)
-                        }
-                    }
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
-                        .strokeBorder(
-                            isSelected
-                                ? MCTheme.accentBorder
-                                : ((isHovered && isEnabled) ? MCTheme.borderStrong : MCTheme.borderSubtle),
-                            lineWidth: 1
-                        )
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .help(tooltip)
     }
 }
 
