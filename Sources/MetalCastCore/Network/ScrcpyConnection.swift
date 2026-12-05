@@ -113,7 +113,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                                 if error != nil { self?.handleDisconnect() }
                                 done()
                             })
-                        }, abort: { connection.cancel() })
+                        })
                     }
                 }
             }

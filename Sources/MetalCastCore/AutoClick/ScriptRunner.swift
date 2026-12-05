@@ -3,7 +3,24 @@ import Foundation
 public protocol ScriptSink: AnyObject {
     func open() throws -> UUID
     func submit(_ events: [TouchEvent], run: UUID, before: Double) -> BatchResult
-    func close(_ run: UUID, resolution: ControlMessage.Size?) -> Bool
+    /// Releases the run's held contacts and invalidates it. Never blocks waiting for the network.
+    func close(_ run: UUID, resolution: ControlMessage.Size?)
+}
+
+/// Power / App Nap assertions, injectable so tests can observe them.
+public struct PowerActivity: @unchecked Sendable {
+    public let begin: (ProcessInfo.ActivityOptions, String) -> NSObjectProtocol
+    public let end: (NSObjectProtocol) -> Void
+    public init(
+        begin: @escaping (ProcessInfo.ActivityOptions, String) -> NSObjectProtocol,
+        end: @escaping (NSObjectProtocol) -> Void
+    ) {
+        self.begin = begin
+        self.end = end
+    }
+    public static let system = PowerActivity(
+        begin: { ProcessInfo.processInfo.beginActivity(options: $0, reason: $1) },
+        end: { ProcessInfo.processInfo.endActivity($0) })
 }
 
 private struct Gesture {
@@ -26,9 +43,13 @@ public final class ScriptRunner: @unchecked Sendable {
         public var active: Bool { [.waiting, .running, .paused].contains(state) }
     }
     public static func monotonicMS() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
+    /// While waiting for a scheduled start, upgrade to a latency-critical assertion this long before it.
+    static let criticalLeadMS = 10_000.0
+    private enum Power { case none, standby, critical }
     private let queue = DispatchQueue(label: "metalcast.autoclick", qos: .userInteractive)
     private let sink: ScriptSink, now: () -> Double, wall: () -> Date, automatic: Bool
-    private var timer: DispatchSourceTimer?, activity: NSObjectProtocol?
+    private let powerActivity: PowerActivity?
+    private var timer: DispatchSourceTimer?, activity: NSObjectProtocol?, power = Power.none
     private var progress = Progress(), script: TouchScript?, options = RunOptions(), run: UUID?
     private var groups: [Gesture] = []
     private var nextNonMotion: [Int] = []
@@ -43,17 +64,22 @@ public final class ScriptRunner: @unchecked Sendable {
         now = Self.monotonicMS
         wall = Date.init
         automatic = true
+        powerActivity = .system
     }
-    init(sink: ScriptSink, now: @escaping () -> Double, wall: @escaping () -> Date = Date.init) {
+    init(
+        sink: ScriptSink, now: @escaping () -> Double, wall: @escaping () -> Date = Date.init,
+        power: PowerActivity? = nil
+    ) {
         self.sink = sink
         self.now = now
         self.wall = wall
         automatic = false
+        powerActivity = power
     }
     deinit {
         timer?.cancel()
-        if let activity { ProcessInfo.processInfo.endActivity(activity) }
-        if let run { _ = sink.close(run, resolution: nil) }
+        if let activity { powerActivity?.end(activity) }
+        if let run { sink.close(run, resolution: nil) }
     }
     public var snapshot: Progress {
         queue.sync {
@@ -106,10 +132,7 @@ public final class ScriptRunner: @unchecked Sendable {
                 nextGroup()
                 progress.skipped += 1
             }
-            guard release(resolution: resolution) else {
-                finish("释放触点超时，控制连接已关闭")
-                return
-            }
+            release(resolution: resolution)
             progress.state = .paused
             advance()
         }
@@ -124,7 +147,7 @@ public final class ScriptRunner: @unchecked Sendable {
             run = try sink.open()
             base += now() - pausedAt
             progress.state = .running
-            beginActivity()
+            setPower(.critical)
             advance()
         }
     }
@@ -211,30 +234,34 @@ public final class ScriptRunner: @unchecked Sendable {
         groupIndex += 1
         if groupIndex < groups.count { cursor = groups[groupIndex].range.lowerBound }
     }
-    private func release(resolution: ControlMessage.Size? = nil) -> Bool {
+    private func release(resolution: ControlMessage.Size? = nil, keepPower: Bool = false) {
         waitingForWrite = nil
-        if let activity {
-            ProcessInfo.processInfo.endActivity(activity)
-            self.activity = nil
-        }
-        guard let run else { return true }
+        if !keepPower { setPower(.none) }
+        guard let run else { return }
         self.run = nil
-        return sink.close(run, resolution: resolution)
+        sink.close(run, resolution: resolution)
     }
-    private func beginActivity() {
-        if automatic {
-            activity = ProcessInfo.processInfo.beginActivity(
-                options: [.userInitiated, .latencyCritical, .idleSystemSleepDisabled], reason: "MetalCast 连点器")
+    /// `.userInitiated` keeps the Mac awake (idle sleep disabled) and opts out of App Nap;
+    /// `.latencyCritical` additionally stops timer coalescing, needed only while touches are due.
+    private func setPower(_ level: Power) {
+        guard level != power else { return }
+        let previous = activity
+        power = level
+        switch level {
+        case .none: activity = nil
+        case .standby: activity = powerActivity?.begin([.userInitiated], "MetalCast 连点器 · 等待定时启动")
+        case .critical: activity = powerActivity?.begin([.userInitiated, .latencyCritical], "MetalCast 连点器")
         }
+        if let previous { powerActivity?.end(previous) }
     }
     private func finish(_ reason: String) {
-        let ok = release()
+        release()
         timer?.cancel()
         timer = nil
         script = nil
         groups = []
         nextNonMotion = []
-        progress.state = .finished(ok ? reason : "释放触点超时，控制连接已关闭")
+        progress.state = .finished(reason)
     }
     private func stopReason() -> String? {
         if case .until(let date) = options.stop, wall() >= date { return "已到停止时刻" }
@@ -255,9 +282,8 @@ public final class ScriptRunner: @unchecked Sendable {
     }
     private func discardGroup() throws {
         if cursor > groups[groupIndex].range.lowerBound {
-            guard release() else { throw ScriptError("释放触点超时") }
+            release(keepPower: true)
             run = try sink.open()
-            beginActivity()
         }
         progress.skipped += 1
         nextGroup()
@@ -274,12 +300,20 @@ public final class ScriptRunner: @unchecked Sendable {
                 if let date = options.startAt {
                     let delay = date.timeIntervalSince(wall()) * 1000 - Double(options.startAdvance)
                     if delay > 0 {
-                        schedule(time + delay)
+                        // Hold an assertion for the whole wait, otherwise idle sleep cancels the task
+                        // (willSleep) and App Nap may defer the start. Wake early to tighten it.
+                        if delay > Self.criticalLeadMS {
+                            setPower(.standby)
+                            schedule(time + delay - Self.criticalLeadMS)
+                        } else {
+                            setPower(.critical)
+                            schedule(time + delay)
+                        }
                         return
                     }
                 }
                 run = try sink.open()
-                beginActivity()
+                setPower(.critical)
                 time = now()
                 started = time
                 base = time

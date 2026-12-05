@@ -21,12 +21,11 @@ final class AutoClickTests: XCTestCase {
             log += events
             return .sent
         }
-        func close(_ run: UUID, resolution: ControlMessage.Size?) -> Bool {
+        func close(_ run: UUID, resolution: ControlMessage.Size?) {
             XCTAssertEqual(run, active)
             released += held.sorted()
             held = []
             active = nil
-            return true
         }
     }
     func testStallDoesNotReplayExpiredTaps() throws {
@@ -102,7 +101,7 @@ final class AutoClickTests: XCTestCase {
     func testRotatedCleanupUsesNewResolutionAndLastSubmittedPoint() throws {
         let gate = PlaybackControl()
         var writes: [Data] = []
-        gate.connected(write: { data, done in writes.append(data); done() }, abort: { XCTFail() })
+        gate.connected(write: { data, done in writes.append(data); done() })
         let run = try gate.open()
         let old = ControlMessage.Size(width: 100, height: 200)
         let new = ControlMessage.Size(width: 200, height: 100)
@@ -112,14 +111,14 @@ final class AutoClickTests: XCTestCase {
             .injectTouch(action: .down, pointerId: 61, position: .init(x: 90, y: 199), resolution: old),
         ]
         XCTAssertEqual(gate.submit(moves, run: run, before: .infinity), .sent)
-        XCTAssertTrue(gate.close(run, resolution: new))
+        gate.close(run, resolution: new)
         let expected: [ControlMessage] = [
             .injectTouch(action: .up, pointerId: 60, position: .init(x: 50, y: 50), resolution: new),
             .injectTouch(action: .up, pointerId: 61, position: .init(x: 180, y: 99), resolution: new),
         ]
         XCTAssertEqual(writes.last, expected.reduce(into: Data()) { $0.append($1.serialize()) })
         XCTAssertEqual(gate.submit(moves, run: run, before: .infinity), .unavailable)
-        XCTAssertTrue(gate.close(run))
+        gate.close(run)
         XCTAssertEqual(writes.count, 2)
     }
 
@@ -152,7 +151,7 @@ final class AutoClickTests: XCTestCase {
                 sent += 1
                 return .sent
             }
-            func close(_ run: UUID, resolution: ControlMessage.Size?) -> Bool { closed.fulfill(); return true }
+            func close(_ run: UUID, resolution: ControlMessage.Size?) { closed.fulfill() }
         }
         let script = try ClickTask(steps: [.key(code: 4)], stepGap: 300).compile(orientation: .portrait)
         var options = RunOptions()
@@ -204,7 +203,7 @@ final class AutoClickTests: XCTestCase {
             write: { data, done in
                 writes.append(data)
                 done()
-            }, abort: { XCTFail() })
+            })
         let id = try gate.open()
         let pos = ControlMessage.Point(x: 12, y: 34)
         let size = ControlMessage.Size(width: 100, height: 200)
@@ -215,12 +214,12 @@ final class AutoClickTests: XCTestCase {
             XCTAssertEqual(gate.submit([down], run: id, before: .infinity), .unavailable)
             done.fulfill()
         }
-        XCTAssertTrue(gate.close(id))
-        XCTAssertTrue(gate.close(id))
+        gate.close(id)
+        gate.close(id)
         let next = try gate.open()
         queue.resume()
         wait(for: [done], timeout: 1)
-        XCTAssertTrue(gate.close(next))
+        gate.close(next)
         XCTAssertEqual(
             writes,
             [
@@ -280,21 +279,39 @@ final class AutoClickTests: XCTestCase {
         }
     }
 
-    func testBackpressureAndCleanupTimeout() throws {
+    func testBackpressureAndNonBlockingClose() throws {
         let gate = PlaybackControl()
+        var writes: [Data] = []
         var callbacks: [() -> Void] = []
-        var cancelled = false
-        gate.connected(write: { _, done in callbacks.append(done) }, abort: { cancelled = true })
+        gate.connected(write: { data, done in
+            writes.append(data)
+            callbacks.append(done)
+        })
         let id = try gate.open()
         XCTAssertEqual(gate.submit([.injectText(text: "a")], run: id, before: 0), .expired)
-        XCTAssertEqual(gate.submit([.injectText(text: "b")], run: id, before: .infinity), .sent)
+        let pos = ControlMessage.Point(x: 10, y: 20)
+        let size = ControlMessage.Size(width: 100, height: 200)
+        let down = ControlMessage.injectTouch(action: .down, pointerId: 60, position: pos, resolution: size)
+        XCTAssertEqual(gate.submit([down], run: id, before: .infinity), .sent)
         guard case .busy = gate.submit([.injectText(text: "c")], run: id, before: .infinity) else {
             return XCTFail("An in-flight write must apply backpressure")
         }
-        XCTAssertFalse(gate.close(id))
-        XCTAssertTrue(cancelled)
-        XCTAssertThrowsError(try gate.open())
-        XCTAssertEqual(callbacks.count, 1)
+        gate.close(id)
+        XCTAssertTrue(gate.ready)
+        XCTAssertEqual(gate.submit([.injectText(text: "stale")], run: id, before: .infinity), .unavailable)
+        XCTAssertEqual(callbacks.count, 2)
+        XCTAssertEqual(
+            writes.last,
+            ControlMessage.injectTouch(action: .up, pointerId: 60, position: pos, resolution: size).serialize())
+
+        let next = try gate.open()
+        guard case .busy = gate.submit([.injectText(text: "d")], run: next, before: .infinity) else {
+            return XCTFail("Prior in-flight release must still apply backpressure to the next run")
+        }
+        callbacks.forEach { $0() }
+        callbacks.removeAll()
+        XCTAssertEqual(gate.submit([.injectText(text: "d")], run: next, before: .infinity), .sent)
+        gate.close(next)
         callbacks.forEach { $0() }
     }
 
@@ -352,9 +369,8 @@ final class AutoClickTests: XCTestCase {
                 times.append(ScriptRunner.monotonicMS() - Double(events[0].t))
                 return .sent
             }
-            func close(_ run: UUID, resolution: ControlMessage.Size?) -> Bool {
+            func close(_ run: UUID, resolution: ControlMessage.Size?) {
                 finished.fulfill()
-                return true
             }
         }
         let done = expectation(description: "2000 scheduled batches")
@@ -446,5 +462,91 @@ final class AutoClickTests: XCTestCase {
         XCTAssertEqual(p.x, 99)
         XCTAssertEqual(p.y, 199)
         XCTAssertEqual(res.height, 200)
+    }
+
+    func testScheduledWaitHoldsPowerAssertionAndUpgrades() throws {
+        final class Token: NSObject {
+            let options: ProcessInfo.ActivityOptions
+            var ended = false
+            init(_ options: ProcessInfo.ActivityOptions) { self.options = options }
+        }
+        var tokens: [Token] = []
+        let power = PowerActivity(
+            begin: { opts, _ in
+                let token = Token(opts)
+                tokens.append(token)
+                return token
+            },
+            end: { obj in
+                (obj as? Token)?.ended = true
+            }
+        )
+        let sink = Sink()
+        var ms = 0.0
+        var date = Date(timeIntervalSince1970: 10)
+        let runner = ScriptRunner(sink: sink, now: { ms }, wall: { date }, power: power)
+        let script = try ClickTask(steps: [.tap(pos: point, press: 20)]).compile(orientation: .portrait)
+        var options = RunOptions()
+        options.startAt = date.addingTimeInterval(60)
+
+        try runner.start(script, options: options)
+        XCTAssertEqual(runner.snapshot.state, .waiting)
+        XCTAssertEqual(tokens.filter { !$0.ended }.count, 1)
+        XCTAssertTrue(tokens[0].options.contains(.userInitiated))
+        XCTAssertTrue(tokens[0].options.contains(.idleSystemSleepDisabled))
+        XCTAssertFalse(tokens[0].options.contains(.latencyCritical))
+
+        ms = 55_000
+        date = date.addingTimeInterval(55)
+        runner.tick()
+        XCTAssertEqual(runner.snapshot.state, .waiting)
+        XCTAssertTrue(sink.log.isEmpty)
+        XCTAssertEqual(tokens.count, 2)
+        XCTAssertTrue(tokens[0].ended)
+        XCTAssertFalse(tokens[1].ended)
+        XCTAssertTrue(tokens[1].options.contains(.latencyCritical))
+
+        ms = 60_000
+        date = date.addingTimeInterval(5)
+        runner.tick()
+        XCTAssertEqual(runner.snapshot.state, .running)
+        XCTAssertEqual(tokens.count, 2)
+        XCTAssertFalse(tokens[1].ended)
+
+        runner.stop()
+        XCTAssertTrue(tokens.allSatisfy(\.ended))
+
+        date = Date(timeIntervalSince1970: 100)
+        options.startAt = date.addingTimeInterval(60)
+        try runner.start(script, options: options)
+        XCTAssertEqual(runner.snapshot.state, .waiting)
+        XCTAssertEqual(tokens.filter { !$0.ended }.count, 1)
+        runner.stop()
+        XCTAssertTrue(tokens.allSatisfy(\.ended))
+    }
+
+    func testScheduledDatePrecisionAndISO8601RoundTrip() throws {
+        XCTAssertEqual(
+            RunOptions.wholeSecond(Date(timeIntervalSince1970: 1_800_000_000.75)),
+            Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(
+            RunOptions.defaultScheduledTime(after: 60, from: Date(timeIntervalSince1970: 1_800_000_027.4)),
+            Date(timeIntervalSince1970: 1_800_000_120))
+        XCTAssertEqual(
+            RunOptions.defaultScheduledTime(after: 60, from: Date(timeIntervalSince1970: 1_800_000_000)),
+            Date(timeIntervalSince1970: 1_800_000_060))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ScriptStore(directory: dir)
+        var doc = AutoScriptDocument(
+            name: "定时精度", task: ClickTask(steps: [.tap(pos: point, press: 20)]))
+        doc.run.startAt = RunOptions.wholeSecond(Date(timeIntervalSince1970: 1_800_000_123.75))
+        doc.run.stop = .until(time: RunOptions.wholeSecond(Date(timeIntervalSince1970: 1_800_003_600.9)))
+        try store.save(doc)
+        let loaded = try store.read(dir.appendingPathComponent(doc.id.uuidString + ".json"))
+        XCTAssertEqual(loaded.run.startAt, doc.run.startAt)
+        XCTAssertEqual(loaded.run.stop, doc.run.stop)
     }
 }

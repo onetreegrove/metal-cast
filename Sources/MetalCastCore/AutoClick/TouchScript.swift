@@ -203,6 +203,14 @@ public struct RunOptions: Codable, Equatable, Sendable {
     public var compressIdle: Int?
     public var startAt: Date?
     public init() {}
+    /// Truncates sub-second fractional precision to match ISO-8601 storage.
+    public static func wholeSecond(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
+    }
+    /// Rounds up to the next whole minute at least `seconds` ahead (seconds == 00).
+    public static func defaultScheduledTime(after seconds: TimeInterval, from now: Date = Date()) -> Date {
+        Date(timeIntervalSince1970: ceil((now.timeIntervalSince1970 + seconds) / 60) * 60)
+    }
     func validate() throws {
         let error = ScriptError("运行参数无效，请检查轮数、间隔、倍速和停止条件")
         guard (0.25...4).contains(speed), (0...0.05).contains(posJitter),

@@ -50,8 +50,8 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         let messages = events.flatMap { $0.messages(width: size.width, height: size.height) }
         return send(messages, source: .autoClick(run), before: before)
     }
-    public func close(_ run: UUID, resolution: ControlMessage.Size?) -> Bool {
-        connection?.playbackControl.close(run, resolution: resolution ?? resolutionSize) ?? true
+    public func close(_ run: UUID, resolution: ControlMessage.Size?) {
+        connection?.playbackControl.close(run, resolution: resolution ?? resolutionSize)
     }
 
     public func videoRect(in viewSize: CGSize) -> CGRect {

@@ -7,7 +7,7 @@ public enum BatchResult: Equatable { case sent, busy(DispatchGroup), expired, un
 public final class PlaybackControl: @unchecked Sendable {
     typealias Write = (Data, @escaping () -> Void) -> Void
     private let lock = NSLock()
-    private var write: Write?, abort: (() -> Void)?
+    private var write: Write?
     private struct Contact {
         let position: ControlMessage.Point, size: ControlMessage.Size
 
@@ -23,34 +23,32 @@ public final class PlaybackControl: @unchecked Sendable {
         }
     }
     private var run: UUID?, held: [UInt64: Contact] = [:]
-    private var pending = DispatchGroup(), closing = false
+    private var pending = DispatchGroup()
 
-    func connected(write: @escaping Write, abort: @escaping () -> Void) {
+    func connected(write: @escaping Write) {
         lock.lock()
         defer { lock.unlock() }
         self.write = write
-        self.abort = abort
+        self.pending = DispatchGroup()
     }
     func disconnected() {
         lock.lock()
         defer { lock.unlock() }
         write = nil
-        abort = nil
         run = nil
         held.removeAll()
     }
     public var ready: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return write != nil && !closing
+        return write != nil
     }
     public func open() throws -> UUID {
         lock.lock()
         defer { lock.unlock() }
-        guard write != nil, run == nil, !closing else { throw ScriptError("设备控制连接未就绪") }
+        guard write != nil, run == nil else { throw ScriptError("设备控制连接未就绪") }
         let id = UUID()
         run = id
-        pending = DispatchGroup()
         return id
     }
     public func submit(_ messages: [ControlMessage], run id: UUID, before deadline: Double) -> BatchResult {
@@ -74,36 +72,24 @@ public final class PlaybackControl: @unchecked Sendable {
         write(data) { group.leave() }
         return .sent
     }
-    /// Called outside the network callback queue. Waiting is bounded, even when a peer disappears.
-    @discardableResult public func close(_ id: UUID, resolution: ControlMessage.Size? = nil) -> Bool {
+    /// Releases held contacts without blocking on network completion or aborting the session;
+    /// any in-flight write keeps `pending` busy across `open` so the next run waits cleanly.
+    public func close(_ id: UUID, resolution: ControlMessage.Size? = nil) {
         lock.lock()
-        guard run == id else {
-            lock.unlock()
-            return true
-        }
+        defer { lock.unlock() }
+        guard run == id else { return }
         run = nil
-        closing = true
-        let group = pending
         if let write, !held.isEmpty {
             let data = held.keys.sorted().reduce(into: Data()) { bytes, pointer in
                 bytes.append(held[pointer]!.release(pointer: pointer, resolution: resolution).serialize())
             }
+            held.removeAll()
+            let group = pending
             group.enter()
             write(data) { group.leave() }
+        } else {
+            held.removeAll()
         }
-        held.removeAll()
-        lock.unlock()
-        let ok = group.wait(timeout: .now() + .milliseconds(250)) == .success
-        lock.lock()
-        let cancel = ok ? nil : abort
-        if !ok {
-            write = nil
-            abort = nil
-        }
-        closing = false
-        lock.unlock()
-        cancel?()
-        return ok
     }
 }
 

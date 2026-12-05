@@ -427,7 +427,7 @@ private struct RunOptionsView: View {
                             switch n {
                             case 1: options.stop = .rounds(count: 20)
                             case 2: options.stop = .duration(seconds: 60)
-                            case 3: options.stop = .until(time: Date().addingTimeInterval(3600))
+                            case 3: options.stop = .until(time: RunOptions.defaultScheduledTime(after: 3600))
                             default: options.stop = .infinite
                             }
                         })
@@ -446,7 +446,12 @@ private struct RunOptionsView: View {
                         "运行秒数", value: Binding(get: { n }, set: { options.stop = .duration(seconds: $0) }),
                         format: .number)
                 case .until(let date):
-                    DatePicker("停止时刻", selection: Binding(get: { date }, set: { options.stop = .until(time: $0) }))
+                    LabeledContent("停止时刻") {
+                        SecondPrecisionDatePicker(
+                            date: Binding(
+                                get: { date },
+                                set: { options.stop = .until(time: RunOptions.wholeSecond($0)) }))
+                    }
                 default: EmptyView()
                 }
                 TextField("轮间隔 ms", value: $options.roundGap, format: .number)
@@ -474,12 +479,58 @@ private struct RunOptionsView: View {
                     "定时启动",
                     isOn: Binding(
                         get: { options.startAt != nil },
-                        set: { options.startAt = $0 ? Date().addingTimeInterval(60) : nil }))
+                        set: { options.startAt = $0 ? RunOptions.defaultScheduledTime(after: 60) : nil }))
                 if let start = options.startAt {
-                    DatePicker("启动时刻", selection: Binding(get: { start }, set: { options.startAt = $0 }))
+                    LabeledContent("启动时刻") {
+                        SecondPrecisionDatePicker(
+                            date: Binding(
+                                get: { start },
+                                set: { options.startAt = RunOptions.wholeSecond($0) }))
+                    }
                     TextField("提前 ms", value: $options.startAdvance, format: .number)
                 }
             }.padding(5)
         }.frame(height: 180)
+    }
+}
+
+private struct SecondPrecisionDatePicker: NSViewRepresentable {
+    @Binding var date: Date
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeCoordinator() -> Coordinator { Coordinator(date: $date) }
+
+    func makeNSView(context: Context) -> NSDatePicker {
+        let picker = NSDatePicker()
+        picker.datePickerStyle = .textFieldAndStepper
+        picker.datePickerElements = [.yearMonthDay, .hourMinuteSecond]
+        picker.dateValue = RunOptions.wholeSecond(date)
+        picker.isEnabled = isEnabled
+        picker.target = context.coordinator
+        picker.action = #selector(Coordinator.changed(_:))
+        picker.setContentHuggingPriority(.required, for: .horizontal)
+        picker.setContentHuggingPriority(.required, for: .vertical)
+        return picker
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSDatePicker, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
+    func updateNSView(_ nsView: NSDatePicker, context: Context) {
+        context.coordinator.date = $date
+        nsView.isEnabled = isEnabled
+        let rounded = RunOptions.wholeSecond(date)
+        if abs(nsView.dateValue.timeIntervalSince(rounded)) >= 0.001 {
+            nsView.dateValue = rounded
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var date: Binding<Date>
+        init(date: Binding<Date>) { self.date = date }
+        @objc func changed(_ sender: NSDatePicker) {
+            date.wrappedValue = RunOptions.wholeSecond(sender.dateValue)
+        }
     }
 }
