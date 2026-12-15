@@ -25,13 +25,22 @@ struct AppProjectionTests {
         }
     }
 
-    @Test("Picker matches localized names and case-insensitive package names with a system filter")
+    @Test("Applications default to user apps and combine the type filter with localized search")
     func search() {
         let all = [app, system]
-        #expect(AppPickerSheet.matches(all, query: "", includeSystem: false) == [app])
-        #expect(AppPickerSheet.matches(all, query: " EXAMPLE. ", includeSystem: true) == [app])
-        #expect(AppPickerSheet.matches(all, query: "设置", includeSystem: true) == [system])
-        #expect(AppPickerSheet.matches(all, query: "android", includeSystem: false).isEmpty)
+        #expect(AppCategory.apps.filter(all, active: [], recent: []) == [app])
+        #expect(AppCategory.apps.filter(all, active: [], recent: [], query: "设置").isEmpty)
+        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .all) == all)
+        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .all, query: " EXAMPLE. ") == [app])
+        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .system) == [system])
+        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .system, query: "设置") == [system])
+    }
+
+    @Test("Casting and recent lists always include both user and system apps")
+    func castingAndRecent() {
+        let all = [app, system]
+        #expect(AppCategory.casting.filter(all, active: [system.id], recent: []) == [system])
+        #expect(AppCategory.recent.filter(all, active: [], recent: [system.id, "missing", app.id], type: .system) == [system, app])
     }
 
     @Test("Only local input is routed. An explicit paste grant never enables automatic sync")
@@ -52,7 +61,7 @@ struct AppProjectionTests {
         #expect(!projection.permits(.getClipboard))
     }
 
-    @Test("One slot per device. App overrides do not mutate full-device or peer settings")
+    @Test("App overrides do not mutate full-device or peer settings")
     func sessions() async throws {
         let suite = "MetalCast.Tests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -70,7 +79,7 @@ struct AppProjectionTests {
         manager.startOrFocus(device: a)
         let session = try #require(manager.selectedSession)
         let applied = session.options
-        #expect(!manager.canChooseApp(on: a) && session.projection == target)
+        #expect(manager.canChooseApp(on: a) && session.projection == target)
         #expect(!applied.clipboardAllowed && !applied.isAudioEnabled && !applied.stayAwake)
         #expect(!applied.powerOffOnClose && !applied.screenOffOnStart && !applied.showTouches)
         #expect(!applied.keyMapEnabled && applied.captureOrientation == .auto && applied.rightClickAction == .back)
@@ -88,6 +97,70 @@ struct AppProjectionTests {
         manager.selectedDevice = a
         manager.startOrFocus(device: a)
         #expect(manager.selectedSession?.options == prefs && peer.isCurrent)
+        await manager.stopAllAndAwaitCleanup()
+    }
+
+    @Test("App targets can coexist on one device. Both directions of exclusion hold until cleanup")
+    func exclusivity() async throws {
+        let suite = "MetalCast.Tests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { _ in }
+        let a = ADBDevice(serial: "A", state: .device, transportId: "3")
+        let b = ADBDevice(serial: "B", state: .device, transportId: "4")
+        manager.applyDeviceList([a, b], generation: 1)
+        let listWindow = AppManagerModel(device: a, session: manager)
+        manager.selectedDevice = b
+        manager.startOrFocus(device: b)
+        let peer = try #require(manager.session(for: b))
+        #expect(manager.canManageApps(on: b) && !manager.canChooseApp(on: b))
+        manager.startOrFocus(device: b, projection: AppProjection(app: app))
+        #expect(manager.mode(for: b) == .fullDevice && manager.session(for: b, app: app) == nil)
+        #expect(manager.canChooseApp(on: a) && listWindow.isConnected)
+        for target in [app, system, app] {
+            manager.startOrFocus(device: a, projection: AppProjection(app: target))
+        }
+        manager.startOrFocus(device: a)
+        let first = try #require(manager.session(for: a, app: app))
+        let second = try #require(manager.session(for: a, app: system))
+        #expect(manager.sessions.count == 3 && manager.session(for: a) == nil)
+        #expect(manager.mode(for: a) == .applications)
+        first.stop(failure: "encoder")
+        await first.cleanupTask?.value
+        #expect(second.isCurrent && peer.isCurrent)
+        manager.startOrFocus(device: a, projection: AppProjection(app: app))
+        let replacement = try #require(manager.session(for: a, app: app))
+        manager.didFinish(first, failure: "stale")
+        #expect(replacement.isCurrent && second.isCurrent)
+        manager.stopSessions(for: a)
+        manager.startOrFocus(device: a)
+        #expect(manager.mode(for: a) == .applications && peer.isCurrent)
+        await replacement.cleanupTask?.value
+        await second.cleanupTask?.value
+        #expect(manager.mode(for: a) == .idle)
+        manager.startOrFocus(device: a)
+        #expect(manager.mode(for: a) == .fullDevice && peer.isCurrent)
+        manager.applyDeviceList([a, b], generation: 2)
+        #expect(!listWindow.isConnected && !peer.isCurrent)
+        await manager.stopAllAndAwaitCleanup()
+    }
+
+    @Test("Changing the selected device's privacy settings stops all of its apps and leaves a peer alone")
+    func privacy() async throws {
+        let suite = "MetalCast.Tests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { _ in }
+        let a = ADBDevice(serial: "A", state: .device, transportId: "3")
+        let b = ADBDevice(serial: "B", state: .device, transportId: "4")
+        manager.applyDeviceList([a, b], generation: 1)
+        for target in [app, system] { manager.startOrFocus(device: a, projection: AppProjection(app: target)) }
+        manager.startOrFocus(device: b, projection: AppProjection(app: app))
+        manager.options.clipboardSyncEnabled = false
+        #expect(manager.selectedSessions.filter(\.isCurrent).count == 2)
+        manager.options.readOnlyMode = true
+        #expect(manager.selectedSessions.filter(\.isCurrent).isEmpty)
+        #expect(manager.session(for: b, app: app)?.isCurrent == true)
         await manager.stopAllAndAwaitCleanup()
     }
 }

@@ -34,8 +34,8 @@ struct MultiDeviceSmokeTests {
         }
 
         do {
-            let a = try #require(manager.sessions[pair[0].id])
-            let b = try #require(manager.sessions[pair[1].id])
+            let a = try #require(manager.session(for: pair[0]))
+            let b = try #require(manager.session(for: pair[1]))
             let deadline = ContinuousClock.now + .seconds(22)
             while manager.sessions.count == 2 && !(a.isStreaming && b.isStreaming) && ContinuousClock.now < deadline {
                 try await Task.sleep(nanoseconds: 50_000_000)
@@ -55,7 +55,7 @@ struct MultiDeviceSmokeTests {
             let elapsed = b.liveTelemetry.elapsedSeconds
             a.stop()
             try await Task.sleep(nanoseconds: 1_500_000_000)
-            #expect(manager.sessions[pair[0].id] == nil)
+            #expect(manager.session(for: pair[0]) == nil)
             #expect(b.isStreaming && b.liveTelemetry.elapsedSeconds > elapsed)
             #expect(b.connection?.playbackControl.ready == true)
             #expect(manager.clipboard.ownerID == nil)

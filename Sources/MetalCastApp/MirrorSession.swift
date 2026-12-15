@@ -115,6 +115,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     let id = UUID()
     let device: ADBDevice
     let projection: AppProjection?
+    var key: MirrorSessionKey { MirrorSessionKey(device, app: projection?.app) }
     var title: String { (projection.map { $0.app.name + " · " } ?? "") + device.mirrorTitle }
     let generation: UInt64?
     let options: MirrorLaunchOptions
@@ -130,6 +131,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var receivedFrame = false
     private var startup = AppStartGate()
     private var appLaunchSent = false
+    private var encodingFailure: String?
     private var audioStatus = "关闭"
     private var launchTask: Task<Void, Never>?
     private(set) var cleanupTask: Task<Void, Never>?
@@ -169,12 +171,35 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func stopAutoClick() { mirrorWindowController?.stopAutoClick() }
 
+    func openProjectedApp(restart: Bool) {
+        guard canControl, let app = projection?.app else { return }
+        if restart {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "重启「\(app.name)」？"
+            alert.informativeText = "\(device.mirrorTitle) · \(app.id)\n将强制停止该应用并在原窗口启动。手机上同一应用的任务也会中断，未保存的内容可能丢失。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "重启应用")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        guard canControl, owner?.packageOperations.contains(device.id) == false, let connection else { return }
+        connection.sendControlMessage(.startApp(app, forceStop: restart)) { [weak self] sent in
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent else { return }
+                let result = restart ? "已发送重启指令" : "已发送打开指令"
+                self.mirrorWindowController?.mtkView.showFeedback(sent ? result : "应用指令发送失败")
+            }
+        }
+    }
+
     func applyLiveOptions(_ settings: MirrorLaunchOptions) {
         let next = projection == nil ? settings : settings.forAppDisplay()
         let previous = liveOptions
         liveOptions = next
         audioPlayer?.volume = next.audioVolume
-        mirrorWindowController?.setAlwaysOnTop(next.alwaysOnTop)
+        if phase == .starting || previous.alwaysOnTop != next.alwaysOnTop {
+            mirrorWindowController?.setAlwaysOnTop(next.alwaysOnTop)
+        }
         mirrorWindowController?.applyLiveInputPreferences(rightClickAction: next.rightClickAction, invertScroll: next.invertScroll)
         if previous.presetID != next.presetID || previous.keyMapEnabled != next.keyMapEnabled {
             updateKeyMapProfile()
@@ -392,7 +417,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 try? await Task.sleep(for: .seconds(self?.projection == nil ? 12 : 30))
                 guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
                 if let app = self.projection?.app {
-                    self.stop(failure: "未能在虚拟屏打开「\(app.name)」，请检查设备和应用是否支持副屏")
+                    self.stop(failure: "未能在虚拟屏打开「\(app.name)」，请检查副屏支持或降低分辨率后重试")
                 } else {
                     self.stop(failure: self.receivedFrame ? "控制通道连接超时" : "等待视频首帧超时")
                 }
@@ -430,6 +455,12 @@ final class MirrorSession: ObservableObject, Identifiable {
                     let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !clean.isEmpty {
                         print("📱 [Server Log] \(clean)")
+                    }
+                    if clean.contains("ERROR:") && (clean.contains("MediaCodec") || clean.contains("encoder")) {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isCurrent, self.projection != nil else { return }
+                            self.encodingFailure = "设备编码器资源不足或不可用，请降低分辨率或停止其他投屏"
+                        }
                     }
                     if clean.contains("No known display id to start app") ||
                         clean.contains("No app found for package") || clean.contains("Cannot create launch intent") {
@@ -560,12 +591,22 @@ final class MirrorSession: ObservableObject, Identifiable {
         connection = nil
         currentDecoder?.invalidateAsync()
         currentDecoder = nil
-        if let process = activeProcess, process.isRunning { process.terminate() }
+        let process = activeProcess
+        if projection == nil, let process, process.isRunning { process.terminate() }
         activeProcess = nil
 
         // Keep the device slot until startup has unwound, including any late process handle.
         cleanupTask = Task { [self] in
             await launch?.value
+            // Closing the control socket asks scrcpy to release this virtual display.
+            // A killed host adb process may exit before Android finishes that release.
+            if projection != nil, let process, process.isRunning {
+                let deadline = ContinuousClock.now + .milliseconds(1500)
+                while process.isRunning && ContinuousClock.now < deadline && owner?.isBound(self) == true {
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
+                if process.isRunning { process.terminate() }
+            }
             if let socket = currentSocketName {
                 if owner?.isBound(self) == true {
                     do {
@@ -582,7 +623,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 do { try await ADBManager.shared.removeMirrorServer(from: device, id: id) }
                 catch { print("[Mirror] 清理服务文件失败: \(error.localizedDescription)") }
             }
-            owner?.didFinish(self, failure: failure)
+            owner?.didFinish(self, failure: failure == nil ? nil : (encodingFailure ?? failure))
             cleanupTask = nil
         }
     }

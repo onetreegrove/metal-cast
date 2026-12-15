@@ -34,6 +34,16 @@ public final class DockToolbarView: NSVisualEffectView {
     private var isReadOnly = false
     private var appDisplay = false
     var onReopenApp: (() -> Void)?
+    var onRestartApp: (() -> Void)?
+    var onTogglePin: (() -> Void)?
+    private var pinned = false
+    private weak var pinButton: ToolBarButton?
+
+    func setPinned(_ value: Bool) {
+        pinned = value
+        pinButton?.activeTone = value ? .green : .none
+        pinButton?.toolTip = value ? "取消窗口置顶" : "窗口置顶"
+    }
     private var moonButton: ToolBarButton?
     private var audioMuteButton: ToolBarButton?
     private var gameButton: ToolBarButton?
@@ -328,12 +338,20 @@ public final class DockToolbarView: NSVisualEffectView {
         }
 
         if appDisplay {
-            let reopen = createButton(systemName: "arrow.clockwise", fallbackText: "↻", tooltip: "重新打开所选应用") { [weak self] in
+            let reopen = createButton(systemName: "rectangle.portrait.and.arrow.right", fallbackText: "↗", tooltip: "重新打开所选应用") { [weak self] in
                 self?.onReopenApp?()
             }
-            controlButtons = [backBtn, reopen]
+            let restart = createButton(systemName: "arrow.clockwise", fallbackText: "↻", tooltip: "重启应用（强制停止后重新启动）") { [weak self] in
+                self?.onRestartApp?()
+            }
+            let pin = createButton(systemName: "pin.fill", fallbackText: "钉", tooltip: "窗口置顶") { [weak self] in
+                self?.onTogglePin?()
+            }
+            pinButton = pin
+            setPinned(pinned)
+            controlButtons = [backBtn, reopen, restart]
             applyReadOnlyState()
-            let items: [NSView] = [backBtn, reopen, sep1, snapBtn, sep2, posBtn, hideBtn]
+            let items: [NSView] = [backBtn, restart, reopen, sep1, snapBtn, pin, sep2, posBtn, hideBtn]
             items.forEach { stackView.addArrangedSubview($0) }
             return
         }

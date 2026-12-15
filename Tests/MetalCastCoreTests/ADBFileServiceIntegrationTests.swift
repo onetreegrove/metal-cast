@@ -639,9 +639,10 @@ struct ADBFileServiceIntegrationTests {
                     _ = try await conn.readExact(4)
                     let len = Int((try await conn.readExact(4)).readUInt32LE(at: 0))
                     _ = try await conn.readExact(len)
-                    try await conn.send(Self.makeStatV2(size: 10, dev: 1, ino: 500))
-                    // Stop server right after stat finishes so delConn.connect() fails before sending delete command
+                    // Stop accepting new connections before the stat response lets the
+                    // client connect for deletion. The existing sync connection stays open.
                     await ctrl.stopServer()
+                    try await conn.send(Self.makeStatV2(size: 10, dev: 1, ino: 500))
                 }
             }
         }

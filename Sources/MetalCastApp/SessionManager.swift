@@ -1,6 +1,19 @@
 import AppKit
 import MetalCastCore
 
+/// Reserve the target synchronously, including during startup and asynchronous cleanup.
+struct MirrorSessionKey: Hashable {
+    let deviceID: ADBDevice.ID
+    let packageName: String?
+
+    init(_ device: ADBDevice, app: AndroidApp? = nil) {
+        deviceID = device.id
+        packageName = app?.packageName
+    }
+}
+
+enum DeviceMirrorMode { case idle, fullDevice, applications }
+
 @MainActor
 public final class SessionManager: ObservableObject {
     public static let shared = SessionManager()
@@ -21,27 +34,30 @@ public final class SessionManager: ObservableObject {
     private var wirelessScanDepth = 0
     @Published public private(set) var wirelessEndpointHistory = WirelessEndpointSnapshot()
     @Published public var statusMessage = "就绪"
-    @Published private(set) var sessions: [ADBDevice.ID: MirrorSession] = [:]
+    @Published private(set) var sessions: [MirrorSessionKey: MirrorSession] = [:]
     @Published private(set) var failures: [ADBDevice.ID: String] = [:]
     @Published var options: MirrorLaunchOptions {
         didSet {
             guard !loadingOptions, oldValue != options else { return }
             preferences.save(options, for: selectedDevice)
-            guard let mirror = selectedSession else { return }
-            if oldValue.readOnlyMode != options.readOnlyMode ||
-                (mirror.projection == nil && oldValue.clipboardAllowed != options.clipboardAllowed) {
-                mirror.stop()
-            } else {
-                mirror.applyLiveOptions(options)
+            for mirror in selectedSessions {
+                if oldValue.readOnlyMode != options.readOnlyMode ||
+                    (mirror.projection == nil && oldValue.clipboardAllowed != options.clipboardAllowed) {
+                    mirror.stop()
+                } else {
+                    mirror.applyLiveOptions(options)
+                }
             }
         }
     }
     private var loadingOptions = false
     private let preferences: MirrorPreferenceStore
+    private let appService: ADBManager
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
-    private var generation: UInt64?
-    private var appLists: [ADBDevice.ID: [AndroidApp]] = [:]
+    private(set) var generation: UInt64?
+    private var appLists: [ADBDevice.ID: AndroidAppCatalog] = [:]
+    @Published private(set) var packageOperations: Set<ADBDevice.ID> = []
     private var terminating = false
     private var focusedID: UUID?
     private var latestFocusRequest: UUID?
@@ -81,9 +97,10 @@ public final class SessionManager: ObservableObject {
     private var trackingTask: Task<Void, Never>?
     private var isStartingTracking = false
 
-    init(defaults: UserDefaults = .standard, clipboard: ClipboardManager? = nil,
+    init(defaults: UserDefaults = .standard, clipboard: ClipboardManager? = nil, appService: ADBManager = .shared,
          launcher: @escaping @MainActor (MirrorSession) async -> Void = { await $0.launch() }) {
         self.preferences = MirrorPreferenceStore(defaults: defaults)
+        self.appService = appService
         self.options = preferences.load(for: nil)
         self.clipboard = clipboard ?? ClipboardManager()
         self.launcher = launcher
@@ -92,67 +109,137 @@ public final class SessionManager: ObservableObject {
         wirelessEndpointHistory = wirelessEndpointStore.load()
     }
 
-    var selectedSession: MirrorSession? { selectedDevice.flatMap { sessions[$0.id] } }
+    var selectedSessions: [MirrorSession] { selectedDevice.map(sessions(for:)) ?? [] }
+    var selectedSession: MirrorSession? { selectedSessions.first }
     var orderedSessions: [MirrorSession] {
-        sessions.values.sorted { $0.device.mirrorTitle < $1.device.mirrorTitle }
+        sessions.values.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    func sessions(for device: ADBDevice) -> [MirrorSession] {
+        orderedSessions.filter { $0.device.id == device.id }
+    }
+
+    func session(for device: ADBDevice, app: AndroidApp? = nil) -> MirrorSession? {
+        sessions[MirrorSessionKey(device, app: app)]
+    }
+
+    func mode(for device: ADBDevice) -> DeviceMirrorMode {
+        if session(for: device) != nil { return .fullDevice }
+        return sessions.keys.contains { $0.deviceID == device.id } ? .applications : .idle
+    }
+
+    func stopSessions(for device: ADBDevice) {
+        for mirror in sessions(for: device) { mirror.stop() }
     }
 
     func recentAppIDs(for device: ADBDevice) -> [String] {
         preferences.defaults.stringArray(forKey: "MetalCast.RecentApps." + device.serial) ?? []
     }
 
-    func canChooseApp(on device: ADBDevice) -> Bool {
-        !terminating && isOnline(device) && sessions[device.id] == nil && selectedDevice?.id == device.id &&
-            !options.readOnlyMode && switchingSerial != device.serial
+    func canManageApps(on device: ADBDevice) -> Bool {
+        !terminating && isOnline(device) && device.transportId?.isEmpty == false &&
+            switchingSerial != (wirelessAliases[device.serial] ?? device.serial)
     }
 
-    /// Keep names in memory only for this connection. An explicit refresh re-queries Android.
-    func availableApps(on device: ADBDevice, refresh: Bool) async throws -> [AndroidApp] {
-        guard canChooseApp(on: device) else { throw ADBError.commandFailed("设备已断开或正在投屏") }
+    func canChooseApp(on device: ADBDevice) -> Bool {
+        canManageApps(on: device) && !packageOperations.contains(device.id) &&
+            mode(for: device) != .fullDevice && !preferences.load(for: device).readOnlyMode
+    }
+
+    /// The window is bound to its device even if another device is selected on the dashboard.
+    func catalog(for device: ADBDevice, refresh: Bool) async throws -> AndroidAppCatalog {
+        guard canManageApps(on: device) else { throw ADBError.commandFailed("设备已断开或正在切换连接") }
         if !refresh, let list = appLists[device.id] { return list }
-        guard let path = MirrorSession.resolveServerPath() else {
-            throw ADBError.commandFailed("未找到 scrcpy-server 资源文件")
-        }
         let originalGeneration = generation
-        let list = try await ADBManager.shared.listMirrorApps(on: device, serverPath: path)
+        let list = try await appService.appCatalog(on: device, serverPath: MirrorSession.resolveServerPath())
         try Task.checkCancellation()
-        guard originalGeneration == generation, canChooseApp(on: device) else {
-            throw ADBError.commandFailed("设备连接已变化，请重新选择应用")
+        guard originalGeneration == generation, canManageApps(on: device) else {
+            throw ADBError.commandFailed("设备连接已变化，请重新打开应用管理")
         }
-        let sorted = list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        appLists[device.id] = sorted
-        return sorted
+        appLists[device.id] = list
+        return list
+    }
+
+    private func beginPackageOperation(on device: ADBDevice) throws {
+        guard !terminating, isOnline(device), switchingSerial != (wirelessAliases[device.serial] ?? device.serial),
+              packageOperations.insert(device.id).inserted else {
+            throw ADBError.commandFailed("设备不可用或正在处理其他应用操作")
+        }
+        appLists[device.id] = nil
+    }
+
+    private func finishPackageOperation(on device: ADBDevice) {
+        appLists[device.id] = nil
+        packageOperations.remove(device.id)
+    }
+
+    /// Keep the original whole-device drag-and-drop install behavior, including serial fallback.
+    func installDroppedAPK(_ file: URL, on device: ADBDevice) async throws {
+        try beginPackageOperation(on: device)
+        defer { finishPackageOperation(on: device) }
+        try await appService.installApk(serial: device.serial, transportId: device.transportId, apkPath: file.path)
+    }
+
+    func changePackage(_ change: AppPackageChange, on device: ADBDevice, user: Int) async throws {
+        guard canManageApps(on: device) else { throw ADBError.commandFailed("请重新打开该设备的应用管理") }
+        try beginPackageOperation(on: device)
+        defer { finishPackageOperation(on: device) }
+        let originalGeneration = generation
+        if case .uninstall(let app) = change {
+            guard !app.isSystem else { throw ADBError.commandFailed("不能卸载系统应用") }
+            if let target = session(for: device, app: app) {
+                target.stop()
+                await target.cleanupTask?.value
+            }
+        }
+        try Task.checkCancellation()
+        guard originalGeneration == generation, canManageApps(on: device) else {
+            throw ADBError.commandFailed("设备连接已变化，已取消操作")
+        }
+        try await appService.changePackage(change, on: device, user: user)
+        if case .uninstall(let app) = change {
+            let recent = recentAppIDs(for: device).filter { $0 != app.id }
+            preferences.defaults.set(recent, forKey: "MetalCast.RecentApps." + device.serial)
+        }
     }
 
     func startOrFocus(device: ADBDevice, projection: AppProjection? = nil) {
         guard !terminating else { return }
-        if let existing = sessions[device.id] {
+        let key = MirrorSessionKey(device, app: projection?.app)
+        if let existing = sessions[key] {
             latestFocusRequest = existing.id
             existing.focus()
             return
         }
-        guard switchingSerial != (wirelessAliases[device.serial] ?? device.serial), isOnline(device) else {
-            failures[device.id] = "设备连接已变化或目标不唯一，请刷新后重试"
+        let physicalKey = wirelessAliases[device.serial] ?? device.serial
+        guard switchingSerial != physicalKey, isOnline(device), !packageOperations.contains(device.id) else {
+            failures[device.id] = "设备连接已变化或正在处理应用，请稍后重试"
             return
         }
-        let physicalKey = wirelessAliases[device.serial] ?? device.serial
+        // Only different applications on the same bound transport may share a phone.
         if let other = sessions.values.first(where: {
-            (wirelessAliases[$0.device.serial] ?? $0.device.serial) == physicalKey
+            (wirelessAliases[$0.device.serial] ?? $0.device.serial) == physicalKey &&
+                ($0.device.id != device.id || projection == nil || $0.projection == nil)
         }) {
-            failures[device.id] = "同一设备已有投屏，请先停止 \(other.device.mirrorTitle)"
+            failures[device.id] = "请先停止该设备的\(other.projection == nil ? "整机投屏" : "所有应用投屏")"
             return
         }
         let settings = preferences.load(for: device)
-        guard projection == nil || !settings.readOnlyMode else {
-            failures[device.id] = "启动应用需要控制通道，请先关闭只读投屏"
-            return
+        if let projection {
+            guard projection.app.canLaunch else {
+                failures[device.id] = "该应用没有可用的启动入口"
+                return
+            }
+            guard !settings.readOnlyMode else {
+                failures[device.id] = "启动应用需要控制通道，请先关闭只读投屏"
+                return
+            }
         }
         let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: projection,
                                    initiallyMuted: !sessions.isEmpty, owner: self)
         failures[device.id] = nil
         latestFocusRequest = mirror.id
-        // Register synchronously before starting any asynchronous ADB work.
-        sessions[device.id] = mirror
+        sessions[key] = mirror
         updateClipboardOwner()
         mirror.start(using: launcher)
     }
@@ -168,7 +255,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func isBound(_ mirror: MirrorSession) -> Bool {
-        sessions[mirror.device.id] === mirror && mirror.generation == generation && isOnline(mirror.device)
+        sessions[mirror.key] === mirror && mirror.generation == generation && isOnline(mirror.device)
     }
 
     func mayTakeFocus(_ mirror: MirrorSession) -> Bool {
@@ -176,7 +263,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func focusChanged(_ mirror: MirrorSession, isKey: Bool) {
-        guard sessions[mirror.device.id] === mirror else { return }
+        guard sessions[mirror.key] === mirror else { return }
         if isKey {
             focusedID = mirror.id
             latestFocusRequest = mirror.id
@@ -187,7 +274,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func sessionChanged(_ mirror: MirrorSession) {
-        guard sessions[mirror.device.id] === mirror else { return }
+        guard sessions[mirror.key] === mirror else { return }
         if mirror.isStreaming, let app = mirror.projection?.app {
             let recent = [app.id] + recentAppIDs(for: mirror.device).filter { $0 != app.id }
             preferences.defaults.set(Array(recent.prefix(4)), forKey: "MetalCast.RecentApps." + mirror.device.serial)
@@ -210,11 +297,13 @@ public final class SessionManager: ObservableObject {
     }
 
     func didFinish(_ mirror: MirrorSession, failure: String?) {
-        guard sessions[mirror.device.id] === mirror else { return }
+        guard sessions[mirror.key] === mirror else { return }
         if focusedID == mirror.id { focusedID = nil }
-        sessions.removeValue(forKey: mirror.device.id)
+        sessions.removeValue(forKey: mirror.key)
         if mirror.projection != nil && failure != nil { appLists[mirror.device.id] = nil }
-        failures[mirror.device.id] = failure
+        if let failure {
+            failures[mirror.device.id] = (mirror.projection.map { "\($0.app.name) · " } ?? "") + failure
+        }
         updateClipboardOwner()
     }
 
@@ -511,9 +600,10 @@ public final class SessionManager: ObservableObject {
         return ok
     }
 
-    func switchToWireless(_ device: ADBDevice, stopping mirror: MirrorSession?) async {
+    func switchToWireless(_ device: ADBDevice, stopping mirrors: [MirrorSession]) async {
         guard !isSwitchingWireless, !device.isWifi, isOnline(device),
-              sessions[device.id] === mirror else { return }
+              !packageOperations.contains(device.id),
+              Set(sessions(for: device).map(\.id)) == Set(mirrors.map(\.id)) else { return }
         if let alias = sessions.values.first(where: { wirelessAliases[$0.device.serial] == device.serial }) {
             statusMessage = "已在无线投屏：\(alias.device.mirrorTitle)"
             return
@@ -521,10 +611,8 @@ public final class SessionManager: ObservableObject {
         let originalGeneration = generation
         switchingSerial = device.serial
         defer { switchingSerial = nil }
-        if let mirror {
-            mirror.stop()
-            await mirror.cleanupTask?.value
-        }
+        for mirror in mirrors { mirror.stop() }
+        for mirror in mirrors { await mirror.cleanupTask?.value }
         guard !terminating, originalGeneration == generation, isOnline(device) else { return }
 
         statusMessage = "正在为 \(device.model ?? device.serial) 切换无线免插线模式..."

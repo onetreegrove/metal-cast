@@ -16,7 +16,7 @@ public actor ADBManager {
         self.runner = runner
     }
 
-    nonisolated private func runCommand(
+    nonisolated func runCommand(
         args: [String],
         timeout: TimeInterval,
         timeoutMessage: String
@@ -99,7 +99,7 @@ public actor ADBManager {
             }
             apps = AndroidApp.parseList(result.stdout)
         } catch {
-            // The sheet may already have cancelled its task.
+            // Closing the manager window may already have cancelled its task.
             await Task.detached { try? await self.removeMirrorServer(from: device, id: id) }.value
             throw error
         }

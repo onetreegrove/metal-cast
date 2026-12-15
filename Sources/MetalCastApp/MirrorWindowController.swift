@@ -15,6 +15,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private weak var mirror: MirrorSession?
     private let projection: AppProjection?
     public let serial: String
+    private let geometryKey: String
     public let deviceName: String
     public let isReadOnly: Bool
     public private(set) var isAudioEnabled: Bool
@@ -81,6 +82,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         isAudioEnabled: Bool = true
     ) {
         self.serial = serial
+        let geometryKey = projection.map { serial + ".app." + $0.app.id } ?? serial
+        self.geometryKey = geometryKey
         self.deviceName = deviceName
         self.projection = projection
         self.isReadOnly = isReadOnly
@@ -90,7 +93,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
         let defaults = UserDefaults.standard
         func stored(_ key: String) -> Any? {
-            defaults.object(forKey: key + "." + serial) ?? defaults.object(forKey: key)
+            defaults.object(forKey: key + "." + geometryKey) ?? defaults.object(forKey: key)
         }
         let initialToolbarPosition: DockToolbarPosition = (stored(PrefKey.toolbarPosition) as? String == "bottom") ? .bottom : .right
         let initialToolbarHidden = stored(PrefKey.toolbarHidden) as? Bool ?? false
@@ -213,8 +216,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         // 2. Dock Toolbar View - Completely Outside MTKView
         toolbarView = DockToolbarView(position: toolbarPosition, appDisplay: projection != nil)
         toolbarView.onReopenApp = { [weak self] in
-            guard let mirror = self?.mirror, mirror.canControl, let app = mirror.projection?.app else { return }
-            mirror.connection?.sendControlMessage(.startApp(app))
+            self?.mirror?.openProjectedApp(restart: false)
+        }
+        toolbarView.onRestartApp = { [weak self] in self?.mirror?.openProjectedApp(restart: true) }
+        toolbarView.onTogglePin = { [weak self] in
+            guard let self else { return }
+            self.setAlwaysOnTop(!self.isAlwaysOnTop)
         }
         toolbarView.delegate = self
         toolbarView.setAudioEnabled(self.isAudioEnabled)
@@ -222,7 +229,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(toolbarView)
 
-        windowControls = MirrorWindowControls(window: window, title: deviceName, deviceKey: serial) { [weak self] in
+        windowControls = MirrorWindowControls(window: window, title: deviceName, deviceKey: geometryKey) { [weak self] in
             guard let self else { return false }
             let game = self.mtkView.gameInputController
             return game.isGameModeActive && !game.isCursorTemporarilyReleased
@@ -492,6 +499,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func setAlwaysOnTop(_ enabled: Bool) {
         isAlwaysOnTop = enabled
+        toolbarView.setPinned(enabled)
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         window.level = enabled ? .floating : .normal
     }
@@ -799,15 +807,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private func saveWindowGeometry() {
         let defaults = UserDefaults.standard
-        defaults.set(toolbarPosition == .bottom ? "bottom" : "right", forKey: PrefKey.toolbarPosition + "." + serial)
-        defaults.set(isToolbarHidden, forKey: PrefKey.toolbarHidden + "." + serial)
+        defaults.set(toolbarPosition == .bottom ? "bottom" : "right", forKey: PrefKey.toolbarPosition + "." + geometryKey)
+        defaults.set(isToolbarHidden, forKey: PrefKey.toolbarHidden + "." + geometryKey)
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
         let maxVideoH: CGFloat = ((window.screen ?? NSScreen.main)?.visibleFrame.height).map { max(240, floor($0) - extraH) } ?? .greatestFiniteMagnitude
         let videoHeight = min(max(240, currentVideoHeight(windowHeight: window.frame.height)), maxVideoH)
-        defaults.set(Double(window.frame.origin.x), forKey: PrefKey.originX + "." + serial)
-        defaults.set(Double(window.frame.origin.y), forKey: PrefKey.originY + "." + serial)
-        defaults.set(Double(videoHeight), forKey: PrefKey.videoHeight + "." + serial)
+        defaults.set(Double(window.frame.origin.x), forKey: PrefKey.originX + "." + geometryKey)
+        defaults.set(Double(window.frame.origin.y), forKey: PrefKey.originY + "." + geometryKey)
+        defaults.set(Double(videoHeight), forKey: PrefKey.videoHeight + "." + geometryKey)
     }
 
     // MARK: - DockToolbarDelegate

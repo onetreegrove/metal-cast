@@ -420,8 +420,9 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
                 guard canContinue() else { return }
                 self?.showFeedback("正在安装 \(package.lastPathComponent)")
                 do {
-                    try await ADBManager.shared.installApk(serial: device.serial, transportId: device.transportId, apkPath: package.path)
+                    try await SessionManager.shared.installDroppedAPK(package, on: device)
                     self?.showFeedback("已安装 \(package.lastPathComponent)")
+                    AppManagerWindowCoordinator.shared.refreshAfterInstall(on: device)
                 } catch {
                     self?.showFeedback("安装失败 · \(error.localizedDescription)")
                 }

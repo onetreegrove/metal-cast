@@ -1,20 +1,25 @@
 import Foundation
 
-/// A launchable entry from the bundled scrcpy 4.1 server.
+/// A package installed for one Android user, optionally with a launcher entry.
 public struct AndroidApp: Identifiable, Equatable, Sendable {
     public let packageName: String
     public let name: String
     public let isSystem: Bool
+    public let canLaunch: Bool
+    public let versionCode: String?
     public var id: String { packageName }
 
-    public init?(packageName: String, name: String, isSystem: Bool) {
+    public init?(packageName: String, name: String, isSystem: Bool, canLaunch: Bool = true, versionCode: String? = nil) {
         // START_APP has a one-byte length and interprets "+" and "?" as commands.
         guard packageName.utf8.count <= Int(UInt8.max),
-              packageName.range(of: #"\A[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+\z"#,
-                                options: .regularExpression) != nil else { return nil }
+              (isSystem && !canLaunch && packageName == "android") ||
+                packageName.range(of: #"\A[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+\z"#,
+                                  options: .regularExpression) != nil else { return nil }
         self.packageName = packageName
         self.name = name.isEmpty ? packageName : name
         self.isSystem = isSystem
+        self.canLaunch = canLaunch
+        self.versionCode = versionCode
     }
 
     public static func parseList(_ output: String) -> [AndroidApp] {

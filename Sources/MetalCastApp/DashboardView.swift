@@ -7,7 +7,6 @@ public struct DashboardView: View {
     @ObservedObject var fileCoordinator = FileManagerWindowCoordinator.shared
 
     @State private var showingWirelessSheet = false
-    @State private var appPickerDevice: ADBDevice?
     private var isAppSession: Bool { session.selectedSession?.projection != nil }
     @State private var showingPreferencesDrawer = false
     @State private var showingShortcutsModal = false
@@ -41,15 +40,16 @@ public struct DashboardView: View {
 
     // These switches change server launch flags. Never display a permission the active server lacks.
     private func confirmStopForPrivacyChange() -> Bool {
-        guard let mirror = session.selectedSession else { return true }
+        let mirrors = session.selectedSessions
+        guard let mirror = mirrors.first else { return true }
         let alert = NSAlert()
         alert.messageText = "更改设置需要停止 \(mirror.device.mirrorTitle) 的投屏"
-        alert.informativeText = "连点和录制也会结束。更改后，请重新开始投屏。"
+        alert.informativeText = "这台设备的 \(mirrors.count) 个窗口、连点和录制都会结束。请先保存内容。"
         alert.addButton(withTitle: "停止投屏并更改")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        guard session.selectedSession === mirror else { return false }
-        mirror.stop()
+        guard session.selectedSessions.map(\.id) == mirrors.map(\.id) else { return false }
+        for item in mirrors { item.stop() }
         return true
     }
 
@@ -213,9 +213,6 @@ public struct DashboardView: View {
                 keyMap.refreshPresets()
             }
         }
-        .sheet(item: $appPickerDevice) { device in
-            AppPickerSheet(session: session, device: device)
-        }
         .sheet(isPresented: $showingWirelessSheet) {
             if #available(macOS 13.3, *) {
                 WirelessConnectSheet(session: session)
@@ -280,7 +277,7 @@ public struct DashboardView: View {
                         ForEach(session.devices) { device in
                             DeviceSidebarRow(
                                 device: device,
-                                phase: session.sessions[device.id]?.phase,
+                                phase: session.sessions(for: device).first(where: \.isStreaming)?.phase ?? session.sessions(for: device).first?.phase,
                                 failure: session.failures[device.id],
                                 isSelected: session.selectedDevice?.id == device.id
                             ) {
@@ -319,12 +316,10 @@ public struct DashboardView: View {
 
                 coreWorkbenchGrid
 
-                if let projection = session.selectedSession?.projection {
-                    Label("独立虚拟屏 · 音频转发与剪贴板同步已关闭 · " +
-                          (projection.allowClipboardPaste ? "允许中文输入和手动粘贴" : "已关闭剪贴板输入"),
-                          systemImage: "rectangle.on.rectangle")
+                if isAppSession {
+                    Label("应用窗口不转发音频和自动同步剪贴板。可在各窗口工具栏重启应用或单独置顶。", systemImage: "rectangle.on.rectangle")
                         .font(.callout).foregroundStyle(MCTheme.textSecondary)
-                    Text("返回后若画面空白，可在投屏工具栏重新打开应用。关闭窗口前请保存应用内的内容。")
+                    Text("应用跳转可能显示其他界面。关闭窗口会移除虚拟屏任务，请先保存内容。")
                         .font(.caption).foregroundStyle(MCTheme.textTertiary)
                 } else {
                     keyMapCard
@@ -411,8 +406,8 @@ public struct DashboardView: View {
                 }
             }
 
-            if let mirror = session.sessions[device.id], let app = mirror.projection?.app {
-                Label("\(app.name) · \(mirror.phase.rawValue)", systemImage: "rectangle.on.rectangle")
+            if session.mode(for: device) == .applications {
+                Label("已打开 \(session.sessions(for: device).count) 个应用窗口", systemImage: "rectangle.on.rectangle")
                     .font(.callout.weight(.medium)).foregroundStyle(MCTheme.accent).lineLimit(1)
             }
             if let failure = session.failures[device.id] {
@@ -422,7 +417,7 @@ public struct DashboardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if device.state == .device && device.transportId == nil {
-                Text("当前连接缺少 transport_id，请升级或重新初始化 ADB 连接后使用手机文件管理")
+                Text("当前连接缺少 transport_id，请升级或重新初始化 ADB 连接后使用文件和应用管理")
                     .font(.system(size: 11.5))
                     .foregroundColor(MCTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
@@ -453,8 +448,8 @@ public struct DashboardView: View {
 
             if !device.isWifi {
                 Button(action: {
-                    let mirror = session.sessions[device.id]
-                    if let mirror {
+                    let mirrors = session.sessions(for: device)
+                    if let mirror = mirrors.first {
                         let alert = NSAlert()
                         alert.messageText = "将 \(mirror.device.mirrorTitle) 切换到无线连接？"
                         alert.informativeText = "这台设备的投屏、连点和录制会停止。切换后可重新开始投屏。"
@@ -462,7 +457,7 @@ public struct DashboardView: View {
                         alert.addButton(withTitle: "取消")
                         guard alert.runModal() == .alertFirstButtonReturn else { return }
                     }
-                    Task { await session.switchToWireless(device, stopping: mirror) }
+                    Task { await session.switchToWireless(device, stopping: mirrors) }
                 }) {
                     if session.switchingSerial == device.serial {
                         HStack(spacing: 6) {
@@ -478,11 +473,21 @@ public struct DashboardView: View {
                 }
                 .buttonStyle(MCButtonStyle(.secondary))
                 .fixedSize()
-                .disabled(device.state != .device || session.isSwitchingWireless || session.sessions[device.id]?.phase == .stopping)
+                .disabled(device.state != .device || session.isSwitchingWireless || session.packageOperations.contains(device.id) || session.sessions(for: device).contains { $0.phase == .stopping })
                 .help("自动开启 tcpip 5555 并连入无线")
             }
 
-            if let mirror = session.sessions[device.id] {
+            Button {
+                AppManagerWindowCoordinator.shared.openOrFocus(device)
+            } label: {
+                Label("应用管理", systemImage: "square.grid.2x2")
+            }
+            .buttonStyle(MCButtonStyle(.secondary))
+            .fixedSize()
+            .disabled(!session.canManageApps(on: device))
+            .help("管理已安装的应用、安装 APK 或开启多个应用窗口")
+
+            if let mirror = session.session(for: device) {
                 if mirror.isStreaming {
                     Button("显示窗口") { mirror.focus() }
                         .buttonStyle(MCButtonStyle(.secondary))
@@ -498,34 +503,67 @@ public struct DashboardView: View {
                 .fixedSize()
                 .disabled(mirror.phase == .stopping)
             } else {
-                Button {
-                    appPickerDevice = device
-                } label: {
-                    Label("应用投屏", systemImage: "square.grid.2x2")
-                }
-                .buttonStyle(MCButtonStyle(.secondary))
-                .fixedSize()
-                .disabled(!session.canChooseApp(on: device))
-                .help(session.options.readOnlyMode ? "请先在进阶偏好中关闭只读投屏" : "选择一个应用，在独立虚拟屏上打开（Android 10 及以上）")
-
+                let locked = session.mode(for: device) == .applications
                 Button {
                     session.startOrFocus(device: device)
                 } label: {
-                    Label("整机投屏", systemImage: "play.fill")
+                    Label("整机投屏", systemImage: locked ? "lock.fill" : "play.fill")
                 }
                 .buttonStyle(MCButtonStyle(.primary))
                 .fixedSize()
-                .disabled(device.state != .device || session.switchingSerial == device.serial)
+                .disabled(locked || device.state != .device || session.switchingSerial == device.serial || session.packageOperations.contains(device.id))
+                .help(locked ? "请先关闭这台设备的所有应用投屏窗口" : "投屏手机主屏幕")
             }
         }
     }
 
     @ViewBuilder
     private var workspaceStatusSlot: some View {
-        if let mirror = session.selectedSession, mirror.isStreaming {
+        if isAppSession, let device = session.selectedDevice {
+            MCCard(padding: 12) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("应用投屏").font(.headline)
+                        Text("全部关闭后可开启整机投屏").font(.caption).foregroundStyle(MCTheme.textSecondary)
+                        Spacer()
+                        Button("全部停止") { session.stopSessions(for: device) }
+                            .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
+                            .disabled(session.selectedSessions.allSatisfy { $0.phase == .stopping })
+                    }
+                    ForEach(session.selectedSessions) { mirror in
+                        Divider()
+                        AppStreamRow(mirror: mirror)
+                    }
+                }
+            }
+        } else if let mirror = session.selectedSession, mirror.isStreaming {
             MirrorTelemetryView(mirror: mirror)
-        } else if !isAppSession {
+        } else {
             activeOverrideStrip
+        }
+    }
+
+    private struct AppStreamRow: View {
+        @ObservedObject var mirror: MirrorSession
+        var body: some View {
+            let stats = mirror.liveTelemetry
+            HStack(spacing: 9) {
+                Text(mirror.projection?.app.name ?? "").lineLimit(1).fontWeight(.medium)
+                if mirror.projection?.allowClipboardPaste == true {
+                    Image(systemName: "doc.on.clipboard").help("已允许中文输入和手动粘贴")
+                }
+                Spacer(minLength: 0)
+                if mirror.isStreaming {
+                    Text("\(stats.width) × \(stats.height)   \(Int(stats.fps)) fps")
+                        .font(.caption.monospacedDigit()).foregroundStyle(MCTheme.textSecondary)
+                }
+                MCPillBadge(mirror.phase.rawValue, tone: mirror.isStreaming ? .success : .neutral)
+                Button("显示") { mirror.focus() }
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true)).disabled(!mirror.isStreaming)
+                Button(mirror.phase == .starting ? "取消" : "停止") { mirror.stop() }
+                    .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true)).disabled(mirror.phase == .stopping)
+            }
+            .help(mirror.projection?.app.id ?? "")
         }
     }
 
@@ -1175,12 +1213,12 @@ public struct DashboardView: View {
                 .fill(MCTheme.borderSubtle)
                 .frame(height: 1)
 
-            if let projection = session.selectedSession?.projection {
+            if isAppSession {
                 flatInsetGroup {
                     shortcutRow("返回", keys: ["Cmd", "B"])
                     shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
                     shortcutRow("截图", keys: ["Cmd", "Shift", "S"])
-                    if projection.allowClipboardPaste { shortcutRow("手动粘贴", keys: ["Cmd", "V"]) }
+                    if session.selectedSessions.contains(where: { $0.projection?.allowClipboardPaste == true }) { shortcutRow("手动粘贴", keys: ["Cmd", "V"]) }
                 }.padding(16)
             } else {
                 deviceShortcuts
@@ -1394,10 +1432,12 @@ public struct DashboardView: View {
         HStack(spacing: 12) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(session.selectedSession?.isStreaming == true ? MCTheme.success : MCTheme.textTertiary)
+                    .fill(session.selectedSessions.contains(where: \.isStreaming) ? MCTheme.success : MCTheme.textTertiary)
                     .frame(width: 7, height: 7)
                 Group {
-                    if let mirror = session.selectedSession {
+                    if isAppSession {
+                        Text("当前设备有 \(session.selectedSessions.count) 个应用窗口")
+                    } else if let mirror = session.selectedSession {
                         MirrorStatusText(mirror: mirror)
                     } else {
                         Text(session.statusMessage)
@@ -1410,7 +1450,7 @@ public struct DashboardView: View {
 
             Spacer()
 
-            Text("投屏中 \(session.sessions.values.filter(\.isStreaming).count) 台 · 已接入 \(session.devices.count) 台 · 附近无线 \(session.discoveredWirelessDevices.count) 台")
+            Text("投屏中 \(session.sessions.values.filter(\.isStreaming).count) 个窗口 · 已接入 \(session.devices.count) 台 · 附近无线 \(session.discoveredWirelessDevices.count) 台")
                 .font(.system(size: 11))
                 .monospacedDigit()
                 .foregroundColor(MCTheme.textTertiary)

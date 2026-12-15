@@ -382,6 +382,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
     /// Sends a control message to the Android device
     public func sendControlMessage(_ message: ControlMessage, completion: (@Sendable (Bool) -> Void)? = nil) {
         let data = message.serialize()
+        guard !data.isEmpty else { completion?(false); return }
         queue.async { [weak self] in
             guard let self, !self.hasDisconnected, let control = self.controlConnection else {
                 completion?(false)

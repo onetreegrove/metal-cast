@@ -45,6 +45,7 @@ struct MetalCastApp: App {
 
 private struct MenuBarMenuView: View {
     @ObservedObject private var session = SessionManager.shared
+    @ObservedObject private var appCoordinator = AppManagerWindowCoordinator.shared
     @ObservedObject private var fileCoordinator = FileManagerWindowCoordinator.shared
     let onOpenDashboard: () -> Void
 
@@ -56,6 +57,13 @@ private struct MenuBarMenuView: View {
 
         Button("打开控制中心") {
             onOpenDashboard()
+        }
+
+        if !appCoordinator.openDevices.isEmpty {
+            Divider()
+            ForEach(appCoordinator.openDevices) { device in
+                Button("应用管理 · \(device.mirrorTitle)") { appCoordinator.focus(device) }
+            }
         }
 
         if !fileCoordinator.openWindowDescriptors.isEmpty {
@@ -204,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func isUserWindow(_ window: NSWindow) -> Bool {
-        if window is MirrorWindow || window.windowController is FileManagerWindowController {
+        if window is MirrorWindow || window.windowController is FileManagerWindowController || window.windowController is AppManagerWindowController {
             return true
         }
         if window is NSPanel || window.sheetParent != nil || !window.canBecomeMain || window.level != .normal {
@@ -265,6 +273,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isCompletingTermination else { return .terminateNow }
 
+        if !SessionManager.shared.packageOperations.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "正在安装或卸载应用"
+            alert.informativeText = "请等手机返回操作结果后再退出 MetalCast。"
+            alert.runModal()
+            return .terminateCancel
+        }
         if !FileManagerWindowCoordinator.shared.hasActiveWork {
             if !SessionManager.shared.sessions.isEmpty {
                 isCompletingTermination = true
