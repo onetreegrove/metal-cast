@@ -1,0 +1,22 @@
+{
+  "type": "design",
+  "designSystems": [],
+  "primaryDesignSystem": null,
+  "assets": {
+    "MetalCast Status & KeyMap Redesign": {
+      "versions": [
+        {
+          "path": "MetalCast Redesign.html",
+          "createdAt": "2026-12-03T09:29:19.167Z",
+          "status": "approved",
+          "viewport": {
+            "width": 960,
+            "height": 640
+          }
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-12-03T09:29:19.174Z",
+  "updatedAt": "2026-12-03T10:00:33.893Z"
+}

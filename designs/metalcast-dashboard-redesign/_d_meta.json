@@ -1,0 +1,18 @@
+{
+  "type": "design",
+  "designSystems": [],
+  "primaryDesignSystem": null,
+  "assets": {
+    "MetalCast Dashboard Redesign": {
+      "versions": [
+        {
+          "path": "MetalCast Dashboard Redesign.html",
+          "createdAt": "2026-12-03T07:45:39.619Z",
+          "status": "approved"
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-12-03T07:45:39.624Z",
+  "updatedAt": "2026-12-03T07:51:05.856Z"
+}

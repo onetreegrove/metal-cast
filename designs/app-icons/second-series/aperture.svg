@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>MetalCast · 扩屏</title>
+  <path d="M49 11H79C95 11 102 12 109 19C116 26 117 33 117 49V79C117 95 116 102 109 109C102 116 95 117 79 117H49C33 117 26 116 19 109C12 102 11 95 11 79V49C11 33 12 26 19 19C26 12 33 11 49 11Z" fill="#182723" stroke="#182723" stroke-width=".35"/>
+  <g fill="#C4F387" stroke-linejoin="round">
+    <path d="M29 55L37 51V77L29 73Z"/>
+    <path d="M43 48L54 43V85L43 80Z"/>
+    <path fill-rule="evenodd" d="M60 40L95 24V104L60 88ZM69 46V82L85 89V39Z"/>
+  </g>
+</svg>
