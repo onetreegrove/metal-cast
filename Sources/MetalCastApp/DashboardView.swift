@@ -19,16 +19,16 @@ public struct DashboardView: View {
 
     private var nonDefaultAdvancedPreferenceCount: Int {
         var count = 0
-        if session.audioSource != .output { count += 1 }
-        if session.audioDuplicate { count += 1 }
-        if session.captureOrientation != .auto { count += 1 }
-        if !session.stayAwake { count += 1 }
-        if session.powerOffOnClose { count += 1 }
-        if session.showTouches { count += 1 }
-        if session.readOnlyMode { count += 1 }
-        if !session.clipboardSyncEnabled { count += 1 }
-        if session.invertScroll { count += 1 }
-        if session.rightClickAction != .back { count += 1 }
+        if session.options.audioSource != .output { count += 1 }
+        if session.options.audioDuplicate { count += 1 }
+        if session.options.captureOrientation != .auto { count += 1 }
+        if !session.options.stayAwake { count += 1 }
+        if session.options.powerOffOnClose { count += 1 }
+        if session.options.showTouches { count += 1 }
+        if session.options.readOnlyMode { count += 1 }
+        if !session.options.clipboardSyncEnabled { count += 1 }
+        if session.options.invertScroll { count += 1 }
+        if session.options.rightClickAction != .back { count += 1 }
         if session.screenshotCopyOnly || session.hasValidCustomScreenshotDirectory { count += 1 }
         return count
     }
@@ -39,14 +39,15 @@ public struct DashboardView: View {
 
     // These switches change server launch flags. Never display a permission the active server lacks.
     private func confirmStopForPrivacyChange() -> Bool {
-        guard session.isRunning else { return true }
+        guard let mirror = session.selectedSession else { return true }
         let alert = NSAlert()
-        alert.messageText = "更改此设置需要停止当前投屏"
+        alert.messageText = "更改设置需要停止 \(mirror.device.mirrorTitle) 的投屏"
         alert.informativeText = "连点和录制也会结束。更改后，请重新开始投屏。"
         alert.addButton(withTitle: "停止投屏并更改")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        session.stopMirroring(finalStatus: "设置已更改，请重新开始投屏")
+        guard session.selectedSession === mirror else { return false }
+        mirror.stop()
         return true
     }
 
@@ -58,17 +59,17 @@ public struct DashboardView: View {
     }
 
     private func resetAdvancedPreferencesToDefaults() {
-        if (session.readOnlyMode || !session.clipboardSyncEnabled) && !confirmStopForPrivacyChange() { return }
-        session.audioSource = .output
-        session.audioDuplicate = false
-        session.captureOrientation = .auto
-        session.stayAwake = true
-        session.powerOffOnClose = false
-        session.showTouches = false
-        session.readOnlyMode = false
-        session.clipboardSyncEnabled = true
-        session.invertScroll = false
-        session.rightClickAction = .back
+        if (session.options.readOnlyMode || !session.options.clipboardSyncEnabled) && !confirmStopForPrivacyChange() { return }
+        session.options.audioSource = .output
+        session.options.audioDuplicate = false
+        session.options.captureOrientation = .auto
+        session.options.stayAwake = true
+        session.options.powerOffOnClose = false
+        session.options.showTouches = false
+        session.options.readOnlyMode = false
+        session.options.clipboardSyncEnabled = true
+        session.options.invertScroll = false
+        session.options.rightClickAction = .back
         session.screenshotCopyOnly = false
         session.screenshotDirectoryPath = ""
     }
@@ -274,6 +275,8 @@ public struct DashboardView: View {
                         ForEach(session.devices) { device in
                             DeviceSidebarRow(
                                 device: device,
+                                phase: session.sessions[device.id]?.phase,
+                                failure: session.failures[device.id],
                                 isSelected: session.selectedDevice?.id == device.id
                             ) {
                                 session.selectedDevice = device
@@ -395,6 +398,12 @@ public struct DashboardView: View {
                 }
             }
 
+            if let failure = session.failures[device.id] {
+                Text(failure)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(MCTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if device.state == .device && device.transportId == nil {
                 Text("当前连接缺少 transport_id，请升级或重新初始化 ADB 连接后使用手机文件管理")
                     .font(.system(size: 11.5))
@@ -427,9 +436,18 @@ public struct DashboardView: View {
 
             if !device.isWifi {
                 Button(action: {
-                    Task { await session.switchSelectedDeviceToWireless() }
+                    let mirror = session.sessions[device.id]
+                    if let mirror {
+                        let alert = NSAlert()
+                        alert.messageText = "将 \(mirror.device.mirrorTitle) 切换到无线连接？"
+                        alert.informativeText = "这台设备的投屏、连点和录制会停止。切换后可重新开始投屏。"
+                        alert.addButton(withTitle: "停止并切换")
+                        alert.addButton(withTitle: "取消")
+                        guard alert.runModal() == .alertFirstButtonReturn else { return }
+                    }
+                    Task { await session.switchToWireless(device, stopping: mirror) }
                 }) {
-                    if session.isSwitchingWireless {
+                    if session.switchingSerial == device.serial {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.small)
@@ -443,173 +461,182 @@ public struct DashboardView: View {
                 }
                 .buttonStyle(MCButtonStyle(.secondary))
                 .fixedSize()
-                .disabled(device.state != .device || session.isSwitchingWireless)
-                .help("自动开启 tcpip 5555 并连入无线，之后可安全拔下 USB 线")
+                .disabled(device.state != .device || session.isSwitchingWireless || session.sessions[device.id]?.phase == .stopping)
+                .help("自动开启 tcpip 5555 并连入无线")
             }
 
-            let isThisDeviceMirroring = session.isRunning && session.mirroringSerial == device.serial
-            let isOtherDeviceMirroring = session.isRunning && !isThisDeviceMirroring
-            Button(action: {
-                Task {
-                    if isThisDeviceMirroring {
-                        session.stopMirroring()
-                    } else {
-                        await session.startMirroring()
-                    }
+            if let mirror = session.sessions[device.id] {
+                if mirror.isStreaming {
+                    Button("显示窗口") { mirror.focus() }
+                        .buttonStyle(MCButtonStyle(.secondary))
+                        .fixedSize()
                 }
-            }) {
-                Label(
-                    isThisDeviceMirroring ? "停止投屏" : "开始投屏",
-                    systemImage: isThisDeviceMirroring ? "stop.fill" : "play.fill"
-                )
-                .lineLimit(1)
+                Button {
+                    mirror.stop()
+                } label: {
+                    Label(mirror.phase == .starting ? "取消连接" : mirror.isStreaming ? "停止投屏" : "停止中",
+                          systemImage: "stop.fill")
+                }
+                .buttonStyle(MCButtonStyle(.destructive))
+                .fixedSize()
+                .disabled(mirror.phase == .stopping)
+            } else {
+                Button {
+                    session.startOrFocus(device: device)
+                } label: {
+                    Label(session.failures[device.id] == nil ? "开始投屏" : "重新投屏", systemImage: "play.fill")
+                }
+                .buttonStyle(MCButtonStyle(.primary))
+                .fixedSize()
+                .disabled(device.state != .device || session.switchingSerial == device.serial)
             }
-            .buttonStyle(MCButtonStyle(isThisDeviceMirroring ? .destructive : .primary))
-            .fixedSize()
-            .disabled((device.state != .device && !isThisDeviceMirroring) || isOtherDeviceMirroring)
         }
     }
 
     @ViewBuilder
     private var workspaceStatusSlot: some View {
-        if session.isStreaming {
-            liveTelemetryStrip
+        if let mirror = session.selectedSession, mirror.isStreaming {
+            MirrorTelemetryView(mirror: mirror)
         } else {
             activeOverrideStrip
         }
     }
 
-    private var liveTelemetryStrip: some View {
-        let telemetry = session.liveTelemetry
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                liveTelemetryMetricsGroup(telemetry)
-                Spacer(minLength: 8)
-                HStack(spacing: 8) {
-                    Text("Metal NV12 0-Copy")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(MCTheme.textTertiary)
-                        .lineLimit(1)
-                    liveTelemetryTimerBadge(telemetry.elapsedSeconds)
+    private struct MirrorTelemetryView: View {
+        @ObservedObject var mirror: MirrorSession
+
+        var body: some View {
+            let telemetry = mirror.liveTelemetry
+            return ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    liveTelemetryMetricsGroup(telemetry)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 8) {
+                        Text("Metal NV12 0-Copy")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(MCTheme.textTertiary)
+                            .lineLimit(1)
+                        liveTelemetryTimerBadge(telemetry.elapsedSeconds)
+                    }
+                    .fixedSize()
                 }
-                .fixedSize()
-            }
 
-            HStack(spacing: 8) {
-                liveTelemetryMetricsGroup(telemetry)
-                Spacer(minLength: 8)
-                liveTelemetryTimerBadge(telemetry.elapsedSeconds)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     liveTelemetryMetricsGroup(telemetry)
+                    Spacer(minLength: 8)
                     liveTelemetryTimerBadge(telemetry.elapsedSeconds)
                 }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        liveTelemetryMetricsGroup(telemetry)
+                        liveTelemetryTimerBadge(telemetry.elapsedSeconds)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .fill(MCTheme.cardSubtle)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .strokeBorder(MCTheme.success.opacity(0.28), lineWidth: 1)
-        )
-    }
-
-    private func liveTelemetryMetricsGroup(_ t: LiveStreamTelemetry) -> some View {
-        HStack(spacing: 7) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(MCTheme.success)
-                    .frame(width: 6, height: 6)
-                Text("实时串流")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(MCTheme.success)
-            }
-            .fixedSize()
-
-            telemetryDotSeparator
-
-            Text(t.fps > 0.1 ? String(format: "%.1f fps", t.fps) : "-- fps")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(MCTheme.textPrimary)
-                .monospacedDigit()
-
-            telemetryDotSeparator
-
-            Text(t.bitrateMbps > 0.05 ? String(format: "%.1f Mbps", t.bitrateMbps) : "-- Mbps")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(MCTheme.textPrimary)
-                .monospacedDigit()
-
-            telemetryDotSeparator
-
-            HStack(spacing: 3) {
-                Text("解码")
-                    .font(.system(size: 11))
-                    .foregroundColor(MCTheme.textTertiary)
-                Text(t.decodeLatencyMs > 0.05 ? String(format: "%.1f ms", t.decodeLatencyMs) : "--")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(MCTheme.textPrimary)
-                    .monospacedDigit()
-            }
-
-            if t.width > 0 && t.height > 0 {
-                telemetryDotSeparator
-                Text("\(t.width)×\(t.height)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(MCTheme.textPrimary)
-                    .monospacedDigit()
-            }
-        }
-        .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var telemetryDotSeparator: some View {
-        Text("·")
-            .font(.system(size: 11))
-            .foregroundColor(MCTheme.textTertiary.opacity(0.75))
-    }
-
-    private func liveTelemetryTimerBadge(_ seconds: Int) -> some View {
-        Text(formatDuration(seconds))
-            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-            .monospacedDigit()
-            .foregroundColor(MCTheme.textSecondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(MCTheme.controlWell)
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .fill(MCTheme.cardSubtle)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .strokeBorder(MCTheme.success.opacity(0.28), lineWidth: 1)
             )
-            .fixedSize()
+        }
+
+        private func liveTelemetryMetricsGroup(_ t: LiveStreamTelemetry) -> some View {
+            HStack(spacing: 7) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(MCTheme.success)
+                        .frame(width: 6, height: 6)
+                    Text("实时串流")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(MCTheme.success)
+                }
+                .fixedSize()
+
+                telemetryDotSeparator
+
+                Text(t.fps > 0.1 ? String(format: "%.1f fps", t.fps) : "-- fps")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(MCTheme.textPrimary)
+                    .monospacedDigit()
+
+                telemetryDotSeparator
+
+                Text(t.bitrateMbps > 0.05 ? String(format: "%.1f Mbps", t.bitrateMbps) : "-- Mbps")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(MCTheme.textPrimary)
+                    .monospacedDigit()
+
+                telemetryDotSeparator
+
+                HStack(spacing: 3) {
+                    Text("解码")
+                        .font(.system(size: 11))
+                        .foregroundColor(MCTheme.textTertiary)
+                    Text(t.decodeLatencyMs > 0.05 ? String(format: "%.1f ms", t.decodeLatencyMs) : "--")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                        .monospacedDigit()
+                }
+
+                if t.width > 0 && t.height > 0 {
+                    telemetryDotSeparator
+                    Text("\(t.width)×\(t.height)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                        .monospacedDigit()
+                }
+            }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+
+        private var telemetryDotSeparator: some View {
+            Text("·")
+                .font(.system(size: 11))
+                .foregroundColor(MCTheme.textTertiary.opacity(0.75))
+        }
+
+        private func liveTelemetryTimerBadge(_ seconds: Int) -> some View {
+            Text(DashboardView.formatDuration(seconds))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(MCTheme.textSecondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(MCTheme.controlWell)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+                )
+                .fixedSize()
+        }
     }
 
     @ViewBuilder
     private var activeOverrideStrip: some View {
-        let hasMicOverride = session.isAudioEnabled && session.audioSource == .mic
-        let hasOrientationOverride = session.captureOrientation != .auto
-        if session.readOnlyMode || hasMicOverride || hasOrientationOverride {
+        let hasMicOverride = session.options.isAudioEnabled && session.options.audioSource == .mic
+        let hasOrientationOverride = session.options.captureOrientation != .auto
+        if session.options.readOnlyMode || hasMicOverride || hasOrientationOverride {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
-                    if session.readOnlyMode {
+                    if session.options.readOnlyMode {
                         overrideAlertPill("只读模式已开启（键鼠与熄屏已禁用）· 点击调整", isWarning: true)
                     }
                     if hasMicOverride {
                         overrideAlertPill("音频来源：手机麦克风 · 点击调整", isWarning: false)
                     }
                     if hasOrientationOverride {
-                        overrideAlertPill("采集方向锁定：\(session.captureOrientation.title) · 点击调整", isWarning: false)
+                        overrideAlertPill("采集方向锁定：\(session.options.captureOrientation.title) · 点击调整", isWarning: false)
                     }
                 }
             }
@@ -662,7 +689,7 @@ public struct DashboardView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                         Spacer()
-                        Text("下一次连接生效")
+                        Text(session.selectedDevice == nil ? "默认设置" : "本设备 · 下次连接生效")
                             .font(.system(size: 10.5))
                             .foregroundColor(MCTheme.textTertiary)
                     }
@@ -674,7 +701,7 @@ public struct DashboardView: View {
                                 .init("1080P", value: UInt16(1080)),
                                 .init("720P", value: UInt16(720))
                             ],
-                            selection: $session.selectedResolution
+                            selection: $session.options.selectedResolution
                         )
                     }
 
@@ -682,10 +709,11 @@ public struct DashboardView: View {
                         MCSegmentedControl(
                             options: [
                                 .init("自适应", value: UInt16(0)),
+                                .init("30 fps", value: UInt16(30)),
                                 .init("60 fps", value: UInt16(60)),
                                 .init("120 fps", value: UInt16(120))
                             ],
-                            selection: $session.selectedFps
+                            selection: $session.options.selectedFps
                         )
                     }
 
@@ -696,7 +724,7 @@ public struct DashboardView: View {
                                 .init("16 Mbps", value: UInt32(16_000_000)),
                                 .init("32 Mbps", value: UInt32(32_000_000))
                             ],
-                            selection: $session.selectedBitrate
+                            selection: $session.options.selectedBitrate
                         )
                     }
 
@@ -706,7 +734,7 @@ public struct DashboardView: View {
                                 .init("H.264（高兼容）", value: "h264"),
                                 .init("H.265（省带宽）", value: "h265")
                             ],
-                            selection: $session.selectedCodec
+                            selection: $session.options.selectedCodec
                         )
                     }
                 }
@@ -730,21 +758,21 @@ public struct DashboardView: View {
                         flatSwitchRow(
                             title: "低延迟音频转发",
                             description: "将手机媒体与游戏音频通过 Mac 播放",
-                            isOn: $session.isAudioEnabled
+                            isOn: $session.options.isAudioEnabled
                         )
 
                         flatDivider
 
                         flatAudioVolumeRow
-                            .disabled(!session.isAudioEnabled)
-                            .opacity(session.isAudioEnabled ? 1.0 : 0.45)
+                            .disabled(!session.options.isAudioEnabled)
+                            .opacity(session.options.isAudioEnabled ? 1.0 : 0.45)
 
                         flatDivider
 
                         flatSwitchRow(
                             title: "投屏窗口置顶显示",
                             description: "让投屏画面悬浮在其他应用窗口上方",
-                            isOn: $session.alwaysOnTop
+                            isOn: $session.options.alwaysOnTop
                         )
 
                         flatDivider
@@ -752,10 +780,10 @@ public struct DashboardView: View {
                         flatSwitchRow(
                             title: "启动后自动熄灭手机屏幕",
                             description: "降低手机发热并保持电脑端触控渲染",
-                            isOn: $session.screenOffOnStart
+                            isOn: $session.options.screenOffOnStart
                         )
-                        .disabled(session.readOnlyMode)
-                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                        .disabled(session.options.readOnlyMode)
+                        .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -768,8 +796,8 @@ public struct DashboardView: View {
     // MARK: - KeyMap Card (Lightweight Subtitle Row) & Footnote
 
     private var keyMapCard: some View {
-        let selectedPreset = keyMap.selectedPreset
-        let isDimmed = session.readOnlyMode || !keyMap.isEnabled
+        let selectedPreset = keyMap.preset(for: session.options.presetID)
+        let isDimmed = session.options.readOnlyMode || !session.options.keyMapEnabled
 
         return MCCard(padding: 12) {
             VStack(alignment: .leading, spacing: 7) {
@@ -780,13 +808,13 @@ public struct DashboardView: View {
                             .foregroundColor(MCTheme.textPrimary)
                             .fixedSize()
 
-                        Toggle("", isOn: $keyMap.isEnabled)
+                        Toggle("", isOn: $session.options.keyMapEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
-                            .disabled(session.readOnlyMode)
+                            .disabled(session.options.readOnlyMode)
 
-                        if session.readOnlyMode {
+                        if session.options.readOnlyMode {
                             MCPillBadge("只读已暂停", tone: .warning)
                                 .fixedSize()
                         }
@@ -794,14 +822,21 @@ public struct DashboardView: View {
                         KeyMapSelectorTriggerButton(
                             preset: selectedPreset,
                             totalCount: keyMap.availablePresets.count,
-                            isMappingEnabled: keyMap.isEnabled
+                            isMappingEnabled: session.options.keyMapEnabled
                         ) {
                             showingKeyMapPopover.toggle()
                         }
-                        .disabled(session.readOnlyMode)
+                        .disabled(session.options.readOnlyMode)
                         .popover(isPresented: $showingKeyMapPopover, arrowEdge: .top) {
                             KeyMapPickerPopoverView(
                                 keyMap: keyMap,
+                                selectedID: selectedPreset?.id,
+                                select: { id in
+                                    var next = session.options
+                                    next.presetID = id
+                                    next.keyMapEnabled = true
+                                    session.options = next
+                                },
                                 onOpenDirectory: openCustomKeyMapDirectory
                             )
                         }
@@ -839,7 +874,7 @@ public struct DashboardView: View {
 
                     Spacer(minLength: 8)
 
-                    if let preset = selectedPreset, !session.readOnlyMode {
+                    if let preset = selectedPreset, !session.options.readOnlyMode {
                         Text(preset.fileName)
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(MCTheme.textTertiary.opacity(0.8))
@@ -851,25 +886,19 @@ public struct DashboardView: View {
             }
         }
         .onChange(of: keyMap.revision) { _ in
-            session.updateActiveKeyMapProfile()
-        }
-        .onChange(of: keyMap.selectedPresetId) { _ in
-            session.updateActiveKeyMapProfile()
-        }
-        .onChange(of: keyMap.isEnabled) { _ in
-            session.updateActiveKeyMapProfile()
+            session.selectedSession?.updateKeyMapProfile()
         }
     }
 
     private func keyMapMetaHintText(selectedPreset: KeyMapPreset?) -> String {
-        if session.readOnlyMode {
+        if session.options.readOnlyMode {
             return "只读保护中，已禁用键鼠回传"
         }
         if let error = keyMap.loadErrors.first { return "映射加载失败 · \(error)" }
         guard let preset = selectedPreset else {
             return "请在目录中添加或刷新 JSON 映射方案"
         }
-        if !keyMap.isEnabled {
+        if !session.options.keyMapEnabled {
             return "开关开启后自动恢复「\(preset.shortTitle)」"
         }
         let switchPart = preset.switchKeyLabel.map { " · \($0) 锁视角" } ?? ""
@@ -877,10 +906,13 @@ public struct DashboardView: View {
     }
 
     private var footnoteCapabilityStatus: String {
-        if session.readOnlyMode {
+        if session.options.readOnlyMode {
             return "只读投屏已开启 · 键鼠、输入法与剪贴板回传已暂停"
         }
-        return "原生输入法直通 · 双向剪贴板 \(session.clipboardSyncEnabled ? "已开启" : "已暂停")"
+        if session.sessions.count > 1 && session.options.clipboardSyncEnabled {
+            return "仅当前投屏窗口同步剪贴板 · ⌘V 粘贴到此设备"
+        }
+        return "原生输入法直通 · 双向剪贴板 \(session.options.clipboardSyncEnabled ? "已开启" : "已暂停")"
     }
 
     private var workspaceFootnote: some View {
@@ -914,7 +946,7 @@ public struct DashboardView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("进阶偏好设置")
+                    Text(session.selectedDevice.map { "本设备 · \($0.mirrorTitle)" } ?? "默认设置")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(MCTheme.textPrimary)
                     Text("所有改动自动持久化 · 标注项支持实时生效")
@@ -954,26 +986,26 @@ public struct DashboardView: View {
                         labeledSegment("音频来源") {
                             MCSegmentedControl(
                                 options: MirrorAudioSource.allCases.map { .init($0.title, value: $0) },
-                                selection: $session.audioSource
+                                selection: $session.options.audioSource
                             )
                         }
-                        .disabled(!session.isAudioEnabled)
-                        .opacity(session.isAudioEnabled ? 1.0 : 0.45)
+                        .disabled(!session.options.isAudioEnabled)
+                        .opacity(session.options.isAudioEnabled ? 1.0 : 0.45)
 
                         flatInsetGroup {
                             flatSwitchRow(
                                 title: "手机端保留发声",
                                 description: "Android 13+ 转发音频时保留手机扬声器同时播放",
-                                isOn: $session.audioDuplicate
+                                isOn: $session.options.audioDuplicate
                             )
-                            .disabled(!session.isAudioEnabled || session.audioSource == .mic)
-                            .opacity((!session.isAudioEnabled || session.audioSource == .mic) ? 0.45 : 1.0)
+                            .disabled(!session.options.isAudioEnabled || session.options.audioSource == .mic)
+                            .opacity((!session.options.isAudioEnabled || session.options.audioSource == .mic) ? 0.45 : 1.0)
                         }
 
                         labeledSegment("采集方向锁定") {
                             MCSegmentedControl(
                                 options: MirrorCaptureOrientation.allCases.map { .init($0.title, value: $0) },
-                                selection: $session.captureOrientation
+                                selection: $session.options.captureOrientation
                             )
                         }
                     }
@@ -983,30 +1015,30 @@ public struct DashboardView: View {
                             flatSwitchRow(
                                 title: "保持手机屏幕常亮",
                                 description: "投屏期间阻止设备自动休眠锁屏，避免中断操作",
-                                isOn: $session.stayAwake
+                                isOn: $session.options.stayAwake
                             )
-                            .disabled(session.readOnlyMode)
-                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                            .disabled(session.options.readOnlyMode)
+                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
 
                             flatDivider
 
                             flatSwitchRow(
                                 title: "关闭投屏时自动息屏",
                                 description: "结束投屏或关闭窗口时自动熄灭手机屏幕",
-                                isOn: $session.powerOffOnClose
+                                isOn: $session.options.powerOffOnClose
                             )
-                            .disabled(session.readOnlyMode)
-                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                            .disabled(session.options.readOnlyMode)
+                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
 
                             flatDivider
 
                             flatSwitchRow(
                                 title: "显示触控点",
                                 description: "在手机画面上显示触控白点，便于演示或键位调试",
-                                isOn: $session.showTouches
+                                isOn: $session.options.showTouches
                             )
-                            .disabled(session.readOnlyMode)
-                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                            .disabled(session.options.readOnlyMode)
+                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
                         }
                     }
 
@@ -1015,41 +1047,41 @@ public struct DashboardView: View {
                             flatSwitchRow(
                                 title: "只读投屏模式",
                                 description: "仅观看画面，禁止控制、同步和窗口拖放（重新投屏生效）",
-                                isOn: privacySetting($session.readOnlyMode)
+                                isOn: privacySetting($session.options.readOnlyMode)
                             )
 
                             flatDivider
 
                             flatSwitchRow(
                                 title: "双向剪贴板自动同步",
-                                description: "同时控制 Mac 和手机端的自动同步（重新投屏生效）",
-                                isOn: privacySetting($session.clipboardSyncEnabled)
+                                description: "多窗时只同步当前投屏窗口，重新投屏后生效",
+                                isOn: privacySetting($session.options.clipboardSyncEnabled)
                             )
-                            .disabled(session.readOnlyMode)
-                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                            .disabled(session.options.readOnlyMode)
+                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
 
                             flatDivider
 
                             flatSwitchRow(
                                 title: "反转滚轮方向",
                                 description: "切换投屏窗口内的垂直滚轮滚动方向（实时生效）",
-                                isOn: $session.invertScroll
+                                isOn: $session.options.invertScroll
                             )
-                            .disabled(session.readOnlyMode)
-                            .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                            .disabled(session.options.readOnlyMode)
+                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
                         }
 
                         labeledSegment("鼠标右键行为（实时生效）") {
                             MCSegmentedControl(
                                 options: MirrorRightClickAction.allCases.map { .init($0.title, value: $0) },
-                                selection: $session.rightClickAction
+                                selection: $session.options.rightClickAction
                             )
                         }
-                        .disabled(session.readOnlyMode)
-                        .opacity(session.readOnlyMode ? 0.45 : 1.0)
+                        .disabled(session.options.readOnlyMode)
+                        .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
                     }
 
-                    drawerGroup(title: "截图输出") {
+                    drawerGroup(title: "截图输出（所有设备共用）") {
                         flatInsetGroup {
                             flatSwitchRow(
                                 title: "截图仅复制到剪贴板",
@@ -1132,6 +1164,8 @@ public struct DashboardView: View {
                             shortcutRow("收起 / 唤出侧边工具栏", keys: ["Cmd", "T"])
                             flatDivider
                             shortcutRow("键鼠视角锁定 / 释放", keys: ["~"])
+                            flatDivider
+                            shortcutRow("粘贴到当前设备", keys: ["Cmd", "V"])
                         }
                     }
                 }
@@ -1237,18 +1271,18 @@ public struct DashboardView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(MCTheme.textPrimary)
                 Spacer()
-                Text("\(Int(round(session.audioVolume * 100)))%")
+                Text("\(Int(round(session.options.audioVolume * 100)))%")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundColor(MCTheme.textSecondary)
                     .monospacedDigit()
             }
 
             HStack(spacing: 8) {
-                Image(systemName: session.audioVolume <= 0.001 ? "speaker.slash" : "speaker.wave.2")
+                Image(systemName: session.options.audioVolume <= 0.001 ? "speaker.slash" : "speaker.wave.2")
                     .font(.system(size: 11.5))
                     .foregroundColor(MCTheme.textSecondary)
                     .frame(width: 14)
-                Slider(value: $session.audioVolume, in: 0...1)
+                Slider(value: $session.options.audioVolume, in: 0...1)
                     .controlSize(.small)
             }
         }
@@ -1315,9 +1349,15 @@ public struct DashboardView: View {
         HStack(spacing: 12) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(session.isStreaming ? MCTheme.success : MCTheme.textTertiary)
+                    .fill(session.selectedSession?.isStreaming == true ? MCTheme.success : MCTheme.textTertiary)
                     .frame(width: 7, height: 7)
-                Text(session.statusMessage)
+                Group {
+                    if let mirror = session.selectedSession {
+                        MirrorStatusText(mirror: mirror)
+                    } else {
+                        Text(session.statusMessage)
+                    }
+                }
                     .font(.system(size: 11))
                     .foregroundColor(MCTheme.textSecondary)
                     .lineLimit(1)
@@ -1325,7 +1365,7 @@ public struct DashboardView: View {
 
             Spacer()
 
-            Text("已接入 \(session.devices.count) 台 · 附近无线 \(session.discoveredWirelessDevices.count) 台")
+            Text("投屏中 \(session.sessions.values.filter(\.isStreaming).count) 台 · 已接入 \(session.devices.count) 台 · 附近无线 \(session.discoveredWirelessDevices.count) 台")
                 .font(.system(size: 11))
                 .monospacedDigit()
                 .foregroundColor(MCTheme.textTertiary)
@@ -1348,7 +1388,7 @@ public struct DashboardView: View {
         }
     }
 
-    private func formatDuration(_ totalSeconds: Int) -> String {
+    private static func formatDuration(_ totalSeconds: Int) -> String {
         let clamped = max(0, totalSeconds)
         let hours = clamped / 3600
         let minutes = (clamped % 3600) / 60
@@ -1383,13 +1423,24 @@ public struct DashboardView: View {
 
 // MARK: - Sidebar Views
 
+private struct MirrorStatusText: View {
+    @ObservedObject var mirror: MirrorSession
+    var body: some View {
+        Text(mirror.phase == .stopping ? "正在停止投屏…" : mirror.statusMessage)
+    }
+}
+
 private struct DeviceSidebarRow: View {
     let device: ADBDevice
+    let phase: MirrorSession.Phase?
+    let failure: String?
     let isSelected: Bool
     let onSelect: () -> Void
     @State private var isHovered = false
 
     private var badgeTitle: String {
+        if let phase { return phase.rawValue }
+        if failure != nil { return "失败" }
         switch device.state {
         case .device: return device.isWifi ? "Wi-Fi" : "USB"
         case .unauthorized: return "未授权"
@@ -1427,7 +1478,7 @@ private struct DeviceSidebarRow: View {
 
                 Text(badgeTitle)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(device.state == .device ? MCTheme.textSecondary : MCTheme.warning)
+                    .foregroundColor(phase == .streaming ? MCTheme.success : device.state == .device && failure == nil ? MCTheme.textSecondary : MCTheme.warning)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
@@ -1448,6 +1499,7 @@ private struct DeviceSidebarRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(failure ?? "\(device.mirrorTitle) · \(device.serial)")
         .onHover { hovering in
             isHovered = hovering
         }

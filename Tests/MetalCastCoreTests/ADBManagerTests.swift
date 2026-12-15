@@ -130,6 +130,38 @@ struct ADBManagerTests {
         #expect(ok)
     }
 
+    @Test("Mirror operations keep the original transport for every command including cleanup")
+    func boundMirrorCommands() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("commands")
+        let exe = try makeMockExecutable(in: dir, scriptBody: """
+        shift 2
+        echo "$*" >> "\(log.path)"
+        echo Success
+        """)
+        let manager = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
+        let device = ADBDevice(serial: "SERIAL", state: .device, transportId: "42")
+        let id = UUID()
+        let remote = ADBManager.mirrorServerPath(id: id)
+        let server = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/scrcpy-server")
+        try await manager.pushServer(serial: device.serial, transportId: "42", localPath: server.path, remotePath: remote)
+        try await manager.reverse(serial: device.serial, transportId: "42", remoteSocket: "scrcpy_1234", localPort: 32000)
+        let args = ADBManager.buildServerArgs(serial: device.serial, transportId: "42", serverRemotePath: remote, powerOn: false)
+        #expect(args.starts(with: ["-t", "42", "shell", "CLASSPATH=" + remote]))
+        #expect(args.contains("power_on=false"))
+        try await manager.installApk(serial: device.serial, transportId: "42", apkPath: "app.apk")
+        try await manager.setLockedDeviceRotation(serial: device.serial, transportId: "42", rotation: 1)
+        try await manager.removeReverse(serial: device.serial, transportId: "42", remoteSocket: "scrcpy_1234")
+        try await manager.removeMirrorServer(from: device, id: id)
+        let commands = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        #expect(commands.count == 6)
+        #expect(commands.allSatisfy { $0.hasPrefix("-t 42 ") })
+        #expect(commands.contains("-t 42 reverse --remove localabstract:scrcpy_1234"))
+        #expect(commands.last == "-t 42 shell rm -f \(remote)")
+    }
+
     @Test("buildServerArgs emits expected defaults and optional flags")
     func buildServerArgsFlags() {
         let defaultArgs = ADBManager.buildServerArgs(serial: "ABC123")

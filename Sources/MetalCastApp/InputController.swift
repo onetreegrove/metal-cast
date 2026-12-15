@@ -89,7 +89,13 @@ public final class InputController: ScriptSink, @unchecked Sendable {
 
     // POINTER_ID_GENERIC_FINGER = -2 in scrcpy
     private let genericFingerId: UInt64 = 0xFFFFFFFFFFFFFFFE
-    private var isPrimaryTouchDown = false
+    private var lastTouch: ControlMessage.Point?
+
+    func releaseManualTouch() {
+        guard let point = lastTouch else { return }
+        lastTouch = nil
+        send(.injectTouch(action: .up, pointerId: genericFingerId, position: point, resolution: resolutionSize), source: .user)
+    }
 
     private var resolutionSize: ControlMessage.Size {
         let snapshot = deviceSize
@@ -100,20 +106,20 @@ public final class InputController: ScriptSink, @unchecked Sendable {
 
     public func handleMouseDown(at point: CGPoint, in viewSize: CGSize) {
         guard let androidPoint = mapPoint(point, in: viewSize, clamped: false) else { return }
-        isPrimaryTouchDown = true
+        lastTouch = androidPoint
         send(.injectTouch(action: .down, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
     }
 
     public func handleMouseDragged(to point: CGPoint, in viewSize: CGSize) {
-        guard isPrimaryTouchDown, let androidPoint = mapPoint(point, in: viewSize, clamped: true) else { return }
+        guard lastTouch != nil, let androidPoint = mapPoint(point, in: viewSize, clamped: true) else { return }
+        lastTouch = androidPoint
         send(.injectTouch(action: .move, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
     }
 
     public func handleMouseUp(at point: CGPoint, in viewSize: CGSize) {
-        guard isPrimaryTouchDown else { return }
-        isPrimaryTouchDown = false
-        let androidPoint = mapPoint(point, in: viewSize, clamped: true) ?? ControlMessage.Point(x: 0, y: 0)
-        send(.injectTouch(action: .up, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
+        guard lastTouch != nil else { return }
+        lastTouch = mapPoint(point, in: viewSize, clamped: true) ?? lastTouch
+        releaseManualTouch()
     }
 
     public func handleScroll(

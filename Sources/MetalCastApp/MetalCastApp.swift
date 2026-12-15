@@ -49,17 +49,10 @@ private struct MenuBarMenuView: View {
     let onOpenDashboard: () -> Void
 
     var body: some View {
-        if session.isRunning {
-            Text("\(session.isStreaming ? "投屏中" : "连接中") · \(session.mirroringDeviceDisplayName ?? "设备")")
-            Button("显示投屏窗口") {
-                session.focusMirrorWindow()
-            }.disabled(!session.isStreaming)
-            if session.autoClickActive { Button("停止连点或录制") { session.stopAutoClick() } }
-            Button("停止投屏") {
-                session.stopMirroring()
-            }
-            Divider()
+        ForEach(session.orderedSessions) { mirror in
+            MirrorMenu(mirror: mirror)
         }
+        if !session.sessions.isEmpty { Divider() }
 
         Button("打开控制中心") {
             onOpenDashboard()
@@ -77,6 +70,21 @@ private struct MenuBarMenuView: View {
         Divider()
         Button("退出 MetalCast") {
             NSApp.terminate(nil)
+        }
+    }
+}
+
+private struct MirrorMenu: View {
+    @ObservedObject var mirror: MirrorSession
+
+    var body: some View {
+        Menu("\(mirror.device.mirrorTitle) · \(mirror.phase.rawValue)") {
+            Button("显示投屏窗口") { mirror.focus() }.disabled(!mirror.isStreaming)
+            if mirror.autoClickActive {
+                Button("停止连点或录制") { mirror.stopAutoClick() }
+            }
+            Button(mirror.phase == .starting ? "取消连接" : "停止投屏") { mirror.stop() }
+                .disabled(mirror.phase == .stopping)
         }
     }
 }
@@ -258,15 +266,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isCompletingTermination else { return .terminateNow }
 
         if !FileManagerWindowCoordinator.shared.hasActiveWork {
-            if SessionManager.shared.isRunning {
+            if !SessionManager.shared.sessions.isEmpty {
                 isCompletingTermination = true
                 Task { @MainActor in
-                    await SessionManager.shared.stopMirroringAndAwaitCleanup(timeout: 2.0)
+                    await SessionManager.shared.stopAllAndAwaitCleanup(timeout: 2.0)
                     NSApp.reply(toApplicationShouldTerminate: true)
                 }
                 return .terminateLater
             }
-            SessionManager.shared.stopMirroring()
             return .terminateNow
         }
 
@@ -289,7 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         isCompletingTermination = true
         Task { @MainActor in
-            await SessionManager.shared.stopMirroringAndAwaitCleanup(timeout: 2.0)
+            await SessionManager.shared.stopAllAndAwaitCleanup(timeout: 2.0)
             await ADBFileService.shared.prepareForAppTermination(timeout: 5.0)
             NSApp.reply(toApplicationShouldTerminate: true)
         }

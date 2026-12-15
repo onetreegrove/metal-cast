@@ -45,30 +45,48 @@ public actor ADBManager {
         return lines.compactMap { ADBDevice.parse(deviceLine: $0) }
     }
 
+    // A serial may survive a reconnect. A bound command must stay on the original transport.
+    private static func target(_ serial: String, _ transportId: String?) -> [String] {
+        if let transportId, !transportId.isEmpty { return ["-t", transportId] }
+        return ["-s", serial]
+    }
+
     /// Reject missing, empty and incomplete packages before touching an existing device service.
-    public func pushServer(serial: String, localPath: String, remotePath: String) async throws {
+    public func pushServer(serial: String, transportId: String? = nil, localPath: String, remotePath: String) async throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: localPath), options: .mappedIfSafe)
         guard data.starts(with: [0x50, 0x4b, 0x03, 0x04]),
               data.range(of: Data("classes.dex".utf8)) != nil,
               data.suffix(65_557).range(of: Data([0x50, 0x4b, 0x05, 0x06])) != nil else {
             throw ADBError.pushFailed("scrcpy-server 资源为空或不完整，请检查安装包")
         }
-        try await push(serial: serial, localPath: localPath, remotePath: remotePath)
+        try await push(serial: serial, transportId: transportId, localPath: localPath, remotePath: remotePath)
     }
 
     /// Pushes a local file to the remote Android device
-    public func push(serial: String, localPath: String, remotePath: String) async throws {
-        let result = try await runner.run(args: ["-s", serial, "push", localPath, remotePath])
+    public func push(serial: String, transportId: String? = nil, localPath: String, remotePath: String) async throws {
+        let result = try await runner.run(args: Self.target(serial, transportId) + ["push", localPath, remotePath])
         guard result.exitCode == 0 else {
             throw ADBError.pushFailed(result.stderr)
         }
     }
 
-    /// Sets up adb reverse tunnel (e.g. localabstract:scrcpy -> tcp:27183)
-    public func reverse(serial: String, remoteSocket: String, localPort: UInt16) async throws {
+    public nonisolated static func mirrorServerPath(id: UUID) -> String {
+        "/data/local/tmp/metalcast-\(id.uuidString).jar"
+    }
+
+    /// scrcpy normally unlinks its classpath on startup. Cover interrupted launches as well.
+    public func removeMirrorServer(from device: ADBDevice, id: UUID) async throws {
         let result = try await runCommand(
-            args: [
-                "-s", serial, "reverse",
+            args: Self.target(device.serial, device.transportId) + ["shell", "rm", "-f", Self.mirrorServerPath(id: id)],
+            timeout: Self.defaultCommandTimeout, timeoutMessage: "清理投屏服务文件超时")
+        guard result.exitCode == 0 else { throw ADBError.commandFailed(result.stderr) }
+    }
+
+    /// Sets up adb reverse tunnel (e.g. localabstract:scrcpy -> tcp:27183)
+    public func reverse(serial: String, transportId: String? = nil, remoteSocket: String, localPort: UInt16) async throws {
+        let result = try await runCommand(
+            args: Self.target(serial, transportId) + [
+                "reverse",
                 "localabstract:\(remoteSocket)",
                 "tcp:\(localPort)"
             ],
@@ -81,15 +99,16 @@ public actor ADBManager {
     }
 
     /// Removes adb reverse tunnel
-    public func removeReverse(serial: String, remoteSocket: String) async throws {
-        _ = try await runCommand(
-            args: [
-                "-s", serial, "reverse", "--remove",
+    public func removeReverse(serial: String, transportId: String? = nil, remoteSocket: String) async throws {
+        let result = try await runCommand(
+            args: Self.target(serial, transportId) + [
+                "reverse", "--remove",
                 "localabstract:\(remoteSocket)"
             ],
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "移除 ADB 反向代理超时"
         )
+        guard result.exitCode == 0 else { throw ADBError.reverseFailed(result.stderr) }
     }
 
     /// Sets up adb forward tunnel
@@ -293,9 +312,9 @@ public actor ADBManager {
     }
 
     /// Enables TCP/IP debugging on a currently connected USB device
-    public func enableTcpip(serial: String, port: Int = 5555) async throws -> Bool {
+    public func enableTcpip(serial: String, transportId: String? = nil, port: Int = 5555) async throws -> Bool {
         let result = try await runCommand(
-            args: ["-s", serial, "tcpip", "\(port)"],
+            args: Self.target(serial, transportId) + ["tcpip", "\(port)"],
             timeout: Self.tcpipCommandTimeout,
             timeoutMessage: "开启设备 tcpip \(port) 超时，请检查 USB 连接与调试授权"
         )
@@ -303,10 +322,10 @@ public actor ADBManager {
     }
 
     /// Retrieves the device's local Wi-Fi IPv4 address
-    public func getDeviceWifiIP(serial: String) async throws -> String? {
+    public func getDeviceWifiIP(serial: String, transportId: String? = nil) async throws -> String? {
         // Try method 1: ip -f inet addr show wlan0
         let res1 = try await runCommand(
-            args: ["-s", serial, "shell", "ip -f inet addr show wlan0"],
+            args: Self.target(serial, transportId) + ["shell", "ip -f inet addr show wlan0"],
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "获取手机 Wi-Fi IP 超时，请检查 USB 连接状态"
         )
@@ -321,7 +340,7 @@ public actor ADBManager {
 
         // Try method 2: getprop dhcp.wlan0.ipaddress
         let res2 = try await runCommand(
-            args: ["-s", serial, "shell", "getprop dhcp.wlan0.ipaddress"],
+            args: Self.target(serial, transportId) + ["shell", "getprop dhcp.wlan0.ipaddress"],
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "获取手机 Wi-Fi IP 超时，请检查 USB 连接状态"
         )
@@ -334,7 +353,7 @@ public actor ADBManager {
 
         // Try method 3: ip route (prefer wlan interfaces over cellular/VPN)
         let res3 = try await runCommand(
-            args: ["-s", serial, "shell", "ip route"],
+            args: Self.target(serial, transportId) + ["shell", "ip route"],
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "获取手机 Wi-Fi IP 超时，请检查 USB 连接状态"
         )
@@ -356,12 +375,12 @@ public actor ADBManager {
     }
 
     /// One-click helper: switches a USB device to Wi-Fi connection seamlessly
-    public func switchToWireless(serial: String, port: Int = 5555) async throws -> String {
-        guard let ip = try await getDeviceWifiIP(serial: serial) else {
+    public func switchToWireless(serial: String, transportId: String? = nil, port: Int = 5555) async throws -> String {
+        guard let ip = try await getDeviceWifiIP(serial: serial, transportId: transportId) else {
             throw NSError(domain: "MetalCast", code: -1, userInfo: [NSLocalizedDescriptionKey: "未能获取手机当前 Wi-Fi IP 地址，请确认手机已连入与 Mac 相同的 Wi-Fi 局域网"])
         }
 
-        let tcpipSuccess = try await enableTcpip(serial: serial, port: port)
+        let tcpipSuccess = try await enableTcpip(serial: serial, transportId: transportId, port: port)
         guard tcpipSuccess else {
             throw NSError(domain: "MetalCast", code: -2, userInfo: [NSLocalizedDescriptionKey: "执行 adb tcpip \(port) 失败，请确保 USB 调试已授权"])
         }
@@ -414,10 +433,10 @@ public actor ADBManager {
     }
 
     /// Disables auto-rotate and locks display rotation (`0` = 0°, `1` = 90°, `2` = 180°, `3` = 270°).
-    public func setLockedDeviceRotation(serial: String, rotation: Int) async throws {
+    public func setLockedDeviceRotation(serial: String, transportId: String? = nil, rotation: Int) async throws {
         let normalized = ((rotation % 4) + 4) % 4
         let wmResult = try await runCommand(
-            args: ["-s", serial, "shell", "wm", "user-rotation", "lock", "\(normalized)"],
+            args: Self.target(serial, transportId) + ["shell", "wm", "user-rotation", "lock", "\(normalized)"],
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "切换手机屏幕方向超时"
         )
@@ -427,8 +446,8 @@ public actor ADBManager {
         }
 
         let fallbackResult = try await runCommand(
-            args: [
-                "-s", serial, "shell",
+            args: Self.target(serial, transportId) + [
+                "shell",
                 "settings put system accelerometer_rotation 0 && settings put system user_rotation \(normalized)"
             ],
             timeout: Self.defaultCommandTimeout,
@@ -441,8 +460,8 @@ public actor ADBManager {
     }
 
     /// Installs an APK silently
-    public func installApk(serial: String, apkPath: String) async throws {
-        let result = try await runner.run(args: ["-s", serial, "install", "-r", apkPath])
+    public func installApk(serial: String, transportId: String? = nil, apkPath: String) async throws {
+        let result = try await runner.run(args: Self.target(serial, transportId) + ["install", "-r", apkPath])
         guard result.exitCode == 0 && result.stdout.contains("Success") else {
             throw ADBError.commandFailed(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
@@ -451,6 +470,7 @@ public actor ADBManager {
     /// Builds the argument vector passed to `adb` for launching `scrcpy-server`.
     public static func buildServerArgs(
         serial: String,
+        transportId: String? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = "4.1",
         maxSize: UInt16 = 0,
@@ -458,6 +478,7 @@ public actor ADBManager {
         maxFps: UInt16 = 120,
         tunnelForward: Bool = false,
         control: Bool = true,
+        powerOn: Bool = true,
         audio: Bool = true,
         audioCodec: String = "raw",
         audioSource: String = "output",
@@ -470,8 +491,8 @@ public actor ADBManager {
         captureOrientation: String? = nil,
         scid: UInt32? = nil
     ) -> [String] {
-        var args = [
-            "-s", serial, "shell",
+        var args = Self.target(serial, transportId) + [
+            "shell",
             "CLASSPATH=\(serverRemotePath)",
             "app_process", "/",
             "com.genymobile.scrcpy.Server",
@@ -493,6 +514,7 @@ public actor ADBManager {
             }
         }
 
+        if !powerOn { args.append("power_on=false") }
         if control {
             args.append("stay_awake=\(stayAwake)")
             if powerOffOnClose {
@@ -531,6 +553,7 @@ public actor ADBManager {
     /// Launches the scrcpy-server on device using app_process
     public func executeServer(
         serial: String,
+        transportId: String? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = "4.1",
         maxSize: UInt16 = 0,
@@ -538,6 +561,7 @@ public actor ADBManager {
         maxFps: UInt16 = 120,
         tunnelForward: Bool = false,
         control: Bool = true,
+        powerOn: Bool = true,
         audio: Bool = true,
         audioCodec: String = "raw",
         audioSource: String = "output",
@@ -552,8 +576,10 @@ public actor ADBManager {
         onExit: (@Sendable (Int32) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) throws -> Process {
+        try Task.checkCancellation()
         let args = Self.buildServerArgs(
             serial: serial,
+            transportId: transportId,
             serverRemotePath: serverRemotePath,
             version: version,
             maxSize: maxSize,
@@ -561,6 +587,7 @@ public actor ADBManager {
             maxFps: maxFps,
             tunnelForward: tunnelForward,
             control: control,
+            powerOn: powerOn,
             audio: audio,
             audioCodec: audioCodec,
             audioSource: audioSource,

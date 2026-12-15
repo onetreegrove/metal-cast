@@ -8,7 +8,13 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     public let gameInputController = GameInputController()
     public let hudView = GameKeyMapHUDView()
 
-    public var serial: String = ""
+    weak var mirror: MirrorSession?
+
+    func endManualInput() {
+        inputController.releaseManualTouch()
+        markedTextStorage = ""
+        inputContext?.discardMarkedText()
+    }
     public var isReadOnly: Bool = false
     public var rightClickAction: MirrorRightClickAction = .back
     private var markedTextStorage: String = ""
@@ -374,7 +380,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     // MARK: - Drag and Drop (File push & APK silent install)
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !isReadOnly, !serial.isEmpty else { return [] }
+        guard !isReadOnly, mirror?.canControl == true else { return [] }
         let pboard = sender.draggingPasteboard
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         if pboard.canReadObject(forClasses: [NSURL.self], options: options) {
@@ -389,33 +395,24 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return false
         }
         let items = rawItems.filter(\.isFileURL)
-        guard !isReadOnly, !items.isEmpty, !serial.isEmpty else {
-            return false
-        }
-
-        let session = SessionManager.shared
-        let matches = session.devices.filter { $0.serial == serial && $0.state == .device }
-        guard session.isStreaming, matches.count == 1, let device = matches.first else {
-            showFeedback("请等待设备就绪后再拖放")
-            return false
-        }
+        guard !isReadOnly, !items.isEmpty, let mirror, mirror.canControl else { return false }
+        let device = mirror.device
         let files = items.filter { $0.pathExtension.lowercased() != "apk" }
         let packages = items.filter { $0.pathExtension.lowercased() == "apk" }
         if !files.isEmpty && device.transportId == nil {
             showFeedback("设备缺少 transport_id，无法安全上传")
             return false
         }
-        let canContinue = { [weak self] in
-            guard let self, !self.isReadOnly, self.serial == device.serial else { return false }
-            return session.isStreaming && session.mirroringSerial == device.serial &&
-                session.devices.contains { $0.id == device.id && $0.state == .device }
+        let canContinue = { [weak self, weak mirror] in
+            guard let self, let mirror else { return false }
+            return !self.isReadOnly && self.mirror === mirror && mirror.canControl
         }
         Task { @MainActor [weak self] in
             for package in packages {
                 guard canContinue() else { return }
                 self?.showFeedback("正在安装 \(package.lastPathComponent)")
                 do {
-                    try await ADBManager.shared.installApk(serial: device.serial, apkPath: package.path)
+                    try await ADBManager.shared.installApk(serial: device.serial, transportId: device.transportId, apkPath: package.path)
                     self?.showFeedback("已安装 \(package.lastPathComponent)")
                 } catch {
                     self?.showFeedback("安装失败 · \(error.localizedDescription)")

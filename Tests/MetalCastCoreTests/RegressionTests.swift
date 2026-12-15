@@ -56,6 +56,53 @@ struct RegressionTests {
         } catch ADBFileError.operationUnconfirmed { }
     }
 
+    @Test("A second window cannot overwrite a changed or deleted script")
+    func staleScriptDraft() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ScriptStore(directory: dir)
+        let original = AutoScriptDocument(name: "first", task: ClickTask(steps: [.key(code: 4)]))
+        try store.save(original)
+        try store.verifyUnchanged(original)
+        var changed = original
+        changed.name = "edited"
+        try store.save(changed)
+        #expect(throws: ScriptError.self) { try store.verifyUnchanged(original) }
+        try store.remove(original.id)
+        #expect(throws: ScriptError.self) { try store.verifyUnchanged(changed) }
+    }
+
+    @Test("Concurrent mirrors use independent loopback ports, streams and control channels")
+    func independentConnections() async throws {
+        let a = ScrcpyConnection(port: 0, audioEnabled: false)
+        let b = ScrcpyConnection(port: 0, audioEnabled: true)
+        defer { a.stop(); b.stop() }
+        async let first = a.startListening(deferChannelTimeout: true)
+        async let second = b.startListening()
+        let (portA, portB) = try await (first, second)
+        try #require(portA != 0 && portB != 0 && portA != portB)
+        a.armChannelTimeout()
+        let sockets = try [portA, portB, portB, portA, portB].map {
+            ADBSocketConnection(endpoint: try ADBServerEndpoint(host: "127.0.0.1", port: $0))
+        }
+        defer { sockets.forEach { $0.close() } }
+        for socket in sockets { try await socket.connect(timeout: 2) }
+        for _ in 0..<100 {
+            if a.playbackControl.ready && b.playbackControl.ready { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try #require(a.playbackControl.ready && b.playbackControl.ready)
+        let back = ControlMessage.injectKeycode(action: .down, keycode: 4)
+        let home = ControlMessage.injectKeycode(action: .down, keycode: 3)
+        a.sendControlMessage(back)
+        b.sendControlMessage(home)
+        #expect(try await sockets[3].readExact(back.serialize().count, timeout: 2) == back.serialize())
+        #expect(try await sockets[4].readExact(home.serialize().count, timeout: 2) == home.serialize())
+        a.stop()
+        b.sendControlMessage(back)
+        #expect(try await sockets[4].readExact(back.serialize().count, timeout: 2) == back.serialize())
+    }
+
     @Test("Local listener keeps video and control working when the device refuses audio")
     func audioFallback() async throws {
         let port = UInt16.random(in: 32000...48000)

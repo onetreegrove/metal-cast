@@ -12,6 +12,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         static let toolbarHidden = "MetalCast.MirrorWindow.ToolbarHidden"
     }
 
+    private weak var mirror: MirrorSession?
     public let serial: String
     public let deviceName: String
     public let isReadOnly: Bool
@@ -85,20 +86,23 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         self.initialHeight = CGFloat(height)
 
         let defaults = UserDefaults.standard
-        let initialToolbarPosition: DockToolbarPosition = (defaults.string(forKey: PrefKey.toolbarPosition) == "bottom") ? .bottom : .right
-        let initialToolbarHidden = defaults.bool(forKey: PrefKey.toolbarHidden)
+        func stored(_ key: String) -> Any? {
+            defaults.object(forKey: key + "." + serial) ?? defaults.object(forKey: key)
+        }
+        let initialToolbarPosition: DockToolbarPosition = (stored(PrefKey.toolbarPosition) as? String == "bottom") ? .bottom : .right
+        let initialToolbarHidden = stored(PrefKey.toolbarHidden) as? Bool ?? false
         self.toolbarPosition = initialToolbarPosition
         self.isToolbarHidden = initialToolbarHidden
 
         let extraW: CGFloat = (initialToolbarPosition == .right && !initialToolbarHidden) ? rightToolbarWidth : 0
         let extraH: CGFloat = (initialToolbarPosition == .bottom && !initialToolbarHidden) ? bottomToolbarHeight : 0
-
-        let rawVideoHeight: CGFloat = defaults.object(forKey: PrefKey.videoHeight) != nil
-            ? CGFloat(defaults.double(forKey: PrefKey.videoHeight))
-            : 780
-        let savedOrigin: NSPoint? = (defaults.object(forKey: PrefKey.originX) != nil && defaults.object(forKey: PrefKey.originY) != nil)
-            ? NSPoint(x: defaults.double(forKey: PrefKey.originX), y: defaults.double(forKey: PrefKey.originY))
-            : nil
+        let rawVideoHeight = CGFloat(stored(PrefKey.videoHeight) as? Double ?? 780)
+        let savedOrigin: NSPoint?
+        if let x = stored(PrefKey.originX) as? Double, let y = stored(PrefKey.originY) as? Double {
+            savedOrigin = NSPoint(x: x, y: y)
+        } else {
+            savedOrigin = nil
+        }
 
         let candidateScreen: NSScreen? = {
             if let savedOrigin,
@@ -189,8 +193,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
         // 1. Mirror MTKView - Pure Phone Video Surface
         mtkView = MirrorMTKView(frame: .zero)
-        mtkView.serial = self.serial
         mtkView.isReadOnly = self.isReadOnly
+        window.initialFirstResponder = mtkView
         mtkView.inputController.deviceSize = CGSize(width: initialWidth, height: initialHeight)
         mtkView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(mtkView)
@@ -210,7 +214,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(toolbarView)
 
-        windowControls = MirrorWindowControls(window: window, title: deviceName) { [weak self] in
+        windowControls = MirrorWindowControls(window: window, title: deviceName, deviceKey: serial) { [weak self] in
             guard let self else { return false }
             let game = self.mtkView.gameInputController
             return game.isGameModeActive && !game.isCursorTemporarilyReleased
@@ -231,12 +235,6 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
         mtkView.gameInputController.onPointerLockStateChanged = { [weak self] _ in
             self?.windowControls?.refreshState()
-        }
-
-        // 3. Configure Active Game KeyMap Profile
-        if !isReadOnly, let activeProf = KeyMapManager.shared.activeProfile, let preset = KeyMapManager.shared.activePreset {
-            mtkView.gameInputController.setProfile(activeProf, name: preset.displayName)
-            print("🎮 [MirrorWindow] 已挂载按键映射预设: \(preset.displayName)")
         }
 
         applyLayoutConstraints()
@@ -312,6 +310,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                     }
                 }
                 switch event.charactersIgnoringModifiers?.lowercased() {
+                case "v":
+                    guard !self.isReadOnly, window.firstResponder === self.mtkView,
+                          let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return event }
+                    self.mtkView.inputController.sendUnicodeText(text)
+                    return nil
                 case "b":
                     guard !self.isReadOnly else { return event }
                     self.toolbarDidClickBack()
@@ -404,6 +407,35 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         saveWindowGeometry()
     }
 
+    func bind(to session: MirrorSession) {
+        mirror = session
+        mtkView.mirror = session
+        toolbarView.setAudioMuted(session.initiallyMuted)
+        windowControls.toolTip = "\(deviceName) · \(serial)"
+    }
+
+    func avoidOverlap(with frames: [CGRect]) {
+        guard let window, let screen = window.screen ?? NSScreen.main, !frames.isEmpty else { return }
+        let bounds = screen.visibleFrame
+        let frame = window.frame
+        func overlaps(_ candidate: CGRect) -> Bool {
+            frames.contains { abs($0.minX - candidate.minX) < 24 && abs($0.maxY - candidate.maxY) < 24 }
+        }
+        guard overlaps(frame) else { return }
+        var offsets: [CGFloat] = [frame.width + 12, -frame.width - 12]
+        for index in 1...frames.count {
+            let step = CGFloat(index * 32)
+            offsets.append(contentsOf: [step, -step])
+        }
+        for dx in offsets {
+            let candidate = frame.offsetBy(dx: dx, dy: 0)
+            if bounds.contains(candidate), !overlaps(candidate) {
+                window.setFrameOrigin(candidate.origin)
+                return
+            }
+        }
+    }
+
     public func attachConnection(_ connection: ScrcpyConnection) {
         guard !isReadOnly else { return }
         mtkView.inputController.setConnection(connection)
@@ -454,8 +486,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         guard width > 0, height > 0 else { return }
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self, !self.isTornDown else { return }
             if (self.initialWidth > self.initialHeight) != (width > height) {
+                self.mtkView.endManualInput()
                 self.autoClick?.directionWillChange(to: .init(width: UInt16(clamping: width), height: UInt16(clamping: height)))
                 self.lastRequestedRotation = nil
             }
@@ -617,7 +650,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         endAutoClickSession(); autoPanel?.close(); autoPanel = nil
         onClose = nil
         mtkView?.isReadOnly = true
-        mtkView?.serial = ""
+        mtkView?.endManualInput()
+        mtkView?.mirror = nil
+        mirror = nil
         mtkView?.isPaused = true
         mtkView?.delegate = nil
         mtkView?.gameInputController.deactivateGameMode()
@@ -645,10 +680,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func windowDidBecomeKey(_ notification: Notification) {
         windowControls?.setWindowActive(true)
+        mirror?.focusChanged(isKey: true)
     }
 
     public func windowDidResignKey(_ notification: Notification) {
         windowControls?.setWindowActive(false)
+        mirror?.focusChanged(isKey: false)
+        mtkView.endManualInput()
         if mtkView.gameInputController.isGameModeActive {
             mtkView.gameInputController.deactivateGameMode()
             toolbarView.setGameModeActive(false)
@@ -656,6 +694,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidMiniaturize(_ notification: Notification) {
+        mirror?.focusChanged(isKey: false)
+        mtkView.endManualInput()
         if mtkView.gameInputController.isGameModeActive {
             mtkView.gameInputController.deactivateGameMode()
             toolbarView.setGameModeActive(false)
@@ -745,21 +785,21 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private func saveWindowGeometry() {
         let defaults = UserDefaults.standard
-        defaults.set(toolbarPosition == .bottom ? "bottom" : "right", forKey: PrefKey.toolbarPosition)
-        defaults.set(isToolbarHidden, forKey: PrefKey.toolbarHidden)
+        defaults.set(toolbarPosition == .bottom ? "bottom" : "right", forKey: PrefKey.toolbarPosition + "." + serial)
+        defaults.set(isToolbarHidden, forKey: PrefKey.toolbarHidden + "." + serial)
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
         let maxVideoH: CGFloat = ((window.screen ?? NSScreen.main)?.visibleFrame.height).map { max(240, floor($0) - extraH) } ?? .greatestFiniteMagnitude
         let videoHeight = min(max(240, currentVideoHeight(windowHeight: window.frame.height)), maxVideoH)
-        defaults.set(Double(window.frame.origin.x), forKey: PrefKey.originX)
-        defaults.set(Double(window.frame.origin.y), forKey: PrefKey.originY)
-        defaults.set(Double(videoHeight), forKey: PrefKey.videoHeight)
+        defaults.set(Double(window.frame.origin.x), forKey: PrefKey.originX + "." + serial)
+        defaults.set(Double(window.frame.origin.y), forKey: PrefKey.originY + "." + serial)
+        defaults.set(Double(videoHeight), forKey: PrefKey.videoHeight + "." + serial)
     }
 
     // MARK: - DockToolbarDelegate
 
     public func toolbarDidToggleGameKeyMap() {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, window?.isKeyWindow == true else { return }
         mtkView.gameInputController.toggleGameMode()
         toolbarView.setGameModeActive(mtkView.gameInputController.isGameModeActive)
     }
@@ -787,7 +827,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func toolbarDidClickRotate() {
         guard !isReadOnly, !isRotatingDevice else { return }
-        let targetSerial = serial
+        guard let mirror, mirror.canControl else { return }
+        let target = mirror.device
         let targetRotation = ADBManager.nextLockedRotation(
             isCurrentlyLandscape: initialWidth > initialHeight,
             lastRequestedRotation: lastRequestedRotation
@@ -797,11 +838,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
         Task { @MainActor [weak self] in
             defer { self?.isRotatingDevice = false }
+            guard mirror.canControl else { return }
             do {
-                try await ADBManager.shared.setLockedDeviceRotation(serial: targetSerial, rotation: targetRotation)
+                try await ADBManager.shared.setLockedDeviceRotation(serial: target.serial, transportId: target.transportId, rotation: targetRotation)
             } catch {
                 print("⚠️ [Rotate] 锁定旋转失败，回退 scrcpy 控制消息: \(error.localizedDescription)")
-                self?.mtkView.inputController.rotateDevice()
+                if mirror.canControl { self?.mtkView.inputController.rotateDevice() }
             }
         }
     }
@@ -813,7 +855,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func toolbarDidToggleAudioMute(_ isMuted: Bool) {
         print("🔇 [AudioMute] 音频静音状态切换: \(isMuted ? "静音" : "开启声音")")
-        SessionManager.shared.setAudioMuted(isMuted)
+        mirror?.setAudioMuted(isMuted)
     }
 
     public func toolbarDidClickVolumeUp() {

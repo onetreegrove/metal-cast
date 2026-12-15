@@ -42,26 +42,23 @@ public final class ScrcpyConnection: @unchecked Sendable {
     }
 
     /// Starts listening for incoming connections from scrcpy-server and awaits listener readiness.
-    public func startListening() async throws {
+    @discardableResult
+    public func startListening(deferChannelTimeout: Bool = false) async throws -> UInt16 {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: tcp)
-        parameters.allowLocalEndpointReuse = true
-
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            throw NSError(domain: "MetalCast", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid port \(port)"])
-        }
+        // Keep the OS-assigned port bound until all channels have connected.
+        let nwPort = port == 0 ? .any : NWEndpoint.Port(rawValue: port)!
 
         // adb reverse connects locally. Never expose the ordered channels on LAN interfaces.
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
         let newListener = try NWListener(using: parameters)
-        self.listener = newListener
 
         newListener.newConnectionHandler = { [weak self] connection in
             self?.handleIncomingConnection(connection)
         }
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
             final class ListenerResumeBox: @unchecked Sendable {
                 private let lock = NSLock()
                 private var didResume = false
@@ -75,27 +72,24 @@ public final class ScrcpyConnection: @unchecked Sendable {
             }
             let resumeBox = ListenerResumeBox()
 
-            @Sendable func finish(_ result: Result<Void, Error>) {
+            @Sendable func finish(_ result: Result<UInt16, Error>) {
                 guard resumeBox.claim() else { return }
                 continuation.resume(with: result)
             }
 
-            newListener.stateUpdateHandler = { [weak self] state in
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
                 guard let self = self else {
                     finish(.failure(CancellationError()))
                     return
                 }
                 switch state {
                 case .ready:
-                    print("[ScrcpyConnection] 正在端口 \(nwPort) 监听连接 (Audio: \(self.audioEnabled ? "开启" : "关闭"))")
-                    let timeout = DispatchWorkItem { [weak self] in
-                        guard let self, self.incomingConnections.count < self.expectedConnections else { return }
-                        self.handleDisconnect()
-                        self.stop()
+                    guard let bound = newListener?.port?.rawValue, bound != 0 else {
+                        finish(.failure(CancellationError()))
+                        return
                     }
-                    self.channelTimeout = timeout
-                    self.queue.asyncAfter(deadline: .now() + 15, execute: timeout)
-                    finish(.success(()))
+                    if !deferChannelTimeout { self.armChannelTimeout() }
+                    finish(.success(bound))
                 case .failed(let error):
                     print("[ScrcpyConnection] 监听器失败: \(error)")
                     finish(.failure(error))
@@ -106,7 +100,29 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 }
             }
 
-            newListener.start(queue: queue)
+            queue.async { [self] in
+                guard !hasDisconnected else {
+                    finish(.failure(CancellationError()))
+                    return
+                }
+                listener = newListener
+                newListener.start(queue: queue)
+            }
+        }
+    }
+
+    /// For dynamic ports, adb reverse runs after listen and before the server is launched.
+    public func armChannelTimeout() {
+        queue.async { [weak self] in
+            guard let self, !self.hasDisconnected, self.incomingConnections.count < self.expectedConnections else { return }
+            self.channelTimeout?.cancel()
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.incomingConnections.count < self.expectedConnections else { return }
+                self.handleDisconnect()
+                self.stop()
+            }
+            self.channelTimeout = timeout
+            self.queue.asyncAfter(deadline: .now() + 15, execute: timeout)
         }
     }
 

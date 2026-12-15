@@ -22,6 +22,7 @@ final class AutoClickPanelController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { nil }
     func present(nextTo mirror: NSWindow) {
         guard let panel = window else { return }
+        panel.title = "连点器 · \(mirror.title)"
         model.loadLibraryIfNeeded()
         if panel.parent !== mirror { mirror.addChildWindow(panel, ordered: .above) }
         align(to: mirror)

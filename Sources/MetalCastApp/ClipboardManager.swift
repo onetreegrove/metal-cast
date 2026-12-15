@@ -3,25 +3,43 @@ import MetalCastCore
 
 @MainActor
 public final class ClipboardManager {
-    public static let shared = ClipboardManager()
+    private(set) var ownerID: UUID?
+    private let pasteboard: NSPasteboard
+    private var sendText: ((String) -> Void)?
 
-    private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    // A message can be waiting on the main queue while A -> B -> A changes focus.
+    // Invalidate even callbacks belonging to the same session from a previous lease.
+    final class Lease: @unchecked Sendable {
+        private let lock = NSLock()
+        private var version: UInt64 = 0
+        var current: UInt64 { lock.withLock { version } }
+        func invalidate() { lock.withLock { version &+= 1 } }
+    }
+    nonisolated let lease = Lease()
+
+    private var lastChangeCount = 0
     private var lastSentText: String?
     private var isUpdatingFromDevice = false
     private var timer: Timer?
-    private weak var connection: ScrcpyConnection?
 
     private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
     private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
-    public init() {}
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
 
-    public func startMonitoring(connection: ScrcpyConnection) {
-        self.connection = connection
-        self.lastChangeCount = NSPasteboard.general.changeCount
-        self.lastSentText = nil
-
+    func setOwner(_ id: UUID?, send: ((String) -> Void)? = nil) {
+        guard id != ownerID else { return }
+        ownerID = id
+        lease.invalidate()
         timer?.invalidate()
+        timer = nil
+        sendText = send
+        lastChangeCount = pasteboard.changeCount
+        lastSentText = nil
+        guard id != nil, send != nil else { return }
+
         let scheduled = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.checkMacClipboard()
@@ -31,16 +49,9 @@ public final class ClipboardManager {
         timer = scheduled
     }
 
-    public func stopMonitoring() {
-        timer?.invalidate()
-        timer = nil
-        connection = nil
-        lastSentText = nil
-    }
-
-    private func checkMacClipboard() {
+    func checkMacClipboard() {
         guard !isUpdatingFromDevice else { return }
-        let pboard = NSPasteboard.general
+        let pboard = pasteboard
         let currentCount = pboard.changeCount
         guard currentCount != lastChangeCount else { return }
         lastChangeCount = currentCount
@@ -52,18 +63,18 @@ public final class ClipboardManager {
 
         guard let text = pboard.string(forType: .string), !text.isEmpty else { return }
         lastSentText = text
-        connection?.sendControlMessage(.setClipboard(text: text, paste: false))
+        sendText?(text)
     }
 
-    public func handleDeviceClipboard(_ text: String) {
-        guard connection != nil, !text.isEmpty else { return }
-        if text == lastSentText || text == NSPasteboard.general.string(forType: .string) {
+    func handleDeviceClipboard(_ text: String, from id: UUID, version: UInt64) {
+        guard ownerID == id, version == lease.current, !text.isEmpty else { return }
+        if text == lastSentText || text == pasteboard.string(forType: .string) {
             return
         }
         isUpdatingFromDevice = true
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        lastChangeCount = NSPasteboard.general.changeCount
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        lastChangeCount = pasteboard.changeCount
         lastSentText = text
         isUpdatingFromDevice = false
     }

@@ -49,26 +49,12 @@ public final class KeyMapManager: ObservableObject {
     public static let shared = KeyMapManager()
 
     private enum PrefKey {
-        static let isEnabled = "MetalCast.KeyMap.isEnabled"
-        static let selectedPresetId = "MetalCast.KeyMap.selectedPresetId"
         static let pinnedPresetIds = "MetalCast.KeyMap.pinnedPresetIds"
     }
 
     @Published public var availablePresets: [KeyMapPreset] = []
     @Published public private(set) var loadErrors: [String] = []
     @Published public private(set) var revision = 0
-    @Published public var isEnabled: Bool = true {
-        didSet {
-            guard !isRestoringState else { return }
-            UserDefaults.standard.set(isEnabled, forKey: PrefKey.isEnabled)
-        }
-    }
-    @Published public var selectedPresetId: String = "gameforpeace.json" {
-        didSet {
-            guard !isRestoringState else { return }
-            UserDefaults.standard.set(selectedPresetId, forKey: PrefKey.selectedPresetId)
-        }
-    }
     @Published public var pinnedPresetIds: [String] = [] {
         didSet {
             guard !isRestoringState else { return }
@@ -89,23 +75,6 @@ public final class KeyMapManager: ObservableObject {
         defer { isRestoringState = false }
 
         let defaults = UserDefaults.standard
-        if defaults.object(forKey: PrefKey.isEnabled) != nil {
-            isEnabled = defaults.bool(forKey: PrefKey.isEnabled)
-        } else {
-            isEnabled = true
-        }
-
-        if let storedId = defaults.string(forKey: PrefKey.selectedPresetId), !storedId.isEmpty {
-            if storedId == "none" {
-                isEnabled = false
-                selectedPresetId = "gameforpeace.json"
-            } else {
-                selectedPresetId = storedId
-            }
-        } else {
-            selectedPresetId = "gameforpeace.json"
-        }
-
         if let storedPins = defaults.stringArray(forKey: PrefKey.pinnedPresetIds) {
             pinnedPresetIds = storedPins
         } else if defaults.object(forKey: PrefKey.pinnedPresetIds) == nil {
@@ -115,18 +84,8 @@ public final class KeyMapManager: ObservableObject {
         }
     }
 
-    public var selectedPreset: KeyMapPreset? {
-        availablePresets.first(where: { $0.id == selectedPresetId }) ?? availablePresets.first
-    }
-
-    public var activePreset: KeyMapPreset? {
-        guard isEnabled else { return nil }
-        return selectedPreset
-    }
-
-    public var activeProfile: KeyMapProfile? {
-        guard let preset = activePreset else { return nil }
-        return loadProfile(from: preset.filePath)
+    func preset(for id: String) -> KeyMapPreset? {
+        availablePresets.first(where: { $0.id == id }) ?? availablePresets.first
     }
 
     public var pinnedPresets: [KeyMapPreset] {
@@ -144,13 +103,6 @@ public final class KeyMapManager: ObservableObject {
             pinnedPresetIds.remove(at: idx)
         } else {
             pinnedPresetIds.append(presetId)
-        }
-    }
-
-    public func selectPreset(_ presetId: String, autoEnable: Bool = true) {
-        selectedPresetId = presetId
-        if autoEnable && !isEnabled {
-            isEnabled = true
         }
     }
 
@@ -195,10 +147,6 @@ public final class KeyMapManager: ObservableObject {
 
         presets.sort { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
         self.availablePresets = presets
-
-        if !presets.isEmpty && !presets.contains(where: { $0.id == selectedPresetId }) {
-            selectedPresetId = presets[0].id
-        }
     }
 
     public func loadProfile(from path: String) -> KeyMapProfile? {

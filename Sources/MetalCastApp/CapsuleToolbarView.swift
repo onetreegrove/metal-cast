@@ -65,6 +65,13 @@ public final class DockToolbarView: NSVisualEffectView {
         }
     }
 
+    func setAudioMuted(_ muted: Bool) {
+        isAudioMuted = muted
+        audioMuteButton?.image = symbolImage(named: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", tooltip: "音频静音")
+        audioMuteButton?.activeTone = muted ? .danger : .none
+        setAudioEnabled(isAudioEnabled)
+    }
+
     public func setAudioEnabled(_ enabled: Bool) {
         self.isAudioEnabled = enabled
         self.audioMuteButton?.isEnabled = enabled
@@ -291,14 +298,8 @@ public final class DockToolbarView: NSVisualEffectView {
             tooltip: isAudioMuted ? "取消静音 (Mac 音频播放)" : "静音 (关闭 Mac 音频播放)"
         ) { [weak self] in
             guard let self = self else { return }
-            self.isAudioMuted.toggle()
+            self.setAudioMuted(!self.isAudioMuted)
             self.delegate?.toolbarDidToggleAudioMute(self.isAudioMuted)
-            self.audioMuteButton?.image = self.symbolImage(
-                named: self.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                tooltip: "音频静音"
-            )
-            self.audioMuteButton?.activeTone = self.isAudioMuted ? .danger : .none
-            self.audioMuteButton?.toolTip = self.isAudioMuted ? "取消静音 (Mac 音频播放)" : "静音 (关闭 Mac 音频播放)"
         }
         muteBtn.activeTone = isAudioMuted ? .danger : .none
         muteBtn.isEnabled = isAudioEnabled

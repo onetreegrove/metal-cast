@@ -4,6 +4,14 @@
 
 **建议保留一个 App 进程和一个控制中心，把现有单路投屏逻辑提取成可同时运行的多个 `MirrorSession`。** 每个会话持有一个独立窗口和一套连接。沿用现有 scrcpy 服务端、VideoToolbox 解码和 Metal 渲染。先以两台真机验证隔离，再用四台测试负载，台数仅作为测试规模。
 
+## 实现与验证记录
+
+[SessionManager](../Sources/MetalCastApp/SessionManager.swift) 维护按连接索引的会话表，[MirrorSession](../Sources/MetalCastApp/MirrorSession.swift) 管理单次投屏。每次向设备推送独立命名的服务文件，使用系统分配的本地端口和独立 reverse。窗口按序列号存储偏好，额外窗口默认本地静音。新增 30 fps 档位，可在多路投屏时手动选择。
+
+- 运行 `swift test` 可检查会话隔离、重复启动、旧回调、剪贴板交接、脚本保存冲突、双路回环控制和 ADB 命令目标等。详见 [MirrorSessionTests](../Tests/MetalCastAppTests/MirrorSessionTests.swift)。
+- [双设备集成测试](../Tests/MetalCastAppTests/MultiDeviceSmokeTests.swift) 默认关闭。用 `Resources/adb devices -l` 查看已获授权设备的当前 transport ID，再以 `METALCAST_MIRROR_TRANSPORTS=ID1,ID2 swift test --filter livePair` 运行。将 ID1 和 ID2 替换为实际数字。测试会推送临时服务并解码画面，第一台只读，第二台建立控制通道。测试不显示窗口，不发送键鼠操作，不保存画面，关闭音频、自动亮屏和剪贴板同步。
+- 2026-12-15 以两台 Android 14 设备（redroid、OPPO PFTM20）完成短时集成测试。两路均收到首帧，停止第一路后第二路统计继续更新且控制通道就绪。测试前后原有投屏隧道和服务数量一致。下文保留设计时的代码现状描述和待做的人工验收清单。
+
 ## 1. 用户如何操作
 
 | 场景 | 界面与行为 |
@@ -99,4 +107,4 @@ flowchart TB
 - [ ] 两台都可控并开启同步。A 复制文本后切到 B，旧文本不流向 B。关闭 A 后 B 的同步仍可用。
 - [ ] 同型号设备可区分。模拟 A 卡在等待首帧、取消、拔线、换 transport 后重开，B 仍可操作。旧 A 的回调与待执行操作不会落到新 A。
 - [ ] 同时退出运行中和启动中的窗口，检查进程、监听、reverse、定时器和鼠标锁已释放。断线导致无法清理的项目应有明确日志。
-- [ ] 以相同动态画面和参数比较 1、2、4 路，建议每组运行 30 分钟，记录设备与 Mac 型号、连接方式、首帧耗时、每路 FPS、解码耗时、总码率、CPU、GPU、内存及关窗后的回落情况。若负载过高，先验证现有 720 分辨率限制和 8 Mbps 档位，再评估增加 30 fps 选项。以实测结果决定推荐配置。
+- [ ] 以相同动态画面和参数比较 1、2、4 路，建议每组运行 30 分钟，记录设备与 Mac 型号、连接方式、首帧耗时、每路 FPS、解码耗时、总码率、CPU、GPU、内存及关窗后的回落情况。若负载过高，先验证现有 720 分辨率限制和 8 Mbps 档位，对比 30 fps 与 60 fps 档位。以实测结果决定推荐配置。

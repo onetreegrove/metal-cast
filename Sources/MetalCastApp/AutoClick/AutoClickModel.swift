@@ -190,9 +190,12 @@ final class AutoClickModel: ObservableObject {
     private func saveDocument(_ doc: AutoScriptDocument, message: String) {
         let attempt = SaveAttempt(doc)
         pendingSave = attempt
+        let previous = library.first { $0.id == doc.id }
         accessStore({ store in
-            do { try store.save(doc) }
-            catch {
+            do {
+                if let previous { try store.verifyUnchanged(previous) }
+                try store.save(doc)
+            } catch {
                 attempt.error = error
                 throw error
             }
@@ -224,12 +227,15 @@ final class AutoClickModel: ObservableObject {
     }
 
     func remove() {
-        guard !busy, !fileBusy, library.contains(where: { $0.id == draft.id }), confirm("删除脚本？", draft.name, accept: "删除") else {
+        guard !busy, !fileBusy, let previous = library.first(where: { $0.id == draft.id }), confirm("删除脚本？", draft.name, accept: "删除") else {
             return
         }
         endPicking(commit: false)
         let id = draft.id
-        accessStore({ try $0.remove(id) }) {
+        accessStore({ store in
+            try store.verifyUnchanged(previous)
+            try store.remove(id)
+        }) {
             self.library.removeAll { $0.id == id }
             self.select(self.library.first ?? AutoScriptDocument(name: "新连点任务"))
         }

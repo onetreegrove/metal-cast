@@ -132,6 +132,8 @@ public struct KeyMapSelectorTriggerButton: View {
 
 public struct KeyMapPickerPopoverView: View {
     @ObservedObject var keyMap: KeyMapManager
+    let selectedID: String?
+    let select: (String) -> Void
     let onOpenDirectory: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -141,10 +143,14 @@ public struct KeyMapPickerPopoverView: View {
 
     public init(
         keyMap: KeyMapManager,
+        selectedID: String?,
+        select: @escaping (String) -> Void,
         initialFilter: KeyMapFilterTab = .all,
         onOpenDirectory: @escaping () -> Void
     ) {
         self.keyMap = keyMap
+        self.selectedID = selectedID
+        self.select = select
         self._selectedTab = State(initialValue: initialFilter)
         self.onOpenDirectory = onOpenDirectory
     }
@@ -353,13 +359,13 @@ public struct KeyMapPickerPopoverView: View {
     private func presetRow(_ preset: KeyMapPreset) -> some View {
         KeyMapPopoverPresetRow(
             preset: preset,
-            isSelected: keyMap.selectedPreset?.id == preset.id,
+            isSelected: selectedID == preset.id,
             isPinned: keyMap.isPinned(preset.id),
             onTogglePin: {
                 keyMap.togglePin(preset.id)
             },
             onSelect: {
-                keyMap.selectPreset(preset.id)
+                select(preset.id)
                 dismiss()
             }
         )

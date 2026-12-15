@@ -40,13 +40,28 @@ public struct ScriptStore: Sendable {
         _ = try doc.script(orientation: .portrait)
         return doc
     }
-    public func save(_ doc: AutoScriptDocument, to destination: URL? = nil) throws {
+    /// Compare on the library's serial file queue immediately before saving or deleting.
+    /// Match the precision of the on-disk dates while also catching edits within one second.
+    public func verifyUnchanged(_ original: AutoScriptDocument) throws {
+        let file = url(original.id)
+        guard FileManager.default.fileExists(atPath: file.path),
+              try encoded(read(file)) == encoded(original) else {
+            throw ScriptError("脚本已在其他窗口更改或删除。请在脚本库选择「复制当前」另存副本。")
+        }
+    }
+
+    private func encoded(_ doc: AutoScriptDocument) throws -> Data {
         _ = try doc.script(orientation: .portrait)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(doc)
         guard data.count <= Self.maximumBytes else { throw ScriptError("脚本超过 32 MiB") }
+        return data
+    }
+
+    public func save(_ doc: AutoScriptDocument, to destination: URL? = nil) throws {
+        let data = try encoded(doc)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: destination ?? url(doc.id), options: .atomic)
     }

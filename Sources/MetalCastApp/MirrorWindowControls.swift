@@ -41,6 +41,7 @@ final class MirrorWindowControls: NSView {
 
     private let shouldSuppress: () -> Bool
     private let titleText: String
+    private let deviceKey: String
 
     private let capsuleHost = CapsuleHostView()
     private let glassView = NSVisualEffectView()
@@ -72,14 +73,18 @@ final class MirrorWindowControls: NSView {
     private var isResizingEdge: ResizeEdge?
     private var collapseAnimationGeneration: UInt64 = 0
 
-    init(window: NSWindow, title: String = "", shouldSuppress: @escaping () -> Bool = { false }) {
+    init(window: NSWindow, title: String = "", deviceKey: String, shouldSuppress: @escaping () -> Bool = { false }) {
         self.titleText = title
+        self.deviceKey = deviceKey
         self.shouldSuppress = shouldSuppress
 
-        let savedWidth = (UserDefaults.standard.object(forKey: PrefKey.width) as? NSNumber)?.doubleValue
+        func stored(_ key: String) -> Any? {
+            UserDefaults.standard.object(forKey: key + "." + deviceKey) ?? UserDefaults.standard.object(forKey: key)
+        }
+        let savedWidth = (stored(PrefKey.width) as? NSNumber)?.doubleValue
         let initialWidth = savedWidth.map { CGFloat($0) } ?? Metrics.defaultExpandedWidth
         self.preferredExpandedWidth = min(max(initialWidth, Metrics.minExpandedWidth), Metrics.maxExpandedWidth)
-        self.isCollapsed = UserDefaults.standard.bool(forKey: PrefKey.collapsed)
+        self.isCollapsed = stored(PrefKey.collapsed) as? Bool ?? false
 
         self.trafficLightGroup = TrafficLightGroupView(window: window)
         self.titleLabel = NSTextField(labelWithString: title)
@@ -495,7 +500,7 @@ final class MirrorWindowControls: NSView {
 
     private func resetWidthToDefault() {
         preferredExpandedWidth = Metrics.defaultExpandedWidth
-        UserDefaults.standard.set(Double(preferredExpandedWidth), forKey: PrefKey.width)
+        UserDefaults.standard.set(Double(preferredExpandedWidth), forKey: PrefKey.width + "." + deviceKey)
         applyExpandedWidth(effectiveExpandedWidth(), animated: true)
     }
 
@@ -531,7 +536,7 @@ final class MirrorWindowControls: NSView {
             }
         }
 
-        UserDefaults.standard.set(Double(preferredExpandedWidth), forKey: PrefKey.width)
+        UserDefaults.standard.set(Double(preferredExpandedWidth), forKey: PrefKey.width + "." + deviceKey)
         isResizingEdge = nil
         syncCapsuleHover()
         updateVisualStates()
@@ -542,7 +547,7 @@ final class MirrorWindowControls: NSView {
 
     private func setCollapsed(_ collapsed: Bool, animated: Bool) {
         isCollapsed = collapsed
-        UserDefaults.standard.set(collapsed, forKey: PrefKey.collapsed)
+        UserDefaults.standard.set(collapsed, forKey: PrefKey.collapsed + "." + deviceKey)
 
         trafficLightGroup.resetHover()
         collapseButton.resetHover()
