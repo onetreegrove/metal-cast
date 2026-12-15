@@ -60,6 +60,12 @@ extension ADBDevice {
     }
 }
 
+/// Chosen for one launch only. Never persist a clipboard grant or silently reopen an app.
+struct AppProjection: Equatable, Sendable {
+    let app: AndroidApp
+    var allowClipboardPaste = false
+}
+
 /// Value snapshot. Only explicitly live settings are applied to an existing server.
 struct MirrorLaunchOptions: Codable, Equatable, Sendable {
     var selectedResolution: UInt16 = 0
@@ -84,6 +90,20 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
     var presetID = "gameforpeace.json"
 
     var clipboardAllowed: Bool { !readOnlyMode && clipboardSyncEnabled }
+
+    func forAppDisplay() -> Self {
+        var result = self
+        result.isAudioEnabled = false
+        result.clipboardSyncEnabled = false
+        result.stayAwake = false
+        result.screenOffOnStart = false
+        result.powerOffOnClose = false
+        result.showTouches = false
+        result.captureOrientation = .auto
+        result.keyMapEnabled = false
+        if result.rightClickAction == .home { result.rightClickAction = .back }
+        return result
+    }
 }
 
 struct MirrorPreferenceStore {

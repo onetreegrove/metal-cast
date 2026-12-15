@@ -88,6 +88,20 @@ private final class StreamTelemetryAccumulator: @unchecked Sendable {
     }
 }
 
+/// scrcpy 4.1 publishes session dimensions after attaching the virtual display.
+/// Control can connect earlier. A display without a launcher may have no frames yet.
+struct AppStartGate {
+    var hasDisplay = false
+    var hasControl = false
+    private(set) var requested = false
+
+    mutating func claim() -> Bool {
+        guard hasDisplay && hasControl && !requested else { return false }
+        requested = true
+        return true
+    }
+}
+
 /// One launch, including one window, transport, timeout and cleanup task.
 /// Sessions are never recycled. Late callbacks can only reference the original instance.
 @MainActor
@@ -100,6 +114,8 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     let id = UUID()
     let device: ADBDevice
+    let projection: AppProjection?
+    var title: String { (projection.map { $0.app.name + " · " } ?? "") + device.mirrorTitle }
     let generation: UInt64?
     let options: MirrorLaunchOptions
     let initiallyMuted: Bool
@@ -112,7 +128,8 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var liveTelemetry = LiveStreamTelemetry()
     @Published private(set) var autoClickActive = false
     private var receivedFrame = false
-    private var controlReady = false
+    private var startup = AppStartGate()
+    private var appLaunchSent = false
     private var audioStatus = "关闭"
     private var launchTask: Task<Void, Never>?
     private(set) var cleanupTask: Task<Void, Never>?
@@ -132,11 +149,12 @@ final class MirrorSession: ObservableObject, Identifiable {
     var canControl: Bool { isStreaming && isCurrent && !options.readOnlyMode }
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
-         initiallyMuted: Bool, owner: SessionManager) {
+         projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager) {
         self.device = device
         self.generation = generation
-        self.options = options
-        self.liveOptions = options
+        self.projection = projection
+        self.options = projection == nil ? options : options.forAppDisplay()
+        self.liveOptions = self.options
         self.initiallyMuted = initiallyMuted
         self.owner = owner
     }
@@ -151,7 +169,8 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func stopAutoClick() { mirrorWindowController?.stopAutoClick() }
 
-    func applyLiveOptions(_ next: MirrorLaunchOptions) {
+    func applyLiveOptions(_ settings: MirrorLaunchOptions) {
+        let next = projection == nil ? settings : settings.forAppDisplay()
         let previous = liveOptions
         liveOptions = next
         audioPlayer?.volume = next.audioVolume
@@ -163,7 +182,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func updateKeyMapProfile() {
-        guard !options.readOnlyMode, let window = mirrorWindowController else { return }
+        guard projection == nil, !options.readOnlyMode, let window = mirrorWindowController else { return }
         let library = KeyMapManager.shared
         let preset = liveOptions.keyMapEnabled ? library.preset(for: liveOptions.presetID) : nil
         let profile = preset.flatMap { library.loadProfile(from: $0.filePath) }
@@ -172,7 +191,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func focusChanged(isKey: Bool) { owner?.focusChanged(self, isKey: isKey) }
 
-    private func resolveServerPath() -> String? {
+    static func resolveServerPath() -> String? {
         let candidates: [String?] = [
             Bundle.main.resourcePath.map { "\($0)/scrcpy-server" },
             Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/scrcpy-server").path,
@@ -209,7 +228,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
         do {
             // 1. 推送 scrcpy-server.jar
-            guard let serverLocalPath = resolveServerPath() else {
+            guard let serverLocalPath = Self.resolveServerPath() else {
                 stop(failure: "未找到 scrcpy-server 资源文件")
                 return
             }
@@ -280,7 +299,8 @@ final class MirrorSession: ObservableObject, Identifiable {
 
             let winController = MirrorWindowController(
                 serial: device.serial,
-                deviceName: device.mirrorTitle,
+                deviceName: title,
+                projection: projection,
                 isReadOnly: options.readOnlyMode,
                 isAudioEnabled: options.isAudioEnabled
             )
@@ -329,18 +349,21 @@ final class MirrorSession: ObservableObject, Identifiable {
 
             winController.attachConnection(connection)
 
-            connection.onDeviceName = { [weak winController] name, codec, w, h in
+            connection.onDeviceName = { [weak self] name, codec, w, h in
                 print("🎉 [Session] 成功握手设备: \(name) (\(codec), \(w)x\(h))")
                 telemetryAccumulator.recordResolution(width: w, height: h)
-                DispatchQueue.main.async {
-                    winController?.updateResolution(width: w, height: h)
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCurrent, w > 0, h > 0 else { return }
+                    self.mirrorWindowController?.updateResolution(width: w, height: h)
+                    self.startup.hasDisplay = true
+                    self.finishStartupIfReady()
                 }
             }
 
             connection.onControlReady = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent else { return }
-                    self.controlReady = true
+                    self.startup.hasControl = true
                     self.finishStartupIfReady()
                 }
             }
@@ -366,20 +389,25 @@ final class MirrorSession: ObservableObject, Identifiable {
             connection.armChannelTimeout()
             statusMessage = "正在等待视频首帧和设备连接…"
             startupTimeout = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                try? await Task.sleep(for: .seconds(self?.projection == nil ? 12 : 30))
                 guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
-                self.stop(failure: self.receivedFrame ? "控制通道连接超时" : "等待视频首帧超时")
+                if let app = self.projection?.app {
+                    self.stop(failure: "未能在虚拟屏打开「\(app.name)」，请检查设备和应用是否支持副屏")
+                } else {
+                    self.stop(failure: self.receivedFrame ? "控制通道连接超时" : "等待视频首帧超时")
+                }
             }
 
             let proc = try await ADBManager.shared.executeServer(
                 serial: device.serial,
                 transportId: device.transportId,
                 serverRemotePath: serverRemotePath,
+                appDisplay: projection != nil,
                 maxSize: options.selectedResolution,
                 bitRate: options.selectedBitrate,
                 maxFps: options.selectedFps,
                 control: launchControl,
-                powerOn: powerOn,
+                powerOn: projection == nil && powerOn,
                 audio: options.isAudioEnabled,
                 audioCodec: "raw",
                 audioSource: options.audioSource.rawValue,
@@ -398,10 +426,17 @@ final class MirrorSession: ObservableObject, Identifiable {
                         self.stop(failure: "\(reason)（退出码 \(code)）")
                     }
                 },
-                onLog: { log in
+                onLog: { [weak self] log in
                     let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !clean.isEmpty {
                         print("📱 [Server Log] \(clean)")
+                    }
+                    if clean.contains("No known display id to start app") ||
+                        clean.contains("No app found for package") || clean.contains("Cannot create launch intent") {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isCurrent, let app = self.projection?.app else { return }
+                            self.stop(failure: "无法在虚拟屏启动「\(app.name)」，请刷新应用列表后重试")
+                        }
                     }
                 }
             )
@@ -442,8 +477,24 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     private func finishStartupIfReady() {
-        guard isCurrent, !isStreaming, receivedFrame, options.readOnlyMode || controlReady,
-              activeProcess?.isRunning == true else { return }
+        guard isCurrent, !isStreaming, activeProcess?.isRunning == true else { return }
+        if let app = projection?.app, !appLaunchSent {
+            guard let connection, startup.claim() else { return }
+            statusMessage = "正在虚拟屏启动「\(app.name)」…"
+            connection.sendControlMessage(.startApp(app)) { [weak self] sent in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCurrent else { return }
+                    guard sent else {
+                        self.stop(failure: "发送应用启动指令失败")
+                        return
+                    }
+                    self.appLaunchSent = true
+                    self.finishStartupIfReady()
+                }
+            }
+            return
+        }
+        guard receivedFrame, options.readOnlyMode || startup.hasControl else { return }
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .streaming

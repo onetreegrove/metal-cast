@@ -1,6 +1,22 @@
 import AppKit
 import MetalCastCore
 
+extension AppProjection {
+    func permits(_ message: ControlMessage) -> Bool {
+        switch message {
+        case .injectTouch, .injectScroll, .injectText:
+            return true
+        case .injectKeycode(_, let key, _):
+            // Back, arrows, tab, return and delete. No device-wide Android shortcuts.
+            return [4, 19, 20, 21, 22, 61, 66, 67].contains(key)
+        case .setClipboard(_, let paste):
+            return allowClipboardPaste && paste
+        default:
+            return false
+        }
+    }
+}
+
 public final class InputController: ScriptSink, @unchecked Sendable {
     private let geometryLock = NSLock()
     private var size = CGSize(width: 720, height: 1600)
@@ -11,6 +27,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
     var recorder: MacroRecorder?
     var onManualPress: (() -> Void)?
     public var invertScroll: Bool = false
+    var projection: AppProjection?
     public private(set) weak var connection: ScrcpyConnection?
 
     public init(connection: ScrcpyConnection? = nil) {
@@ -31,6 +48,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
 
     private func send(_ messages: [ControlMessage], source: InputSource, before deadline: Double) -> BatchResult {
         guard let connection else { return .unavailable }
+        if let projection, source != .user || !messages.allSatisfy(projection.permits) { return .unavailable }
         if case .autoClick(let run) = source {
             return connection.playbackControl.submit(messages, run: run, before: deadline)
         }

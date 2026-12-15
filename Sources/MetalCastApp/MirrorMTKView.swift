@@ -329,8 +329,16 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         if text.allSatisfy(\.isASCII) {
             inputController.sendText(text)
         } else {
-            inputController.sendUnicodeText(text)
+            pasteText(text)
         }
+    }
+
+    func pasteText(_ text: String) {
+        guard inputController.projection?.allowClipboardPaste != false else {
+            showFeedback("本次应用投屏未允许剪贴板输入，请使用虚拟屏键盘")
+            return
+        }
+        inputController.sendUnicodeText(text)
     }
 
     public func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
@@ -380,7 +388,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     // MARK: - Drag and Drop (File push & APK silent install)
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !isReadOnly, mirror?.canControl == true else { return [] }
+        guard !isReadOnly, mirror?.canControl == true, mirror?.projection == nil else { return [] }
         let pboard = sender.draggingPasteboard
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         if pboard.canReadObject(forClasses: [NSURL.self], options: options) {
@@ -395,7 +403,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return false
         }
         let items = rawItems.filter(\.isFileURL)
-        guard !isReadOnly, !items.isEmpty, let mirror, mirror.canControl else { return false }
+        guard !isReadOnly, !items.isEmpty, let mirror, mirror.canControl, mirror.projection == nil else { return false }
         let device = mirror.device
         let files = items.filter { $0.pathExtension.lowercased() != "apk" }
         let packages = items.filter { $0.pathExtension.lowercased() == "apk" }

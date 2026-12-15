@@ -7,6 +7,8 @@ public struct DashboardView: View {
     @ObservedObject var fileCoordinator = FileManagerWindowCoordinator.shared
 
     @State private var showingWirelessSheet = false
+    @State private var appPickerDevice: ADBDevice?
+    private var isAppSession: Bool { session.selectedSession?.projection != nil }
     @State private var showingPreferencesDrawer = false
     @State private var showingShortcutsModal = false
     @State private var showingKeyMapPopover = false
@@ -59,7 +61,7 @@ public struct DashboardView: View {
     }
 
     private func resetAdvancedPreferencesToDefaults() {
-        if (session.options.readOnlyMode || !session.options.clipboardSyncEnabled) && !confirmStopForPrivacyChange() { return }
+        if !isAppSession && (session.options.readOnlyMode || !session.options.clipboardSyncEnabled) && !confirmStopForPrivacyChange() { return }
         session.options.audioSource = .output
         session.options.audioDuplicate = false
         session.options.captureOrientation = .auto
@@ -211,6 +213,9 @@ public struct DashboardView: View {
                 keyMap.refreshPresets()
             }
         }
+        .sheet(item: $appPickerDevice) { device in
+            AppPickerSheet(session: session, device: device)
+        }
         .sheet(isPresented: $showingWirelessSheet) {
             if #available(macOS 13.3, *) {
                 WirelessConnectSheet(session: session)
@@ -314,9 +319,17 @@ public struct DashboardView: View {
 
                 coreWorkbenchGrid
 
-                keyMapCard
-
-                workspaceFootnote
+                if let projection = session.selectedSession?.projection {
+                    Label("独立虚拟屏 · 音频转发与剪贴板同步已关闭 · " +
+                          (projection.allowClipboardPaste ? "允许中文输入和手动粘贴" : "已关闭剪贴板输入"),
+                          systemImage: "rectangle.on.rectangle")
+                        .font(.callout).foregroundStyle(MCTheme.textSecondary)
+                    Text("返回后若画面空白，可在投屏工具栏重新打开应用。关闭窗口前请保存应用内的内容。")
+                        .font(.caption).foregroundStyle(MCTheme.textTertiary)
+                } else {
+                    keyMapCard
+                    workspaceFootnote
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
@@ -398,6 +411,10 @@ public struct DashboardView: View {
                 }
             }
 
+            if let mirror = session.sessions[device.id], let app = mirror.projection?.app {
+                Label("\(app.name) · \(mirror.phase.rawValue)", systemImage: "rectangle.on.rectangle")
+                    .font(.callout.weight(.medium)).foregroundStyle(MCTheme.accent).lineLimit(1)
+            }
             if let failure = session.failures[device.id] {
                 Text(failure)
                     .font(.system(size: 11.5))
@@ -482,9 +499,19 @@ public struct DashboardView: View {
                 .disabled(mirror.phase == .stopping)
             } else {
                 Button {
+                    appPickerDevice = device
+                } label: {
+                    Label("应用投屏", systemImage: "square.grid.2x2")
+                }
+                .buttonStyle(MCButtonStyle(.secondary))
+                .fixedSize()
+                .disabled(!session.canChooseApp(on: device))
+                .help(session.options.readOnlyMode ? "请先在进阶偏好中关闭只读投屏" : "选择一个应用，在独立虚拟屏上打开（Android 10 及以上）")
+
+                Button {
                     session.startOrFocus(device: device)
                 } label: {
-                    Label(session.failures[device.id] == nil ? "开始投屏" : "重新投屏", systemImage: "play.fill")
+                    Label("整机投屏", systemImage: "play.fill")
                 }
                 .buttonStyle(MCButtonStyle(.primary))
                 .fixedSize()
@@ -497,7 +524,7 @@ public struct DashboardView: View {
     private var workspaceStatusSlot: some View {
         if let mirror = session.selectedSession, mirror.isStreaming {
             MirrorTelemetryView(mirror: mirror)
-        } else {
+        } else if !isAppSession {
             activeOverrideStrip
         }
     }
@@ -749,7 +776,7 @@ public struct DashboardView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                         Spacer()
-                        Text("音量与置顶即时生效")
+                        Text(isAppSession ? "应用投屏仅支持置顶" : "音量与置顶即时生效")
                             .font(.system(size: 10.5))
                             .foregroundColor(MCTheme.textTertiary)
                     }
@@ -758,14 +785,15 @@ public struct DashboardView: View {
                         flatSwitchRow(
                             title: "低延迟音频转发",
                             description: "将手机媒体与游戏音频通过 Mac 播放",
-                            isOn: $session.options.isAudioEnabled
+                            isOn: isAppSession ? .constant(false) : $session.options.isAudioEnabled
                         )
+                        .disabled(isAppSession)
 
                         flatDivider
 
                         flatAudioVolumeRow
-                            .disabled(!session.options.isAudioEnabled)
-                            .opacity(session.options.isAudioEnabled ? 1.0 : 0.45)
+                            .disabled(isAppSession || !session.options.isAudioEnabled)
+                            .opacity(!isAppSession && session.options.isAudioEnabled ? 1.0 : 0.45)
 
                         flatDivider
 
@@ -780,9 +808,9 @@ public struct DashboardView: View {
                         flatSwitchRow(
                             title: "启动后自动熄灭手机屏幕",
                             description: "降低手机发热并保持电脑端触控渲染",
-                            isOn: $session.options.screenOffOnStart
+                            isOn: isAppSession ? .constant(false) : $session.options.screenOffOnStart
                         )
-                        .disabled(session.options.readOnlyMode)
+                        .disabled(isAppSession || session.options.readOnlyMode)
                         .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
                     }
                 }
@@ -1009,6 +1037,8 @@ public struct DashboardView: View {
                             )
                         }
                     }
+                    .disabled(isAppSession)
+                    .opacity(isAppSession ? 0.45 : 1)
 
                     drawerGroup(title: "设备电源与画面反馈") {
                         flatInsetGroup {
@@ -1041,6 +1071,8 @@ public struct DashboardView: View {
                             .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
                         }
                     }
+                    .disabled(isAppSession)
+                    .opacity(isAppSession ? 0.45 : 1)
 
                     drawerGroup(title: "键鼠、剪贴板与只读保护") {
                         flatInsetGroup {
@@ -1055,9 +1087,9 @@ public struct DashboardView: View {
                             flatSwitchRow(
                                 title: "双向剪贴板自动同步",
                                 description: "多窗时只同步当前投屏窗口，重新投屏后生效",
-                                isOn: privacySetting($session.options.clipboardSyncEnabled)
+                                isOn: isAppSession ? .constant(false) : privacySetting($session.options.clipboardSyncEnabled)
                             )
-                            .disabled(session.options.readOnlyMode)
+                            .disabled(isAppSession || session.options.readOnlyMode)
                             .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
 
                             flatDivider
@@ -1120,7 +1152,7 @@ public struct DashboardView: View {
                     Text("投屏窗口快捷键与手势速查")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(MCTheme.textPrimary)
-                    Text("按 Esc 或 ⌘/ 关闭 · 拖放 APK 可安装，普通文件通过文件管理器上传至 Download")
+                    Text(isAppSession ? "应用投屏已禁用整机按键、键鼠映射、宏和文件拖放" : "按 Esc 或 ⌘/ 关闭 · 拖放 APK 可安装，普通文件通过文件管理器上传至 Download")
                         .font(.system(size: 11))
                         .foregroundColor(MCTheme.textTertiary)
                 }
@@ -1143,52 +1175,16 @@ public struct DashboardView: View {
                 .fill(MCTheme.borderSubtle)
                 .frame(height: 1)
 
-            HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 14) {
-                    drawerGroup(title: "导航与系统按键") {
-                        flatInsetGroup {
-                            shortcutRow("返回（Back）", keys: ["Cmd", "B"])
-                            flatDivider
-                            shortcutRow("主屏幕（Home）", keys: ["Cmd", "H"])
-                            flatDivider
-                            shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
-                            flatDivider
-                            shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
-                            flatDivider
-                            shortcutRow("手机音量增减", keys: ["Cmd", "↑ / ↓"])
-                        }
-                    }
-
-                    drawerGroup(title: "工具栏与键鼠映射") {
-                        flatInsetGroup {
-                            shortcutRow("收起 / 唤出侧边工具栏", keys: ["Cmd", "T"])
-                            flatDivider
-                            shortcutRow("键鼠视角锁定 / 释放", keys: ["~"])
-                            flatDivider
-                            shortcutRow("粘贴到当前设备", keys: ["Cmd", "V"])
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                drawerGroup(title: "画面、截图与面板") {
-                    flatInsetGroup {
-                        shortcutRow("原画级截图", keys: ["Cmd", "Shift", "S"])
-                        shortcutRow("开始 / 停止连点", keys: ["Cmd", "Shift", "A"])
-                        shortcutRow("开始 / 结束宏录制", keys: ["Cmd", "Shift", "R"])
-                        flatDivider
-                        shortcutRow("旋转手机屏幕", keys: ["Cmd", "R"])
-                        flatDivider
-                        shortcutRow("展开手机通知栏", keys: ["Cmd", "N"])
-                        flatDivider
-                        shortcutRow("展开快捷设置", keys: ["Cmd", "Shift", "N"])
-                        flatDivider
-                        shortcutRow("收起下拉面板", keys: ["Cmd", "Shift", "C"])
-                    }
-                }
-                .frame(maxWidth: .infinity)
+            if let projection = session.selectedSession?.projection {
+                flatInsetGroup {
+                    shortcutRow("返回", keys: ["Cmd", "B"])
+                    shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
+                    shortcutRow("截图", keys: ["Cmd", "Shift", "S"])
+                    if projection.allowClipboardPaste { shortcutRow("手动粘贴", keys: ["Cmd", "V"]) }
+                }.padding(16)
+            } else {
+                deviceShortcuts
             }
-            .padding(16)
         }
         .frame(width: 560)
         .background(
@@ -1201,6 +1197,55 @@ public struct DashboardView: View {
                 .strokeBorder(MCTheme.border, lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.45), radius: 24, y: 8)
+    }
+
+    private var deviceShortcuts: some View {
+        HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 14) {
+                drawerGroup(title: "导航与系统按键") {
+                    flatInsetGroup {
+                        shortcutRow("返回（Back）", keys: ["Cmd", "B"])
+                        flatDivider
+                        shortcutRow("主屏幕（Home）", keys: ["Cmd", "H"])
+                        flatDivider
+                        shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
+                        flatDivider
+                        shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
+                        flatDivider
+                        shortcutRow("手机音量增减", keys: ["Cmd", "↑ / ↓"])
+                    }
+                }
+
+                drawerGroup(title: "工具栏与键鼠映射") {
+                    flatInsetGroup {
+                        shortcutRow("收起 / 唤出侧边工具栏", keys: ["Cmd", "T"])
+                        flatDivider
+                        shortcutRow("键鼠视角锁定 / 释放", keys: ["~"])
+                        flatDivider
+                        shortcutRow("粘贴到当前设备", keys: ["Cmd", "V"])
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            drawerGroup(title: "画面、截图与面板") {
+                flatInsetGroup {
+                    shortcutRow("原画级截图", keys: ["Cmd", "Shift", "S"])
+                    shortcutRow("开始 / 停止连点", keys: ["Cmd", "Shift", "A"])
+                    shortcutRow("开始 / 结束宏录制", keys: ["Cmd", "Shift", "R"])
+                    flatDivider
+                    shortcutRow("旋转手机屏幕", keys: ["Cmd", "R"])
+                    flatDivider
+                    shortcutRow("展开手机通知栏", keys: ["Cmd", "N"])
+                    flatDivider
+                    shortcutRow("展开快捷设置", keys: ["Cmd", "Shift", "N"])
+                    flatDivider
+                    shortcutRow("收起下拉面板", keys: ["Cmd", "Shift", "C"])
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(16)
     }
 
     // MARK: - Flat Inset List Building Blocks

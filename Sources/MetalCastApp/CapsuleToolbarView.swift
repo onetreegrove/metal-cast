@@ -32,6 +32,8 @@ public final class DockToolbarView: NSVisualEffectView {
     private var isAudioEnabled = true
     private var isGameModeActive = false
     private var isReadOnly = false
+    private var appDisplay = false
+    var onReopenApp: (() -> Void)?
     private var moonButton: ToolBarButton?
     private var audioMuteButton: ToolBarButton?
     private var gameButton: ToolBarButton?
@@ -94,8 +96,9 @@ public final class DockToolbarView: NSVisualEffectView {
         delegate?.toolbarDidToggleScreenPower(nextState)
     }
 
-    public init(position: DockToolbarPosition = .right) {
+    public init(position: DockToolbarPosition = .right, appDisplay: Bool = false) {
         self.position = position
+        self.appDisplay = appDisplay
         super.init(frame: .zero)
         setupUI()
     }
@@ -324,6 +327,16 @@ public final class DockToolbarView: NSVisualEffectView {
             self?.delegate?.toolbarDidClickHide()
         }
 
+        if appDisplay {
+            let reopen = createButton(systemName: "arrow.clockwise", fallbackText: "↻", tooltip: "重新打开所选应用") { [weak self] in
+                self?.onReopenApp?()
+            }
+            controlButtons = [backBtn, reopen]
+            applyReadOnlyState()
+            let items: [NSView] = [backBtn, reopen, sep1, snapBtn, sep2, posBtn, hideBtn]
+            items.forEach { stackView.addArrangedSubview($0) }
+            return
+        }
         controlButtons = [
             backBtn, homeBtn, recentsBtn,
             gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, volUpBtn, volDownBtn, powerBtn

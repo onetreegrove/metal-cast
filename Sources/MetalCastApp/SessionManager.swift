@@ -28,7 +28,8 @@ public final class SessionManager: ObservableObject {
             guard !loadingOptions, oldValue != options else { return }
             preferences.save(options, for: selectedDevice)
             guard let mirror = selectedSession else { return }
-            if oldValue.readOnlyMode != options.readOnlyMode || oldValue.clipboardAllowed != options.clipboardAllowed {
+            if oldValue.readOnlyMode != options.readOnlyMode ||
+                (mirror.projection == nil && oldValue.clipboardAllowed != options.clipboardAllowed) {
                 mirror.stop()
             } else {
                 mirror.applyLiveOptions(options)
@@ -40,6 +41,7 @@ public final class SessionManager: ObservableObject {
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
     private var generation: UInt64?
+    private var appLists: [ADBDevice.ID: [AndroidApp]] = [:]
     private var terminating = false
     private var focusedID: UUID?
     private var latestFocusRequest: UUID?
@@ -95,7 +97,34 @@ public final class SessionManager: ObservableObject {
         sessions.values.sorted { $0.device.mirrorTitle < $1.device.mirrorTitle }
     }
 
-    func startOrFocus(device: ADBDevice) {
+    func recentAppIDs(for device: ADBDevice) -> [String] {
+        preferences.defaults.stringArray(forKey: "MetalCast.RecentApps." + device.serial) ?? []
+    }
+
+    func canChooseApp(on device: ADBDevice) -> Bool {
+        !terminating && isOnline(device) && sessions[device.id] == nil && selectedDevice?.id == device.id &&
+            !options.readOnlyMode && switchingSerial != device.serial
+    }
+
+    /// Keep names in memory only for this connection. An explicit refresh re-queries Android.
+    func availableApps(on device: ADBDevice, refresh: Bool) async throws -> [AndroidApp] {
+        guard canChooseApp(on: device) else { throw ADBError.commandFailed("设备已断开或正在投屏") }
+        if !refresh, let list = appLists[device.id] { return list }
+        guard let path = MirrorSession.resolveServerPath() else {
+            throw ADBError.commandFailed("未找到 scrcpy-server 资源文件")
+        }
+        let originalGeneration = generation
+        let list = try await ADBManager.shared.listMirrorApps(on: device, serverPath: path)
+        try Task.checkCancellation()
+        guard originalGeneration == generation, canChooseApp(on: device) else {
+            throw ADBError.commandFailed("设备连接已变化，请重新选择应用")
+        }
+        let sorted = list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        appLists[device.id] = sorted
+        return sorted
+    }
+
+    func startOrFocus(device: ADBDevice, projection: AppProjection? = nil) {
         guard !terminating else { return }
         if let existing = sessions[device.id] {
             latestFocusRequest = existing.id
@@ -114,7 +143,11 @@ public final class SessionManager: ObservableObject {
             return
         }
         let settings = preferences.load(for: device)
-        let mirror = MirrorSession(device: device, generation: generation, options: settings,
+        guard projection == nil || !settings.readOnlyMode else {
+            failures[device.id] = "启动应用需要控制通道，请先关闭只读投屏"
+            return
+        }
+        let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: projection,
                                    initiallyMuted: !sessions.isEmpty, owner: self)
         failures[device.id] = nil
         latestFocusRequest = mirror.id
@@ -155,6 +188,10 @@ public final class SessionManager: ObservableObject {
 
     func sessionChanged(_ mirror: MirrorSession) {
         guard sessions[mirror.device.id] === mirror else { return }
+        if mirror.isStreaming, let app = mirror.projection?.app {
+            let recent = [app.id] + recentAppIDs(for: mirror.device).filter { $0 != app.id }
+            preferences.defaults.set(Array(recent.prefix(4)), forKey: "MetalCast.RecentApps." + mirror.device.serial)
+        }
         objectWillChange.send()
         updateClipboardOwner()
     }
@@ -176,6 +213,7 @@ public final class SessionManager: ObservableObject {
         guard sessions[mirror.device.id] === mirror else { return }
         if focusedID == mirror.id { focusedID = nil }
         sessions.removeValue(forKey: mirror.device.id)
+        if mirror.projection != nil && failure != nil { appLists[mirror.device.id] = nil }
         failures[mirror.device.id] = failure
         updateClipboardOwner()
     }
@@ -250,6 +288,9 @@ public final class SessionManager: ObservableObject {
         if let previous = self.generation {
             guard let generation, generation >= previous else { return }
         }
+        if self.generation != generation { appLists.removeAll() }
+        let online = Set(list.filter { $0.state == .device }.map(\.id))
+        appLists = appLists.filter { online.contains($0.key) }
         self.generation = generation
         self.devices = list
         for mirror in Array(sessions.values) where !isBound(mirror) {

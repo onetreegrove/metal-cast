@@ -8,6 +8,7 @@ public actor ADBManager {
     public static let wifiConnectTimeout: TimeInterval = 5.0
     public static let wifiSwitchConnectTimeout: TimeInterval = 4.0
     public static let wifiPairTimeout: TimeInterval = 15.0
+    public static let scrcpyVersion = "4.1"
 
     private let runner: ADBProcessRunner
 
@@ -72,6 +73,38 @@ public actor ADBManager {
 
     public nonisolated static func mirrorServerPath(id: UUID) -> String {
         "/data/local/tmp/metalcast-\(id.uuidString).jar"
+    }
+
+    /// Listing is a short-lived, separate server invocation. Never reuse an active mirror's jar.
+    public func listMirrorApps(on device: ADBDevice, serverPath: String) async throws -> [AndroidApp] {
+        let target = Self.target(device.serial, device.transportId)
+        let sdk = try await runCommand(args: target + ["shell", "getprop", "ro.build.version.sdk"],
+                                       timeout: 8, timeoutMessage: "读取 Android 版本超时")
+        guard sdk.exitCode == 0, let api = Int(sdk.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw ADBError.commandFailed("无法读取 Android 版本，请检查设备连接")
+        }
+        guard api >= 29 else { throw ADBError.commandFailed("应用投屏需要 Android 10 或更高版本") }
+        let id = UUID()
+        let path = Self.mirrorServerPath(id: id)
+        let apps: [AndroidApp]
+        do {
+            try await pushServer(serial: device.serial, transportId: device.transportId,
+                                 localPath: serverPath, remotePath: path)
+            let result = try await runCommand(
+                args: target + ["shell", "CLASSPATH=\(path)", "app_process", "/",
+                                "com.genymobile.scrcpy.Server", Self.scrcpyVersion, "list_apps=true"],
+                timeout: 45, timeoutMessage: "读取应用列表超时，请检查设备并重试")
+            guard result.exitCode == 0, result.stdout.contains("List of apps:") else {
+                throw ADBError.commandFailed("无法读取可启动的应用，请检查设备授权后重试")
+            }
+            apps = AndroidApp.parseList(result.stdout)
+        } catch {
+            // The sheet may already have cancelled its task.
+            await Task.detached { try? await self.removeMirrorServer(from: device, id: id) }.value
+            throw error
+        }
+        try? await removeMirrorServer(from: device, id: id)
+        return apps
     }
 
     /// scrcpy normally unlinks its classpath on startup. Cover interrupted launches as well.
@@ -472,7 +505,8 @@ public actor ADBManager {
         serial: String,
         transportId: String? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
-        version: String = "4.1",
+        version: String = ADBManager.scrcpyVersion,
+        appDisplay: Bool = false,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -491,6 +525,8 @@ public actor ADBManager {
         captureOrientation: String? = nil,
         scid: UInt32? = nil
     ) -> [String] {
+        // A virtual display has no dedicated audio stream or device power state.
+        let forwardAudio = audio && !appDisplay
         var args = Self.target(serial, transportId) + [
             "shell",
             "CLASSPATH=\(serverRemotePath)",
@@ -499,12 +535,12 @@ public actor ADBManager {
             version,
             "video_bit_rate=\(bitRate)",
             "video_codec=\(videoCodec)",
-            "audio=\(audio)",
+            "audio=\(forwardAudio)",
             "control=\(control)",
             "log_level=info"
         ]
 
-        if audio {
+        if forwardAudio {
             args.append("audio_codec=\(audioCodec)")
             if audioDup && audioSource != "mic" {
                 args.append("audio_source=playback")
@@ -514,21 +550,21 @@ public actor ADBManager {
             }
         }
 
-        if !powerOn { args.append("power_on=false") }
+        if !powerOn || appDisplay { args.append("power_on=false") }
         if control {
-            args.append("stay_awake=\(stayAwake)")
-            if powerOffOnClose {
+            args.append("stay_awake=\(stayAwake && !appDisplay)")
+            if powerOffOnClose && !appDisplay {
                 args.append("power_off_on_close=true")
             }
-            if showTouches {
+            if showTouches && !appDisplay {
                 args.append("show_touches=true")
             }
-            if !clipboardAutosync {
+            if !clipboardAutosync || appDisplay {
                 args.append("clipboard_autosync=false")
             }
         }
 
-        if let captureOrientation, !captureOrientation.isEmpty {
+        if !appDisplay, let captureOrientation, !captureOrientation.isEmpty {
             args.append("capture_orientation=\(captureOrientation)")
         }
 
@@ -537,7 +573,15 @@ public actor ADBManager {
             args.append("scid=\(hexScid)")
         }
 
-        if maxSize > 0 {
+        if appDisplay {
+            // The UI's 720P and 1080P choices set the short edge of a portrait display.
+            switch maxSize {
+            case 720: args.append("new_display=720x1280/300")
+            case 1080: args.append("new_display=1080x1920/420")
+            default: args.append("new_display=") // match physical size and density
+            }
+            args += ["vd_system_decorations=false", "vd_destroy_content=true", "display_ime_policy=local"]
+        } else if maxSize > 0 {
             args.append("max_size=\(maxSize)")
         }
         if maxFps > 0 {
@@ -555,7 +599,8 @@ public actor ADBManager {
         serial: String,
         transportId: String? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
-        version: String = "4.1",
+        version: String = ADBManager.scrcpyVersion,
+        appDisplay: Bool = false,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -582,6 +627,7 @@ public actor ADBManager {
             transportId: transportId,
             serverRemotePath: serverRemotePath,
             version: version,
+            appDisplay: appDisplay,
             maxSize: maxSize,
             bitRate: bitRate,
             maxFps: maxFps,

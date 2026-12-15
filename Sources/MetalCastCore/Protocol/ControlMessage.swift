@@ -13,6 +13,7 @@ public enum ControlMessage: Sendable {
     case setClipboard(text: String, paste: Bool = false)
     case setScreenPower(on: Bool)
     case rotateDevice
+    case startApp(AndroidApp)
 
     public enum KeyAction: UInt8, Sendable {
         case down = 0
@@ -124,6 +125,11 @@ public enum ControlMessage: Sendable {
 
         case .rotateDevice:
             data.append(11) // TYPE_ROTATE_DEVICE
+
+        case .startApp(let app):
+            data.append(16) // TYPE_START_APP
+            data.append(UInt8(app.packageName.utf8.count))
+            data.append(contentsOf: app.packageName.utf8)
         }
 
         return data

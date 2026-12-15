@@ -13,6 +13,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private weak var mirror: MirrorSession?
+    private let projection: AppProjection?
     public let serial: String
     public let deviceName: String
     public let isReadOnly: Bool
@@ -70,9 +71,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public var onClose: (() -> Void)?
 
-    public init(
+    init(
         serial: String,
         deviceName: String,
+        projection: AppProjection? = nil,
         width: Int = 720,
         height: Int = 1600,
         isReadOnly: Bool = false,
@@ -80,6 +82,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     ) {
         self.serial = serial
         self.deviceName = deviceName
+        self.projection = projection
         self.isReadOnly = isReadOnly
         self.isAudioEnabled = isAudioEnabled
         self.initialWidth = CGFloat(width)
@@ -194,6 +197,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         // 1. Mirror MTKView - Pure Phone Video Surface
         mtkView = MirrorMTKView(frame: .zero)
         mtkView.isReadOnly = self.isReadOnly
+        mtkView.inputController.projection = projection
         window.initialFirstResponder = mtkView
         mtkView.inputController.deviceSize = CGSize(width: initialWidth, height: initialHeight)
         mtkView.translatesAutoresizingMaskIntoConstraints = false
@@ -207,7 +211,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
 
         // 2. Dock Toolbar View - Completely Outside MTKView
-        toolbarView = DockToolbarView(position: toolbarPosition)
+        toolbarView = DockToolbarView(position: toolbarPosition, appDisplay: projection != nil)
+        toolbarView.onReopenApp = { [weak self] in
+            guard let mirror = self?.mirror, mirror.canControl, let app = mirror.projection?.app else { return }
+            mirror.connection?.sendControlMessage(.startApp(app))
+        }
         toolbarView.delegate = self
         toolbarView.setAudioEnabled(self.isAudioEnabled)
         toolbarView.setReadOnlyMode(self.isReadOnly)
@@ -295,6 +303,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
             // Arrow events can include .numericPad and .function even on a laptop keyboard.
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if self.projection != nil {
+                let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if flags == .command && !["v", "b", "t"].contains(key) { return event }
+                if flags == [.command, .shift] && key != "s" { return event }
+            }
 
             // Cmd + shortcuts
             if flags == .command {
@@ -313,7 +326,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 case "v":
                     guard !self.isReadOnly, window.firstResponder === self.mtkView,
                           let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return event }
-                    self.mtkView.inputController.sendUnicodeText(text)
+                    self.mtkView.pasteText(text)
                     return nil
                 case "b":
                     guard !self.isReadOnly else { return event }
@@ -439,6 +452,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func attachConnection(_ connection: ScrcpyConnection) {
         guard !isReadOnly else { return }
         mtkView.inputController.setConnection(connection)
+        guard projection == nil else { return }
         let model = AutoClickModel(input: mtkView.inputController, device: deviceName)
         autoClick = model; autoOverlay = AutoClickOverlay(model: model, in: mtkView)
         model.changed = { [weak self, weak model] in
@@ -826,7 +840,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func toolbarDidClickRotate() {
-        guard !isReadOnly, !isRotatingDevice else { return }
+        guard projection == nil, !isReadOnly, !isRotatingDevice else { return }
         guard let mirror, mirror.canControl else { return }
         let target = mirror.device
         let targetRotation = ADBManager.nextLockedRotation(

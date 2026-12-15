@@ -162,6 +162,39 @@ struct ADBManagerTests {
         #expect(commands.last == "-t 42 shell rm -f \(remote)")
     }
 
+    @Test("App listing rejects old systems before push and cleans up the exact jar on failure")
+    func appListingErrors() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("commands")
+        let exe = try makeMockExecutable(in: dir, scriptBody: """
+        shift 2
+        echo "$*" >> "\(log.path)"
+        case "$*" in
+          "-t 1 shell getprop "*) echo 28 ;;
+          "-t 2 shell getprop "*) echo 34 ;;
+          *list_apps=true*) exit 1 ;;
+        esac
+        """)
+        let manager = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
+        let server = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/scrcpy-server")
+        for id in ["1", "2"] {
+            let device = ADBDevice(serial: "SERIAL", state: .device, transportId: id)
+            await #expect(throws: ADBError.self) {
+                _ = try await manager.listMirrorApps(on: device, serverPath: server.path)
+            }
+        }
+        let commands = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        try #require(commands.count == 5)
+        #expect(commands[0].hasPrefix("-t 1 shell getprop"))
+        #expect(commands[1].hasPrefix("-t 2 shell getprop"))
+        let remote = try #require(commands[2].split(separator: " ").last)
+        #expect(remote.hasPrefix("/data/local/tmp/metalcast-"))
+        #expect(commands[3].hasPrefix("-t 2 shell CLASSPATH=\(remote) "))
+        #expect(commands[4] == "-t 2 shell rm -f \(remote)")
+    }
+
     @Test("buildServerArgs emits expected defaults and optional flags")
     func buildServerArgsFlags() {
         let defaultArgs = ADBManager.buildServerArgs(serial: "ABC123")

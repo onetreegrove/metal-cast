@@ -78,7 +78,7 @@ private struct MirrorMenu: View {
     @ObservedObject var mirror: MirrorSession
 
     var body: some View {
-        Menu("\(mirror.device.mirrorTitle) · \(mirror.phase.rawValue)") {
+        Menu("\(mirror.title) · \(mirror.phase.rawValue)") {
             Button("显示投屏窗口") { mirror.focus() }.disabled(!mirror.isStreaming)
             if mirror.autoClickActive {
                 Button("停止连点或录制") { mirror.stopAutoClick() }
