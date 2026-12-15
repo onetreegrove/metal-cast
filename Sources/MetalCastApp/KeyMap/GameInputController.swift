@@ -199,6 +199,7 @@ public final class GameInputController: ObservableObject {
     private func toggleTemporaryPointerRelease() {
         isCursorTemporarilyReleased.toggle()
         if isCursorTemporarilyReleased {
+            modeGeneration &+= 1
             releaseAllTouches()
             lockPointer(false)
             onHUDMessage?("🖱️ 临时鼠标模式 · 点击背包/地图 (按对应键恢复视角)")
@@ -490,9 +491,10 @@ public final class GameInputController: ObservableObject {
 
     private func processKeyClick(trigger: InputTrigger, node: KeyMapNodeConfig, isDown: Bool) {
         // Handle android keycode injection if specified
-        if let ak = node.androidKey, ak > 0 {
+        if let ak = node.androidKey {
+            guard ak > 0, let code = UInt32(exactly: ak) else { return }
             if isDown {
-                inputController?.sendKeycode(UInt32(ak), source: .gameMap)
+                inputController?.sendKeycode(code, source: .gameMap)
             }
             return
         }

@@ -327,7 +327,12 @@ struct ADBFileServiceIntegrationTests {
                     let tag = String(decoding: try await conn.readExact(4), as: UTF8.self)
                     let len = Int((try await conn.readExact(4)).readUInt32LE(at: 0))
                     let path = String(decoding: try await conn.readExact(len), as: UTF8.self)
-                    if tag == "LST2" {
+                    if tag == "LIS2" {
+                        #expect(path == "/storage/emulated/0/Download")
+                        var done = Data("DONE".utf8)
+                        done.append(Data(repeating: 0, count: 72))
+                        try await conn.send(done)
+                    } else if tag == "LST2" {
                         if path.hasSuffix("/changed.txt") {
                             try await conn.send(Self.makeStatV2(size: 999, dev: 1, ino: 200))
                         } else if path.hasSuffix("/ok.txt") {
@@ -338,6 +343,9 @@ struct ADBFileServiceIntegrationTests {
                             try await conn.send(Self.makeStatV2(size: 10, dev: 1, ino: 102))
                         }
                     }
+                } else if service.contains("[ -r . ]") {
+                    #expect(service.contains("/storage/emulated/0/Download"))
+                    try await conn.send(Data([3, 1, 0, 0, 0, 0]))
                 } else if service.contains("'ok.txt'") {
                     var exit = Data([3]); exit.appendUInt32LE(1); exit.append(0)
                     try await conn.send(exit)
@@ -407,6 +415,16 @@ struct ADBFileServiceIntegrationTests {
         #expect(results[2].status == .notFound)
         #expect(results[3].status == .pendingConfirmation)
         #expect(results[4].status == .notExecuted)
+
+        let other = ADBFileSessionID(endpoint: endpoint, serverGeneration: 2, transportId: "3", serial: "other")
+        await #expect(throws: ADBFileError.self) {
+            try await service.verifyPendingDelete(taskId: taskId, sessionId: other)
+        }
+        #expect(await service.taskSnapshot(id: taskId)?.state == .pendingConfirmation)
+        let verified = try await service.verifyPendingDelete(taskId: taskId, sessionId: sessionId)
+        #expect(verified[3].status == .notFound)
+        #expect(verified[4].status == .notExecuted)
+        #expect(await service.taskSnapshot(id: taskId)?.state == .failed)
     }
 
     @Test("Cancelling an active upload cleans up remote temp dir outside cancelled task and removes ledger")
@@ -666,7 +684,7 @@ struct ADBFileServiceIntegrationTests {
             }
         }
 
-        #expect(finalSnap?.state == .completed)
+        #expect(finalSnap?.state == .failed)
         #expect(finalSnap?.deleteResults?.count == 1)
         #expect(finalSnap?.deleteResults?.first?.status == .notExecuted)
     }

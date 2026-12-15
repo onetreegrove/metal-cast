@@ -15,7 +15,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public let serial: String
     public let deviceName: String
     public let isReadOnly: Bool
-    public let isAudioEnabled: Bool
+    public private(set) var isAudioEnabled: Bool
+    var rendererReady: Bool { renderer != nil }
+
+    func setAudioUnavailable() {
+        isAudioEnabled = false
+        toolbarView.setAudioEnabled(false)
+        mtkView.showFeedback("设备音频不可用，视频投屏继续")
+    }
     private var initialWidth: CGFloat
     private var initialHeight: CGFloat
 
@@ -227,7 +234,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
 
         // 3. Configure Active Game KeyMap Profile
-        if let activeProf = KeyMapManager.shared.activeProfile, let preset = KeyMapManager.shared.activePreset {
+        if !isReadOnly, let activeProf = KeyMapManager.shared.activeProfile, let preset = KeyMapManager.shared.activePreset {
             mtkView.gameInputController.setProfile(activeProf, name: preset.displayName)
             print("🎮 [MirrorWindow] 已挂载按键映射预设: \(preset.displayName)")
         }
@@ -288,10 +295,22 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 return event
             }
 
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Arrow events can include .numericPad and .function even on a laptop keyboard.
+            let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
             // Cmd + shortcuts
             if flags == .command {
+                if !self.isReadOnly {
+                    switch event.keyCode {
+                    case 126:
+                        self.toolbarDidClickVolumeUp()
+                        return nil
+                    case 125:
+                        self.toolbarDidClickVolumeDown()
+                        return nil
+                    default: break
+                    }
+                }
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "b":
                     guard !self.isReadOnly else { return event }
@@ -386,8 +405,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func attachConnection(_ connection: ScrcpyConnection) {
-        mtkView.inputController.setConnection(connection)
         guard !isReadOnly else { return }
+        mtkView.inputController.setConnection(connection)
         let model = AutoClickModel(input: mtkView.inputController, device: deviceName)
         autoClick = model; autoOverlay = AutoClickOverlay(model: model, in: mtkView)
         model.changed = { [weak self, weak model] in
@@ -411,6 +430,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     func endAutoClickSession() { autoClick?.teardown() }
 
     public func setKeyMapProfile(_ profile: KeyMapProfile?, name: String) {
+        guard !isReadOnly else { return }
         mtkView.gameInputController.setProfile(profile, name: name)
         toolbarView.setGameModeActive(mtkView.gameInputController.isGameModeActive)
     }
@@ -596,6 +616,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         isTornDown = true
         endAutoClickSession(); autoPanel?.close(); autoPanel = nil
         onClose = nil
+        mtkView?.isReadOnly = true
+        mtkView?.serial = ""
         mtkView?.isPaused = true
         mtkView?.delegate = nil
         mtkView?.gameInputController.deactivateGameMode()
@@ -829,7 +851,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             }
         }
 
-        guard pixelBuffer != nil || fallbackImage != nil else { return }
+        guard pixelBuffer != nil || fallbackImage != nil else {
+            mtkView.showFeedback("当前没有可截图的画面")
+            return
+        }
 
         DispatchQueue.global(qos: .userInitiated).async {
             let capturedCGImage: CGImage?
@@ -840,27 +865,34 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 capturedCGImage = fallbackImage
             }
 
-            guard let cgImage = capturedCGImage else { return }
-            let bitmap = NSBitmapImageRep(cgImage: cgImage)
-            let pngData = bitmap.representation(using: .png, properties: [:])
-
-            if !copyOnly, let pngData {
-                try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-                let dateStr = formatter.string(from: Date())
-                let targetUrl = targetDir.appendingPathComponent("MetalCast_\(dateStr).png")
-                try? pngData.write(to: targetUrl)
-                print("📸 [Screenshot] 手机原画级无损截图已保存: \(targetUrl.path) (\(cgImage.width)x\(cgImage.height))")
-            } else if copyOnly {
-                print("📸 [Screenshot] 已复制原画级截图至剪贴板 (\(cgImage.width)x\(cgImage.height))")
+            guard let cgImage = capturedCGImage else {
+                DispatchQueue.main.async { [weak self] in self?.mtkView.showFeedback("截图转换失败") }
+                return
+            }
+            let diskResult: String
+            if copyOnly {
+                diskResult = ""
+            } else {
+                do {
+                    let bitmap = NSBitmapImageRep(cgImage: cgImage)
+                    guard let data = bitmap.representation(using: .png, properties: [:]) else {
+                        throw CocoaError(.fileWriteUnknown)
+                    }
+                    let url = try ScreenshotStore.write(data, to: targetDir)
+                    diskResult = " · 已保存 \(url.lastPathComponent)"
+                } catch {
+                    diskResult = " · 保存失败 \(error.localizedDescription)"
+                }
             }
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 let imageSize = NSSize(width: cgImage.width, height: cgImage.height)
                 let nsImage = NSImage(cgImage: cgImage, size: imageSize)
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([nsImage])
+                let copied = NSPasteboard.general.writeObjects([nsImage])
+                let result = (copied ? "截图已复制" : "截图复制失败") + diskResult
+                self?.mtkView.showFeedback(result)
+                print("[Screenshot] \(result)")
             }
         }
     }

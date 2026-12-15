@@ -1,6 +1,9 @@
 import Foundation
 
 public struct ScriptStore: Sendable {
+    // Compact JSON leaves room for 100,000 events, escaped text and document metadata.
+    static let maximumBytes = 32 * 1024 * 1024
+    static let maximumTextBytes = 8 * 1024 * 1024
     public let directory: URL
     public init(
         directory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -28,9 +31,9 @@ public struct ScriptStore: Sendable {
     public func read(_ file: URL) throws -> AutoScriptDocument {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
-        let limit = 8 * 1024 * 1024
+        let limit = Self.maximumBytes
         let data = try handle.read(upToCount: limit + 1) ?? Data()
-        guard data.count <= limit else { throw ScriptError("脚本超过 8 MiB") }
+        guard data.count <= limit else { throw ScriptError("脚本超过 32 MiB") }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let doc = try decoder.decode(AutoScriptDocument.self, from: data)
@@ -41,9 +44,9 @@ public struct ScriptStore: Sendable {
         _ = try doc.script(orientation: .portrait)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(doc)
-        guard data.count <= 8 * 1024 * 1024 else { throw ScriptError("脚本超过 8 MiB") }
+        guard data.count <= Self.maximumBytes else { throw ScriptError("脚本超过 32 MiB") }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: destination ?? url(doc.id), options: .atomic)
     }

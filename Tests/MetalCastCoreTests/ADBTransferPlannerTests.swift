@@ -31,6 +31,22 @@ struct ADBTransferPlannerTests {
         }
     }
 
+    @Test("Exclusive copy fallback never replaces a concurrently created target")
+    func fallbackNoClobber() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let part = folder.appendingPathComponent("part")
+        let destination = folder.appendingPathComponent("file")
+        try Data([1]).write(to: part)
+        try Data([2]).write(to: destination)
+        #expect(ADBMacFilePublisher.copyExclusive(from: part, to: destination) == EEXIST)
+        #expect(try Data(contentsOf: destination) == Data([2]))
+        let second = folder.appendingPathComponent("file (2)")
+        #expect(ADBMacFilePublisher.copyExclusive(from: part, to: second) == 0)
+        #expect(try Data(contentsOf: second) == Data([1]))
+    }
+
     @Test("Upload conflict check catches case-insensitive collisions and intra-batch duplicates")
     func uploadConflictAndIntraBatch() throws {
         let tempDir = FileManager.default.temporaryDirectory

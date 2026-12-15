@@ -315,6 +315,47 @@ final class AutoClickTests: XCTestCase {
         callbacks.forEach { $0() }
     }
 
+    func testPauseBeforeScheduledStartRequiresExplicitResume() throws {
+        let sink = Sink()
+        var ms = 0.0
+        let origin = Date()
+        let runner = ScriptRunner(sink: sink, now: { ms }, wall: { origin.addingTimeInterval(ms / 1000) })
+        let script = try ClickTask(steps: [.tap(pos: point)]).compile(orientation: .portrait)
+        var options = RunOptions()
+        options.startAt = origin.addingTimeInterval(1)
+        try runner.start(script, options: options)
+        runner.pause()
+        XCTAssertEqual(runner.snapshot.state, .paused)
+        ms = 2000
+        runner.tick()
+        XCTAssertEqual(runner.snapshot.elapsed, 0)
+        XCTAssertTrue(sink.log.isEmpty)
+        XCTAssertNil(sink.active)
+        try runner.resume()
+        XCTAssertEqual(sink.log.count, 1)
+        runner.stop()
+    }
+
+    func testLargeRecordingRoundTrip() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let recorder = MacroRecorder(orientation: .portrait, game: false, text: false)
+        for i in 0..<50_000 {
+            for down in [true, false] {
+                recorder.capture(.injectTouch(action: down ? .down : .up, pointerId: 1,
+                    position: .init(x: 50, y: 200), resolution: .init(width: 1080, height: 1920)),
+                    source: .user, at: 100 * i + (down ? 0 : 40))
+            }
+        }
+        XCTAssertNil(recorder.failure)
+        let doc = AutoScriptDocument(name: "long", macro: try recorder.finish(at: 5_000_000))
+        let store = ScriptStore(directory: directory)
+        try store.save(doc)
+        let restored = try store.read(directory.appendingPathComponent(doc.id.uuidString + ".json"))
+        XCTAssertEqual(restored.macro?.events.count, 100_000)
+        XCTAssertEqual(restored.macro?.events.last?.kind, .up)
+    }
+
     func testTimerStartAndCapIncludesPausedTime() throws {
         let sink = Sink()
         var ms = 0.0

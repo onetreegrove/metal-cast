@@ -35,6 +35,13 @@ final class AutoClickModel: ObservableObject {
     private static let fileQueue = DispatchQueue(label: "metalcast.autoclick.library", qos: .utility)
     private enum LibraryShortcut { case run, record }
     private var libraryLoaded = false, pendingShortcut: LibraryShortcut?
+    // Read only on fileQueue. A closing window cannot wait for a main queue callback.
+    private final class SaveAttempt: @unchecked Sendable {
+        let document: AutoScriptDocument
+        var error: Error?
+        init(_ document: AutoScriptDocument) { self.document = document }
+    }
+    private var pendingSave: SaveAttempt?
     private var timer: Timer?, observers: [NSObjectProtocol] = []
     private var original: AutoScriptDocument?, runOrientation: ScriptOrientation?, startedRecord = Date(), lastDowns = 0
     private(set) var closed = false
@@ -65,6 +72,9 @@ final class AutoClickModel: ObservableObject {
         stop("会话已结束", promptName: false)
         // Let an accepted write (including autosave on quit) reach disk before ending the session.
         if fileBusy && libraryLoaded { Self.fileQueue.sync {} }
+        if let attempt = pendingSave, let failed = attempt.error, attempt.document.id == draft.id {
+            offerRecovery(draft, error: failed)
+        }
         timer?.invalidate()
         timer = nil
         input.onManualPress = nil
@@ -150,6 +160,7 @@ final class AutoClickModel: ObservableObject {
     }
     private func mayReplace() -> Bool { draft == original || confirm("放弃当前未保存的修改？", draft.name, accept: "放弃修改") }
     private func select(_ doc: AutoScriptDocument) {
+        pendingSave = nil
         pick = nil
         pickedPoints = []
         draft = doc
@@ -177,12 +188,41 @@ final class AutoClickModel: ObservableObject {
         saveDocument(doc, message: "已保存")
     }
     private func saveDocument(_ doc: AutoScriptDocument, message: String) {
-        accessStore({ try $0.save(doc) }) {
+        let attempt = SaveAttempt(doc)
+        pendingSave = attempt
+        accessStore({ store in
+            do { try store.save(doc) }
+            catch {
+                attempt.error = error
+                throw error
+            }
+        }) {
+            self.pendingSave = nil
             self.select(doc)
             self.updateLibrary(doc)
             self.message = message
         }
     }
+    private func offerRecovery(_ doc: AutoScriptDocument, error: Error) {
+        var reason = error.localizedDescription
+        while true {
+            let alert = NSAlert()
+            alert.messageText = "脚本未能保存"
+            alert.informativeText = reason + "。可另存 JSON，录制的文本将以明文写入。"
+            alert.addButton(withTitle: "另存为…")
+            alert.addButton(withTitle: "放弃")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = doc.name + ".json"
+            guard panel.runModal() == .OK, let url = panel.url else { continue }
+            do {
+                try store.save(doc, to: url)
+                return
+            } catch { reason = error.localizedDescription }
+        }
+    }
+
     func remove() {
         guard !busy, !fileBusy, library.contains(where: { $0.id == draft.id }), confirm("删除脚本？", draft.name, accept: "删除") else {
             return
@@ -435,7 +475,7 @@ final class AutoClickModel: ObservableObject {
             status = "\(draft.name) · 第 \(rounds) 轮 · \(Int(p.elapsed))s · 本机已发 \(p.downs) · \(rate) · 跳过 \(p.skipped)"
             if showRipple, p.downs != lastDowns, let point = p.lastPoint { ripple?(point) }
             lastDowns = p.downs
-        case .paused: status = "已暂停 · 第 \(p.round) 轮"
+        case .paused: status = p.pausedBeforeStart ? "定时已暂停 · 错过原定时刻后继续将立即启动" : "已暂停 · 第 \(p.round) 轮"
         case .finished(let why):
             message = why
             status = ""

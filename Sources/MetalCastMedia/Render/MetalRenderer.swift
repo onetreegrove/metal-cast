@@ -78,15 +78,19 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, defaultDevice, nil, &cache)
         self.textureCache = cache
 
-        // Setup Pipeline State with multi-tier fallback
-        var loadedLib: MTLLibrary?
-        if let defaultLib = defaultDevice.makeDefaultLibrary(),
-           defaultLib.makeFunction(name: "vertexShader") != nil {
-            loadedLib = defaultLib
-        } else if let bundleLib = try? defaultDevice.makeDefaultLibrary(bundle: Bundle.module),
-                  bundleLib.makeFunction(name: "vertexShader") != nil {
-            loadedLib = bundleLib
-        } else {
+        // SwiftPM's generated Bundle.module traps if its build tree is absent.
+        // A distributed .app instead installs the bundle under Contents/Resources.
+        var loadedLib = defaultDevice.makeDefaultLibrary()
+        if loadedLib == nil,
+           let url = Bundle.main.url(forResource: "MetalCast_MetalCastMedia", withExtension: "bundle"),
+           let resources = Bundle(url: url) {
+            loadedLib = try? defaultDevice.makeDefaultLibrary(bundle: resources)
+            if loadedLib == nil, let shader = resources.url(forResource: "Shaders", withExtension: "metal"),
+               let source = try? String(contentsOf: shader, encoding: .utf8) {
+                loadedLib = try? defaultDevice.makeLibrary(source: source, options: nil)
+            }
+        }
+        if loadedLib?.makeFunction(name: "vertexShader") == nil || loadedLib?.makeFunction(name: "fragmentShader") == nil {
             loadedLib = try? defaultDevice.makeLibrary(source: MetalRenderer.embeddedShaderSource, options: nil)
         }
 

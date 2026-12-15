@@ -9,6 +9,10 @@ import MetalCastMedia
 private final class FrameCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
+    private var disconnected = false
+
+    func markDisconnected() { lock.withLock { disconnected = true } }
+    var failed: Bool { lock.withLock { disconnected } }
 
     func increment() -> Int {
         lock.lock()
@@ -39,14 +43,19 @@ struct MetalCastCLI {
         if rendererReady {
             print("🎨 [MetalRenderer] 初始化成功！")
         } else {
-            print("❌ [MetalRenderer] 初始化失败！返回了 nil")
+            print("❌ [MetalRenderer] 初始化失败")
+            exit(EXIT_FAILURE)
         }
 
-        let adbRunner = ADBProcessRunner.shared
-        let adbPath = adbRunner.resolveAdbPath()
-        print(">>> [ADB] 探测到 ADB 路径: \(adbPath)")
+        let server = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/scrcpy-server")
+        let code = await run(runner: .shared, server: server)
+        exit(code)
+    }
 
-        let manager = ADBManager.shared
+    static func run(runner: ADBProcessRunner, server: URL) async -> Int32 {
+        let manager = ADBManager(runner: runner)
         var activeConnection: ScrcpyConnection?
         var activeServerProcess: Process?
         var activeDecoder: VTDecoder?
@@ -73,36 +82,25 @@ struct MetalCastCLI {
 
         do {
             print(">>> [ADB] 正在扫描已连接的 Android 设备...")
+            print(">>> [ADB] 使用 \(try runner.resolveExecutableAdbURL().path)")
             let devices = try await manager.getDevices()
 
             guard let device = devices.first(where: { $0.state == .device }) else {
                 print("⚠️ [ADB] 未发现可用的 Android 设备 (状态为 device)。")
-                return
+                return EXIT_FAILURE
             }
 
             print("✅ [ADB] 锁定目标设备: \(device.model ?? "Android") (序列号: \(device.serial))")
 
-            // 1. 定位本地 scrcpy-server.jar
-            let serverLocalPath = URL(fileURLWithPath: #file)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .appendingPathComponent("Resources/scrcpy-server").path
-
-            guard FileManager.default.fileExists(atPath: serverLocalPath) else {
-                print("❌ [Resources] 未找到本地 scrcpy-server 资源文件: \(serverLocalPath)")
-                return
-            }
-
+            let serverLocalPath = server.path
             let serverRemotePath = "/data/local/tmp/scrcpy-server.jar"
             print(">>> [ADB] 正在向设备推送服务端: \(serverRemotePath) ...")
-            try await manager.push(serial: device.serial, localPath: serverLocalPath, remotePath: serverRemotePath)
+            try await manager.pushServer(serial: device.serial, localPath: serverLocalPath, remotePath: serverRemotePath)
             print("✅ [ADB] 服务端推送成功！")
 
-            // 2. 配置 ADB 隧道 (Reverse: 设备 localabstract:scrcpy_20261117 -> Mac tcp:27199)
-            let scid: UInt32 = 0x20261117
+            let scid = UInt32.random(in: 0x10000000...0x7FFFFFFF)
             let socketName = String(format: "scrcpy_%08x", scid)
-            let localPort: UInt16 = 27199
+            let localPort = UInt16.random(in: 27200...28000)
             print(">>> [ADB] 配置反向隧道: localabstract:\(socketName) -> tcp:\(localPort) ...")
             try await manager.reverse(serial: device.serial, remoteSocket: socketName, localPort: localPort)
             activeSerial = device.serial
@@ -121,7 +119,7 @@ struct MetalCastCLI {
                 let w = CVPixelBufferGetWidth(pixelBuffer)
                 let h = CVPixelBufferGetHeight(pixelBuffer)
                 if count % 30 == 0 || count == 1 {
-                    print("🎬 [VideoToolbox] 成功硬解第 \(count) 帧画面! 分辨率: \(w)x\(h) (NV12)")
+                    print("🎬 [VideoToolbox] 成功解码第 \(count) 帧画面! 分辨率: \(w)x\(h) (NV12)")
                 }
             }
 
@@ -136,7 +134,7 @@ struct MetalCastCLI {
             }
 
             // 4. 启动本地 TCP 监听
-            let connection = ScrcpyConnection(port: localPort)
+            let connection = ScrcpyConnection(port: localPort, audioEnabled: false, controlEnabled: false)
             activeConnection = connection
             connection.onDeviceName = { name, codec, w, h in
                 print("🎉 [Scrcpy] 成功握手设备: \(name) (\(codec), \(w)x\(h))")
@@ -146,16 +144,8 @@ struct MetalCastCLI {
                 parser.parsePacket(chunk)
             }
 
-            connection.onDeviceMessage = { msg in
-                switch msg {
-                case .clipboard(let text):
-                    print("📋 [Android] 收到剪贴板同步: \(text)")
-                default:
-                    break
-                }
-            }
-
             connection.onDisconnected = {
+                frameCounter.markDisconnected()
                 print("🛑 [Scrcpy] 设备连接中断。")
             }
 
@@ -170,7 +160,11 @@ struct MetalCastCLI {
                 maxSize: 0,
                 bitRate: 16_000_000,
                 maxFps: 60,
+                control: false,
+                audio: false,
+                clipboardAutosync: false,
                 scid: scid,
+                onExit: { _ in frameCounter.markDisconnected() },
                 onLog: { log in
                     let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !clean.isEmpty {
@@ -180,21 +174,46 @@ struct MetalCastCLI {
             )
             activeServerProcess = serverProcess
 
-            print("🚀 [Run] 引擎开始运行并采集流数据 (测试将运行 6 秒)...")
-            try await Task.sleep(nanoseconds: 6_000_000_000)
-
+            print("等待首帧，最长 12 秒")
+            for _ in 0..<120 {
+                if frameCounter.value() > 0 || frameCounter.failed { break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard !frameCounter.failed, frameCounter.value() > 0, serverProcess.isRunning else {
+                print("未收到首帧或连接提前中断")
+                await cleanup()
+                return EXIT_FAILURE
+            }
+            let initial = frameCounter.value()
+            print("开始采集 6 秒的视频帧率")
+            for _ in 0..<60 {
+                if frameCounter.failed { break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            let totalFrames = frameCounter.value() - initial
+            let failed = frameCounter.failed || !serverProcess.isRunning
             await cleanup()
-            let totalFrames = frameCounter.value()
+            if failed {
+                print("采样期间连接中断")
+                return EXIT_FAILURE
+            }
+
+            guard totalFrames > 0 else {
+                print("采样期没有新增视频帧，请在设备画面变化时重试")
+                return EXIT_FAILURE
+            }
 
             print("\n==================================================")
             print("🏁 测试结束统计:")
-            print("   累计接收并硬解帧数: \(totalFrames) 帧")
+            print("   首帧后 6 秒解码帧数: \(totalFrames) 帧")
             print("   平均实时帧率: \(totalFrames / 6) FPS")
-            print("   硬件解码器: VideoToolbox NV12 Zero-Copy")
+            print("   解码器: VideoToolbox NV12")
             print("==================================================")
+            return EXIT_SUCCESS
         } catch {
             print("❌ [Error] 发生异常: \(error.localizedDescription)")
             await cleanup()
+            return EXIT_FAILURE
         }
     }
 }

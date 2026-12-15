@@ -33,7 +33,7 @@ public actor ADBFileService: ADBFileServicing {
     private enum TaskPayload {
         case upload(targetComponents: [Data], item: ADBUploadPlanItem)
         case download(sourceComponents: [Data], item: ADBDownloadPlanItem, localDirectory: URL)
-        case delete(directoryComponents: [Data], items: [ADBDeleteTarget])
+        case delete(directoryComponents: [Data], items: [ADBDeleteTarget], root: String)
     }
 
     private struct ManagedTask {
@@ -502,7 +502,7 @@ public actor ADBFileService: ADBFileServicing {
         )
         tasks[id] = ManagedTask(
             snapshot: snapshot,
-            payload: .delete(directoryComponents: directoryComponents, items: items)
+            payload: .delete(directoryComponents: directoryComponents, items: items, root: bound.physicalRoot)
         )
         appendTaskToDeviceQueue(taskId: id, sessionId: sessionId)
         emit(.taskUpdated(snapshot))
@@ -549,9 +549,14 @@ public actor ADBFileService: ADBFileServicing {
             return nil
         }
 
+        guard sessionId.serial == managed.snapshot.sessionId.serial,
+              sessionId.endpoint == managed.snapshot.sessionId.endpoint else { throw ADBFileError.sessionInvalidated }
         switch managed.payload {
         case .upload(let targetComponents, let item):
-            let ids = try await enqueueUpload(sessionId: sessionId, targetComponents: targetComponents, items: [item])
+            let refreshed = ADBUploadPlanItem(
+                localURL: item.localURL, targetFileName: item.targetFileName, originalBaseName: item.originalBaseName,
+                conflictResolution: item.conflictResolution, source: try ADBLocalFileSnapshot(item.localURL))
+            let ids = try await enqueueUpload(sessionId: sessionId, targetComponents: targetComponents, items: [refreshed])
             return ids.first
         case .download(let sourceComponents, let item, let localDirectory):
             let ids = try await enqueueDownload(
@@ -561,7 +566,10 @@ public actor ADBFileService: ADBFileServicing {
                 localDirectory: localDirectory
             )
             return ids.first
-        case .delete(let directoryComponents, let items):
+        case .delete(let directoryComponents, let items, _):
+            guard managed.snapshot.deleteResults == nil else {
+                throw ADBFileError.operationUnconfirmed("请刷新原目录并重新选择需要删除的文件")
+            }
             return try await enqueueDelete(sessionId: sessionId, directoryComponents: directoryComponents, items: items)
         }
     }
@@ -616,7 +624,7 @@ public actor ADBFileService: ADBFileServicing {
         guard !isActiveInFlightLedgerEntry(entry) else {
             throw ADBFileError.operationUnconfirmed("该记录对应上传任务正在进行中，无法清理暂存目录")
         }
-        guard entry.state != .pendingConfirmation else {
+        guard entry.state != .pendingConfirmation, entry.state != .committing else {
             throw ADBFileError.operationUnconfirmed("该记录处于待确认状态，请先点击「核对结果」确认文件是否已提交，再决定清理")
         }
         guard let activeSession = sessions.values.first(where: {
@@ -640,16 +648,20 @@ public actor ADBFileService: ADBFileServicing {
     }
 
     public func dismissLedgerEntry(entryId: UUID) async {
-        if let entry = await ledgerStore.entry(id: entryId), isActiveInFlightLedgerEntry(entry) {
-            return
+        guard let entry = await ledgerStore.entry(id: entryId), !isActiveInFlightLedgerEntry(entry) else { return }
+        do { try await ledgerStore.remove(id: entryId) } catch { return }
+        if tasks[entry.taskId]?.snapshot.state == .pendingConfirmation {
+            updateTaskTerminal(taskId: entry.taskId, state: .skipped, detail: "已忽略暂存记录，未确认上传结果")
         }
-        try? await ledgerStore.remove(id: entryId)
         await emitActionableLedger()
     }
 
     public func verifyPendingLedgerEntry(entryId: UUID) async throws -> ADBPendingVerifyResult? {
         guard let entry = await ledgerStore.entry(id: entryId) else {
             return nil
+        }
+        guard !isActiveInFlightLedgerEntry(entry), entry.state == .pendingConfirmation else {
+            throw ADBFileError.operationUnconfirmed("只有待确认的上传可以核对")
         }
         guard let bound = sessions.values.first(where: {
             $0.sessionId.endpoint == entry.endpoint && $0.sessionId.serial == entry.serial
@@ -728,17 +740,50 @@ public actor ADBFileService: ADBFileServicing {
         return try await verifyPendingLedgerEntry(entryId: ledgerId)?.taskSnapshot
     }
 
-    public func dismissPendingTask(taskId: UUID) {
-        guard let managed = tasks[taskId], managed.snapshot.state == .pendingConfirmation else {
-            return
+    public func verifyPendingDelete(taskId: UUID, sessionId: ADBFileSessionID) async throws -> [ADBDeleteItemResult] {
+        guard let managed = tasks[taskId], managed.snapshot.state == .pendingConfirmation,
+              case .delete(let directory, _, let root) = managed.payload,
+              let results = managed.snapshot.deleteResults, let bound = sessions[sessionId],
+              managed.snapshot.sessionId.serial == sessionId.serial,
+              managed.snapshot.sessionId.endpoint == sessionId.endpoint, root == bound.physicalRoot else {
+            throw ADBFileError.sessionInvalidated
         }
-        let updated = updatingSnapshot(
-            managed.snapshot,
-            state: .completed,
-            detail: "已人工刷新核对"
-        )
-        tasks[taskId]?.snapshot = updated
-        emit(.taskUpdated(updated))
+
+        // A sync LIST can also be empty on a missing or unreadable directory.
+        // Verify the physical parent before accepting absence as evidence.
+        let parent = try ADBPathUtils.buildRemotePath(physicalRoot: root, components: directory)
+        let conn = ADBSocketConnection(endpoint: sessionId.endpoint)
+        defer { conn.close() }
+        try await conn.connect()
+        let probe = try await shellClient.probeEmptyDirectory(
+            connection: conn, transportId: sessionId.transportId, physicalRoot: parent, components: [])
+        guard probe == .accessibleEmpty else {
+            throw ADBFileError.operationUnconfirmed("原目录不可访问，仍需核对删除结果")
+        }
+        let present = Set(try await listRemoteEntryNames(bound: bound, components: directory))
+        guard sessions[sessionId] != nil, tasks[taskId]?.snapshot.state == .pendingConfirmation else {
+            throw ADBFileError.sessionInvalidated
+        }
+        let verified = results.map { item -> ADBDeleteItemResult in
+            guard item.status == .pendingConfirmation else { return item }
+            let exists = present.contains(item.rawNameBytes)
+            return ADBDeleteItemResult(
+                id: item.id, fileName: item.fileName, rawNameBytes: item.rawNameBytes,
+                status: exists ? .targetChanged : .notFound,
+                message: exists ? "原目录中仍存在同名条目，请核对后重新选择" : "已核对原目录，文件已不存在")
+        }
+        finishDelete(taskId: taskId, results: verified)
+        return verified
+    }
+
+    private func finishDelete(taskId: UUID, results: [ADBDeleteItemResult]) {
+        let pending = results.contains { $0.status == .pendingConfirmation }
+        let deleted = results.filter { $0.status == .deleted }.count
+        let absent = results.filter { $0.status == .notFound }.count
+        let state: ADBFileTaskState = pending ? .pendingConfirmation
+            : (deleted + absent == results.count ? .completed : .failed)
+        let detail = "已删除 \(deleted) 项，已不存在 \(absent) 项，未完成 \(results.count - deleted - absent) 项"
+        updateTaskTerminal(taskId: taskId, state: state, detail: detail, deleteResults: results)
     }
 
     public func hasActiveWork() -> Bool {
@@ -858,7 +903,7 @@ public actor ADBFileService: ADBFileServicing {
             await executeUpload(taskId: taskId, bound: bound, targetComponents: targetComponents, item: item)
         case .download(let sourceComponents, let item, let localDirectory):
             await executeDownload(taskId: taskId, bound: bound, sourceComponents: sourceComponents, item: item, localDirectory: localDirectory)
-        case .delete(let directoryComponents, let items):
+        case .delete(let directoryComponents, let items, _):
             await executeDelete(taskId: taskId, bound: bound, directoryComponents: directoryComponents, items: items)
         }
     }
@@ -908,6 +953,7 @@ public actor ADBFileService: ADBFileServicing {
 
         do {
             try Task.checkCancellation()
+            try item.verifySource()
             let commitMode = try await ensureCommitModeProbed(bound: bound, parentPhysicalPath: parentPhysicalPath)
             guard commitMode != .unsupported else {
                 throw ADBFileError.unsupportedDevice("当前设备缺少 mv -n，禁止安全上传")
@@ -970,11 +1016,12 @@ public actor ADBFileService: ADBFileServicing {
                 stage: "sync"
             )
 
-            try await syncClient.sendFile(
+            let sent = try await syncClient.sendFile(
                 connection: syncConn,
                 localFileURL: item.localURL,
                 remoteTempPath: tempFilePath,
-                mtime: item.mtime
+                mtime: item.mtime,
+                plan: item
             ) { bytesSent in
                 Task { [weak self] in
                     await self?.recordProgress(taskId: taskId, bytesTransferred: bytesSent)
@@ -983,6 +1030,9 @@ public actor ADBFileService: ADBFileServicing {
             try? await syncClient.sendQuit(connection: syncConn)
             syncConn.close()
 
+            try Task.checkCancellation()
+            try item.verifySource()
+            guard sent == item.fileSize else { throw ADBFileError.targetChanged("上传字节数不符") }
             // Commit phase
             try await ledgerStore.updateState(id: entry.id, state: .committing)
             updateTaskProgressState(taskId: taskId, state: .committing, detail: "正在提交…")
@@ -1022,7 +1072,7 @@ public actor ADBFileService: ADBFileServicing {
                                 bound: bound,
                                 components: targetComponents
                             )
-                            let occupied = Set(existing.map(ADBTransferPlanner.normalizeAndroidName)).union(triedNormalized)
+                            let occupied = Set(existing.map { ADBTransferPlanner.normalizeAndroidName(String(decoding: $0, as: UTF8.self)) }).union(triedNormalized)
                             candidateName = try ADBTransferPlanner.nextAvailableRenameCandidate(
                                 originalName: item.originalBaseName,
                                 occupiedNormalizedNames: occupied,
@@ -1030,7 +1080,7 @@ public actor ADBFileService: ADBFileServicing {
                                 validateCandidate: { try ADBPathUtils.validateUploadFileName($0) }
                             )
                             triedNormalized.insert(ADBTransferPlanner.normalizeAndroidName(candidateName))
-                            try? await ledgerStore.updateFinalTargetName(id: entry.id, finalTargetName: candidateName)
+                            try await ledgerStore.updateFinalTargetName(id: entry.id, finalTargetName: candidateName)
                             await emitActionableLedger()
                             continue
                         }
@@ -1069,7 +1119,7 @@ public actor ADBFileService: ADBFileServicing {
                     taskId: taskId,
                     state: .completed,
                     displayName: candidateName,
-                    bytesTransferred: item.fileSize,
+                    bytesTransferred: sent,
                     detail: "已完成上传并清理临时目录"
                 )
                 await emitActionableLedger()
@@ -1079,7 +1129,7 @@ public actor ADBFileService: ADBFileServicing {
                     taskId: taskId,
                     state: .completed,
                     displayName: candidateName,
-                    bytesTransferred: item.fileSize,
+                    bytesTransferred: sent,
                     detail: "文件已提交（空暂存目录待清理）"
                 )
                 await emitActionableLedger()
@@ -1443,17 +1493,7 @@ public actor ADBFileService: ADBFileServicing {
                 }
             }
 
-            let deletedCount = results.filter { $0.status == .deleted }.count
-            let summary = "删除完成：\(deletedCount)/\(items.count) 项已删除"
-            let finalState: ADBFileTaskState = results.contains { $0.status == .pendingConfirmation }
-                ? .pendingConfirmation
-                : .completed
-            updateTaskTerminal(
-                taskId: taskId,
-                state: finalState,
-                detail: summary,
-                deleteResults: results
-            )
+            finishDelete(taskId: taskId, results: results)
         } catch is CancellationError {
             updateTaskTerminal(taskId: taskId, state: .cancelled, detail: "已取消删除")
         } catch {
@@ -1474,7 +1514,7 @@ public actor ADBFileService: ADBFileServicing {
         }
     }
 
-    private func listRemoteEntryNames(bound: BoundSession, components: [Data]) async throws -> [String] {
+    private func listRemoteEntryNames(bound: BoundSession, components: [Data]) async throws -> [Data] {
         let pathBytes = try ADBPathUtils.buildSyncPathBytes(physicalRoot: bound.physicalRoot, components: components)
         let conn = ADBSocketConnection(endpoint: bound.sessionId.endpoint)
         defer { conn.close() }
@@ -1482,7 +1522,7 @@ public actor ADBFileService: ADBFileServicing {
         try await conn.openDeviceService(transportId: bound.sessionId.transportId, service: "sync:", stage: "sync")
 
         final class NamesBox: @unchecked Sendable {
-            var names: [String] = []
+            var names: [Data] = []
         }
         let box = NamesBox()
         try await syncClient.listDirectory(
@@ -1491,7 +1531,7 @@ public actor ADBFileService: ADBFileServicing {
             directoryComponents: components,
             useV2: bound.capabilities.hasLsV2
         ) { batch in
-            box.names.append(contentsOf: batch.map(\.displayName))
+            box.names.append(contentsOf: batch.map(\.rawNameBytes))
         }
         try? await syncClient.sendQuit(connection: conn)
         return box.names

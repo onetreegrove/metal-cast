@@ -165,6 +165,19 @@ public struct KeyMapProfile: Codable, Equatable, Sendable {
     public var mouseMoveMap: MouseMoveMapConfig?
     public var keyMapNodes: [KeyMapNodeConfig]
 
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        switchKey = try values.decodeIfPresent(String.self, forKey: .switchKey)
+        mouseMoveMap = try values.decodeIfPresent(MouseMoveMapConfig.self, forKey: .mouseMoveMap)
+        keyMapNodes = try values.decode([KeyMapNodeConfig].self, forKey: .keyMapNodes)
+        for (index, node) in keyMapNodes.enumerated() {
+            if let key = node.androidKey, key <= 0 || UInt32(exactly: key) == nil {
+                throw DecodingError.dataCorruptedError(forKey: .keyMapNodes, in: values,
+                    debugDescription: "第 \(index + 1) 个节点的 Android 键码超出范围")
+            }
+        }
+    }
+
     public init(switchKey: String? = nil, mouseMoveMap: MouseMoveMapConfig? = nil, keyMapNodes: [KeyMapNodeConfig] = []) {
         self.switchKey = switchKey
         self.mouseMoveMap = mouseMoveMap

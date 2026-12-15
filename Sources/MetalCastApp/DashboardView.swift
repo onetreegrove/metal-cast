@@ -37,7 +37,28 @@ public struct DashboardView: View {
         nonDefaultAdvancedPreferenceCount > 0
     }
 
+    // These switches change server launch flags. Never display a permission the active server lacks.
+    private func confirmStopForPrivacyChange() -> Bool {
+        guard session.isRunning else { return true }
+        let alert = NSAlert()
+        alert.messageText = "更改此设置需要停止当前投屏"
+        alert.informativeText = "连点和录制也会结束。更改后，请重新开始投屏。"
+        alert.addButton(withTitle: "停止投屏并更改")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        session.stopMirroring(finalStatus: "设置已更改，请重新开始投屏")
+        return true
+    }
+
+    private func privacySetting(_ value: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { value.wrappedValue }, set: { requested in
+            guard requested != value.wrappedValue, confirmStopForPrivacyChange() else { return }
+            value.wrappedValue = requested
+        })
+    }
+
     private func resetAdvancedPreferencesToDefaults() {
+        if (session.readOnlyMode || !session.clipboardSyncEnabled) && !confirmStopForPrivacyChange() { return }
         session.audioSource = .output
         session.audioDuplicate = false
         session.captureOrientation = .auto
@@ -250,10 +271,10 @@ public struct DashboardView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 4) {
-                        ForEach(session.devices, id: \.selectionKey) { device in
+                        ForEach(session.devices) { device in
                             DeviceSidebarRow(
                                 device: device,
-                                isSelected: session.selectedDevice?.selectionKey == device.selectionKey
+                                isSelected: session.selectedDevice?.id == device.id
                             ) {
                                 session.selectedDevice = device
                             }
@@ -451,7 +472,7 @@ public struct DashboardView: View {
 
     @ViewBuilder
     private var workspaceStatusSlot: some View {
-        if session.isRunning {
+        if session.isStreaming {
             liveTelemetryStrip
         } else {
             activeOverrideStrip
@@ -829,6 +850,9 @@ public struct DashboardView: View {
                 .opacity(isDimmed ? 0.55 : 1.0)
             }
         }
+        .onChange(of: keyMap.revision) { _ in
+            session.updateActiveKeyMapProfile()
+        }
         .onChange(of: keyMap.selectedPresetId) { _ in
             session.updateActiveKeyMapProfile()
         }
@@ -841,6 +865,7 @@ public struct DashboardView: View {
         if session.readOnlyMode {
             return "只读保护中，已禁用键鼠回传"
         }
+        if let error = keyMap.loadErrors.first { return "映射加载失败 · \(error)" }
         guard let preset = selectedPreset else {
             return "请在目录中添加或刷新 JSON 映射方案"
         }
@@ -989,16 +1014,16 @@ public struct DashboardView: View {
                         flatInsetGroup {
                             flatSwitchRow(
                                 title: "只读投屏模式",
-                                description: "仅观看画面并禁用键鼠触控回传，防止误操作",
-                                isOn: $session.readOnlyMode
+                                description: "仅观看画面，禁止控制、同步和窗口拖放（重新投屏生效）",
+                                isOn: privacySetting($session.readOnlyMode)
                             )
 
                             flatDivider
 
                             flatSwitchRow(
                                 title: "双向剪贴板自动同步",
-                                description: "关闭后不再自动互通 Mac 与手机剪贴板内容（实时生效）",
-                                isOn: $session.clipboardSyncEnabled
+                                description: "同时控制 Mac 和手机端的自动同步（重新投屏生效）",
+                                isOn: privacySetting($session.clipboardSyncEnabled)
                             )
                             .disabled(session.readOnlyMode)
                             .opacity(session.readOnlyMode ? 0.45 : 1.0)
@@ -1063,7 +1088,7 @@ public struct DashboardView: View {
                     Text("投屏窗口快捷键与手势速查")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(MCTheme.textPrimary)
-                    Text("按 Esc 或 ⌘/ 关闭 · 拖放 APK 可静默安装，普通文件推送至 Download")
+                    Text("按 Esc 或 ⌘/ 关闭 · 拖放 APK 可安装，普通文件通过文件管理器上传至 Download")
                         .font(.system(size: 11))
                         .foregroundColor(MCTheme.textTertiary)
                 }
@@ -1097,6 +1122,8 @@ public struct DashboardView: View {
                             shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
                             flatDivider
                             shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
+                            flatDivider
+                            shortcutRow("手机音量增减", keys: ["Cmd", "↑ / ↓"])
                         }
                     }
 
@@ -1288,7 +1315,7 @@ public struct DashboardView: View {
         HStack(spacing: 12) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(session.isRunning ? MCTheme.success : MCTheme.textTertiary)
+                    .fill(session.isStreaming ? MCTheme.success : MCTheme.textTertiary)
                     .frame(width: 7, height: 7)
                 Text(session.statusMessage)
                     .font(.system(size: 11))
@@ -1516,12 +1543,9 @@ private struct WirelessConnectSheet: View {
     private let maxBodyHeight: CGFloat = 480
 
     @State private var manualMode: ManualWirelessMode = .connect
-    @State private var wifiIpInput = ""
-    @State private var previousWifiIpLength = 0
-    @State private var wifiPortInput = "5555"
-    @State private var manualPairIpInput = ""
-    @State private var previousManualPairIpLength = 0
-    @State private var manualPairPortInput = ""
+    @State private var connectInput: WirelessEndpointInput
+    @State private var pairInput: WirelessEndpointInput
+    @FocusState private var focusedHost: ManualWirelessMode?
     @State private var manualPairCodeInput = ""
     @State private var pairingTarget: DiscoveredWirelessDevice?
     @State private var pairCodeInput = ""
@@ -1531,57 +1555,20 @@ private struct WirelessConnectSheet: View {
     @State private var feedbackTone: FeedbackTone = .success
     @State private var measuredBodyHeight: CGFloat = 0
 
+    @MainActor
+    init(session: SessionManager) {
+        self.session = session
+        let history = session.wirelessEndpointHistory
+        _connectInput = State(initialValue: WirelessEndpointInput(host: history.initialConnectIP, port: history.initialConnectPort))
+        _pairInput = State(initialValue: WirelessEndpointInput(host: history.initialPairIP, port: history.initialPairPort))
+    }
+
     private var isPairBusy: Bool {
         isSubmittingPair || session.isPairingWireless
     }
 
-    private static func isValidHost(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && !trimmed.hasSuffix(".")
-    }
-
-    private static func parseValidPort(_ raw: String) -> Int? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let port = Int(trimmed), (1...65535).contains(port) else { return nil }
-        return port
-    }
-
-    /// Resolves `(ip, port)` from the IP + Port fields, prioritizing an explicit `host:port` embedded in the IP field.
-    private static func resolveEndpointInput(ipInput: String, portInput: String) -> (ip: String, port: Int)? {
-        let parsed = DiscoveredWirelessDevice.parseEndpoint(ipInput)
-        if let embeddedPort = parsed.port, (1...65535).contains(embeddedPort), isValidHost(parsed.ip) {
-            return (parsed.ip, embeddedPort)
-        }
-        let trimmedHost = ipInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidHost(trimmedHost), let port = parseValidPort(portInput) else { return nil }
-        return (trimmedHost, port)
-    }
-
-    /// Auto-splits pasted `host:port` strings into separate fields without disrupting character-by-character typing.
-    private static func splitPastedEndpoint(
-        ipText: inout String,
-        portText: inout String,
-        previousLength: inout Int
-    ) {
-        let currentLength = ipText.count
-        let delta = currentLength - previousLength
-        defer { previousLength = ipText.count }
-        guard delta > 1 else { return }
-
-        let parsed = DiscoveredWirelessDevice.parseEndpoint(ipText)
-        if let port = parsed.port, (1...65535).contains(port), isValidHost(parsed.ip) {
-            ipText = parsed.ip
-            portText = String(port)
-        }
-    }
-
-    private var isManualEndpointValid: Bool {
-        Self.resolveEndpointInput(ipInput: wifiIpInput, portInput: wifiPortInput) != nil
-    }
-
     private var isManualPairValid: Bool {
-        Self.resolveEndpointInput(ipInput: manualPairIpInput, portInput: manualPairPortInput) != nil
-            && !manualPairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        pairInput.endpoint != nil && !manualPairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func submitPair(address: String, code: String, clearInlineTarget: Bool) {
@@ -1605,7 +1592,6 @@ private struct WirelessConnectSheet: View {
                 pairCodeInput = ""
             }
             manualPairCodeInput = ""
-            manualPairPortInput = ""
             feedbackTone = .success
             feedbackMessage = "已完成配对并连接 \(connectedTarget)"
             dismiss()
@@ -1615,10 +1601,8 @@ private struct WirelessConnectSheet: View {
                 pairCodeInput = ""
             }
             manualPairCodeInput = ""
-            manualPairPortInput = ""
             if !hostIP.isEmpty {
-                wifiIpInput = hostIP
-                wifiPortInput = ""
+                connectInput = WirelessEndpointInput(host: hostIP, port: "")
             }
             manualMode = .connect
             feedbackTone = .warning
@@ -1690,6 +1674,10 @@ private struct WirelessConnectSheet: View {
         .background(MCTheme.cardSurface)
         .onAppear {
             Task { await session.scanWirelessDevices() }
+        }
+        .onChange(of: focusedHost) { focus in
+            if focus != .connect { connectInput.finishEditingHost() }
+            if focus != .pair { pairInput.finishEditingHost() }
         }
         .onChange(of: session.discoveredWirelessDevices.map(\.id)) { ids in
             if !isPairBusy, let target = pairingTarget, !ids.contains(target.id) {
@@ -1893,32 +1881,27 @@ private struct WirelessConnectSheet: View {
                                 Text("IP 地址")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(MCTheme.textSecondary)
-                                TextField("例如 192.168.1.50", text: $wifiIpInput)
+                                TextField("例如 192.168.1.50", text: $connectInput.host)
+                                    .focused($focusedHost, equals: .connect)
+                                    .onSubmit { connectInput.finishEditingHost() }
                                     .font(.system(size: 12.5, design: .monospaced))
                                     .mcInputField(height: 32)
-                                    .onChange(of: wifiIpInput) { _ in
-                                        Self.splitPastedEndpoint(
-                                            ipText: &wifiIpInput,
-                                            portText: &wifiPortInput,
-                                            previousLength: &previousWifiIpLength
-                                        )
-                                    }
                             }
 
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("端口")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(MCTheme.textSecondary)
-                                TextField("5555", text: $wifiPortInput)
+                                TextField("5555", text: $connectInput.port)
                                     .font(.system(size: 12.5, design: .monospaced))
                                     .mcInputField(height: 32)
                             }
                             .frame(width: 90)
 
                             Button {
-                                guard let endpoint = Self.resolveEndpointInput(ipInput: wifiIpInput, portInput: wifiPortInput) else { return }
-                                wifiIpInput = endpoint.ip
-                                wifiPortInput = String(endpoint.port)
+                                guard let endpoint = connectInput.endpoint else { return }
+                                connectInput = WirelessEndpointInput(host: endpoint.ip, port: String(endpoint.port))
+                                session.rememberWirelessConnectEndpoint(ip: endpoint.ip, port: endpoint.port)
                                 isConnecting = true
                                 feedbackMessage = nil
                                 Task {
@@ -1936,7 +1919,7 @@ private struct WirelessConnectSheet: View {
                                     .frame(minHeight: 18)
                             }
                             .buttonStyle(MCButtonStyle(.primary))
-                            .disabled(!isManualEndpointValid || isConnecting || isPairBusy)
+                            .disabled(connectInput.endpoint == nil || isConnecting || isPairBusy)
                         }
                     } else {
                         VStack(spacing: 8) {
@@ -1945,23 +1928,18 @@ private struct WirelessConnectSheet: View {
                                     Text("配对 IP 地址")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundColor(MCTheme.textSecondary)
-                                    TextField("例如 192.168.1.50（可粘贴 IP:端口）", text: $manualPairIpInput)
+                                    TextField("例如 192.168.1.50（可粘贴 IP:端口）", text: $pairInput.host)
+                                        .focused($focusedHost, equals: .pair)
+                                        .onSubmit { pairInput.finishEditingHost() }
                                         .font(.system(size: 12.5, design: .monospaced))
                                         .mcInputField(height: 32)
-                                        .onChange(of: manualPairIpInput) { _ in
-                                            Self.splitPastedEndpoint(
-                                                ipText: &manualPairIpInput,
-                                                portText: &manualPairPortInput,
-                                                previousLength: &previousManualPairIpLength
-                                            )
-                                        }
                                 }
 
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("配对端口")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundColor(MCTheme.textSecondary)
-                                    TextField("如 37123", text: $manualPairPortInput)
+                                    TextField("如 37123", text: $pairInput.port)
                                         .font(.system(size: 12.5, design: .monospaced))
                                         .mcInputField(height: 32)
                                 }
@@ -1979,9 +1957,9 @@ private struct WirelessConnectSheet: View {
                                 }
 
                                 Button {
-                                    guard let endpoint = Self.resolveEndpointInput(ipInput: manualPairIpInput, portInput: manualPairPortInput) else { return }
-                                    manualPairIpInput = endpoint.ip
-                                    manualPairPortInput = String(endpoint.port)
+                                    guard let endpoint = pairInput.endpoint else { return }
+                                    pairInput = WirelessEndpointInput(host: endpoint.ip, port: String(endpoint.port))
+                                    session.rememberWirelessPairEndpoint(ip: endpoint.ip, port: endpoint.port)
                                     let target = ADBManager.formatEndpointTarget(ip: endpoint.ip, port: endpoint.port)
                                     submitPair(address: target, code: manualPairCodeInput, clearInlineTarget: false)
                                 } label: {
@@ -1992,6 +1970,12 @@ private struct WirelessConnectSheet: View {
                                 .disabled(!isManualPairValid || isConnecting || isPairBusy)
                             }
                         }
+                    }
+                    let input = manualMode == .connect ? connectInput : pairInput
+                    if !input.host.isEmpty && input.endpoint == nil {
+                        Text("请输入有效地址和 1–65535 的端口。IPv6 地址带端口时请使用 [地址]:端口。")
+                            .font(.system(size: 11))
+                            .foregroundColor(MCTheme.warning)
                     }
                 }
             }

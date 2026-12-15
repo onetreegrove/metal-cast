@@ -4,6 +4,35 @@ import Testing
 
 @Suite("ADBDeviceAndSocket")
 struct ADBDeviceAndSocketTests {
+    @Test("A recycled transport ID cannot identify a different phone's window")
+    func recycledTransport() {
+        let a = ADBDevice(serial: "A", state: .device, transportId: "2")
+        let b = ADBDevice(serial: "B", state: .device, transportId: "2")
+        #expect(a.fileWindowKey != b.fileWindowKey)
+        #expect(a.id != b.id)
+    }
+
+    @Test("Exact wireless identity takes precedence over scan order and ambiguous matches are rejected")
+    func exactIdentity() {
+        let guid = "adb-1234"
+        let services = ["adb-12345", guid].enumerated().map { i, name in
+            DiscoveredWirelessDevice(id: name, name: name, serviceType: "_adb-tls-connect._tcp",
+                                     address: "10.0.0.2:\(40000 + i)")
+        }
+        let online = services.map { ADBDevice(serial: "\($0.name)._adb-tls-connect._tcp.local.", state: .device) }
+        for list in [online, Array(online.reversed())] {
+            let match = ADBDevice.selectAutoConnectedDevice(from: list, pairedHostIP: "10.0.0.2",
+                pairedGuid: guid, previousOnlineSerials: [online[0].serial])
+            #expect(match == online[1])
+        }
+        #expect(DiscoveredWirelessDevice.selectConnectCandidate(from: services, pairedHostIP: "10.0.0.2",
+            pairedGuid: guid)?.port == 40001)
+        #expect(DiscoveredWirelessDevice.selectConnectCandidate(from: services, pairedHostIP: "10.0.0.2",
+            pairedGuid: nil) == nil)
+        #expect(DiscoveredWirelessDevice.selectConnectCandidate(from: [services[0]], pairedHostIP: "10.0.0.2",
+            pairedGuid: guid) == nil)
+    }
+
     @Test("selectionKey distinguishes duplicate serials by transportId")
     func selectionKeyDistinguishesDuplicateSerial() {
         let oldOffline = ADBDevice(serial: "8e45f92a", state: .offline, model: "Xiaomi", transportId: "2")

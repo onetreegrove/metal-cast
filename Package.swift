@@ -38,6 +38,19 @@ let package = Package(
             path: "Sources/MetalCastApp"
         ),
         .testTarget(
+            name: "MetalCastCLITests",
+            dependencies: ["MetalCastCLI", "MetalCastCore"]
+        ),
+        .testTarget(
+            name: "MetalCastAppTests",
+            dependencies: ["MetalCastApp"]
+        ),
+        .testTarget(
+            name: "MetalCastMediaTests",
+            dependencies: ["MetalCastMedia"],
+            resources: [.copy("Fixtures")]
+        ),
+        .testTarget(
             name: "MetalCastCoreTests",
             dependencies: ["MetalCastCore"],
             path: "Tests/MetalCastCoreTests"

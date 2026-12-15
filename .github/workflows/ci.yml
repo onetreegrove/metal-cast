@@ -32,3 +32,14 @@ jobs:
           chmod +x Resources/adb
           ./build_app.sh --universal
           ls -lh output/
+
+      - name: Check packaged renderer without SwiftPM resources
+        run: |
+          mv .build "$RUNNER_TEMP/metalcast-build"
+          result=0
+          output/MetalCast.app/Contents/MacOS/MetalCast --check-renderer || result=$?
+          if [ "$result" = 77 ]; then
+            echo "::warning::No Metal device on runner, skipped pipeline initialization"
+          else
+            exit "$result"
+          fi

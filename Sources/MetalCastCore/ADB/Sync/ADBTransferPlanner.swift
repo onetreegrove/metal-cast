@@ -75,18 +75,8 @@ public enum ADBTransferPlanner {
     /// Verifies via `lstat` that `url` is an existing local regular file (not directory or symlink)
     /// and extracts its byte size and modification time.
     public static func verifyLocalRegularFile(_ url: URL) throws -> (fileSize: UInt64, mtime: Date?) {
-        var st = stat()
-        guard Darwin.lstat(url.path, &st) == 0 else {
-            let err = errno
-            throw ADBFileError.invalidFileName("无法读取本地文件 \(url.lastPathComponent): \(String(cString: strerror(err)))")
-        }
-        let mode = UInt32(st.st_mode) & UInt32(S_IFMT)
-        guard mode == UInt32(S_IFREG) else {
-            throw ADBFileError.invalidFileName("仅支持上传普通文件，已忽略: \(url.lastPathComponent)")
-        }
-        let sec = TimeInterval(st.st_mtimespec.tv_sec)
-        let nsec = TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
-        return (UInt64(max(0, st.st_size)), Date(timeIntervalSince1970: sec + nsec))
+        let source = try ADBLocalFileSnapshot(url)
+        return (source.size, source.mtime)
     }
 
     /// Computes upload conflict analysis against `existingRemoteNames` and intra-batch duplicates.
@@ -106,7 +96,7 @@ public enum ADBTransferPlanner {
 
         for url in localURLs {
             do {
-                let (fileSize, mtime) = try verifyLocalRegularFile(url)
+                let source = try ADBLocalFileSnapshot(url)
                 let fileName = url.lastPathComponent
                 try ADBPathUtils.validateUploadFileName(fileName)
 
@@ -121,8 +111,7 @@ public enum ADBTransferPlanner {
                         localURL: url,
                         targetFileName: fileName,
                         conflictResolution: .keepBoth,
-                        fileSize: fileSize,
-                        mtime: mtime
+                        source: source
                     )
                     do {
                         let candidate = try nextAvailableRenameCandidate(
@@ -161,8 +150,7 @@ public enum ADBTransferPlanner {
                             localURL: url,
                             targetFileName: fileName,
                             conflictResolution: .keepBoth,
-                            fileSize: fileSize,
-                            mtime: mtime
+                            source: source
                         )
                     )
                 }
@@ -325,6 +313,12 @@ public enum ADBMacFilePublisher {
         }
     }
 
+    /// Return errno immediately so the caller can retry only name collisions.
+    static func copyExclusive(from part: URL, to destination: URL) -> Int32 {
+        let flags = copyfile_flags_t(COPYFILE_DATA | COPYFILE_STAT | COPYFILE_EXCL | COPYFILE_NOFOLLOW)
+        return Darwin.copyfile(part.path, destination.path, nil, flags) == 0 ? 0 : errno
+    }
+
     public static func publishExclusive(
         partURL: URL,
         targetDirectory: URL,
@@ -356,13 +350,11 @@ public enum ADBMacFilePublisher {
                 if linkErr == EEXIST {
                     publishErrno = EEXIST
                 } else if linkErr == ENOTSUP || linkErr == EPERM || linkErr == EXDEV {
-                    var st = stat()
-                    if Darwin.lstat(destinationURL.path, &st) == 0 {
-                        publishErrno = EEXIST
-                    } else if Darwin.rename(partURL.path, destinationURL.path) == 0 {
+                    // A separate existence check followed by rename can clobber a concurrent writer.
+                    publishErrno = copyExclusive(from: partURL, to: destinationURL)
+                    if publishErrno == 0 {
+                        _ = Darwin.unlink(partURL.path)
                         return destinationURL
-                    } else {
-                        publishErrno = errno
                     }
                 } else {
                     publishErrno = linkErr

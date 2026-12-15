@@ -235,9 +235,65 @@ public enum ADBFileTaskKind: String, Sendable, Codable, Equatable {
     case delete
 }
 
+/// Compare both the opened file and its path with the original upload plan.
+struct ADBLocalFileSnapshot: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: UInt64
+    let seconds: Int
+    let nanoseconds: Int
+    let changeSeconds: Int
+    let changeNanoseconds: Int
+    var mtime: Date { Date(timeIntervalSince1970: Double(seconds) + Double(nanoseconds) / 1e9) }
+
+    init(_ url: URL, descriptor: Int32? = nil) throws {
+        var info = stat()
+        let result = descriptor.map { Darwin.fstat($0, &info) } ?? Darwin.lstat(url.path, &info)
+        guard result == 0 else {
+            throw ADBFileError.invalidFileName("无法读取本地文件 \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        guard UInt32(info.st_mode) & UInt32(S_IFMT) == UInt32(S_IFREG), info.st_size >= 0 else {
+            throw ADBFileError.invalidFileName("仅支持上传普通文件: \(url.lastPathComponent)")
+        }
+        device = info.st_dev
+        inode = info.st_ino
+        size = UInt64(info.st_size)
+        seconds = info.st_mtimespec.tv_sec
+        nanoseconds = info.st_mtimespec.tv_nsec
+        changeSeconds = info.st_ctimespec.tv_sec
+        changeNanoseconds = info.st_ctimespec.tv_nsec
+    }
+}
+
 public struct ADBUploadPlanItem: Sendable, Equatable {
+    let source: ADBLocalFileSnapshot?
+
+    public func renamed(to name: String) -> Self {
+        var copy = self
+        copy.targetFileName = name
+        return copy
+    }
+
+    func verifySource() throws {
+        let current = try ADBLocalFileSnapshot(localURL)
+        guard current == source, current.size == fileSize else {
+            throw ADBFileError.targetChanged("本地源文件已变化，请确认后重试上传")
+        }
+    }
+
+    init(localURL: URL, targetFileName: String, originalBaseName: String? = nil,
+         conflictResolution: ADBTransferConflictResolution = .keepBoth, source: ADBLocalFileSnapshot) {
+        self.localURL = localURL
+        self.targetFileName = targetFileName
+        self.originalBaseName = originalBaseName ?? targetFileName
+        self.conflictResolution = conflictResolution
+        self.source = source
+        self.fileSize = source.size
+        self.mtime = source.mtime
+    }
+
     public let localURL: URL
-    public let targetFileName: String
+    public private(set) var targetFileName: String
     public let originalBaseName: String
     public let conflictResolution: ADBTransferConflictResolution
     public let fileSize: UInt64
@@ -255,6 +311,7 @@ public struct ADBUploadPlanItem: Sendable, Equatable {
         self.targetFileName = targetFileName
         self.originalBaseName = originalBaseName ?? targetFileName
         self.conflictResolution = conflictResolution
+        self.source = try? ADBLocalFileSnapshot(localURL)
         self.fileSize = fileSize
         self.mtime = mtime
     }

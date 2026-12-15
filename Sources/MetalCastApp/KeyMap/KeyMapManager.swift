@@ -55,6 +55,8 @@ public final class KeyMapManager: ObservableObject {
     }
 
     @Published public var availablePresets: [KeyMapPreset] = []
+    @Published public private(set) var loadErrors: [String] = []
+    @Published public private(set) var revision = 0
     @Published public var isEnabled: Bool = true {
         didSet {
             guard !isRestoringState else { return }
@@ -154,6 +156,8 @@ public final class KeyMapManager: ObservableObject {
 
     public func refreshPresets() {
         profileCache.removeAll()
+        loadErrors.removeAll()
+        defer { revision &+= 1 }
         var presets: [KeyMapPreset] = []
         var seenFileNames = Set<String>()
 
@@ -168,7 +172,7 @@ public final class KeyMapManager: ObservableObject {
                     let fullPath = (dir as NSString).appendingPathComponent(file)
                     let displayName = friendlyName(for: file)
                     let shortTitle = extractShortTitle(from: displayName)
-                    let profile = loadProfile(from: fullPath)
+                    guard let profile = loadProfile(from: fullPath) else { continue }
                     let meta = extractProfileMetadata(from: profile)
 
                     presets.append(
@@ -210,6 +214,11 @@ public final class KeyMapManager: ObservableObject {
             print("🎮 [KeyMapManager] 成功加载按键映射配置: \(path)")
             return profile
         } catch {
+            let reason: String
+            if case DecodingError.dataCorrupted(let context) = error { reason = context.debugDescription }
+            else { reason = error.localizedDescription }
+            let message = "\(URL(fileURLWithPath: path).lastPathComponent) · \(reason)"
+            if !loadErrors.contains(message) { loadErrors.append(message) }
             print("❌ [KeyMapManager] 解析配置失败 \(path): \(error)")
             return nil
         }

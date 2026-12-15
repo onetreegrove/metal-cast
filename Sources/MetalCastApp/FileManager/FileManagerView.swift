@@ -542,7 +542,7 @@ public struct FileManagerView: View {
                         }
                         .buttonStyle(MCButtonStyle(.primary, compact: true))
                     } else if task.state == .pendingConfirmation && task.kind == .delete {
-                        Button("刷新并标记已核对") {
+                        Button("核对原目录") {
                             Task { await viewModel.confirmPendingDeleteTask(id: task.id) }
                         }
                         .buttonStyle(MCButtonStyle(.primary, compact: true))
@@ -551,7 +551,7 @@ public struct FileManagerView: View {
                             viewModel.revealInFinder(localURL)
                         }
                         .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                    } else if task.state == .failed || task.state == .cancelled {
+                    } else if (task.state == .failed || task.state == .cancelled) && task.deleteResults == nil {
                         Button("重试") {
                             Task { await viewModel.retryTask(id: task.id) }
                         }

@@ -18,9 +18,13 @@ public final class ScrcpyConnection: @unchecked Sendable {
     public var onVideoData: (@Sendable (Data) -> Void)?
     public var onAudioData: (@Sendable (Data) -> Void)?
     public var onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
+    public var onControlReady: (@Sendable () -> Void)?
+    public var onAudioUnavailable: (@Sendable () -> Void)?
     public var onDisconnected: (@Sendable () -> Void)?
 
     private var incomingConnections: [NWConnection] = []
+    private var expectedConnections: Int { 1 + (audioEnabled ? 1 : 0) + (controlEnabled ? 1 : 0) }
+    private var channelTimeout: DispatchWorkItem?
     private var videoBuffer = Data()
     private var videoReadOffset = 0
     private var audioBuffer = Data()
@@ -48,7 +52,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
             throw NSError(domain: "MetalCast", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid port \(port)"])
         }
 
-        let newListener = try NWListener(using: parameters, on: nwPort)
+        // adb reverse connects locally. Never expose the ordered channels on LAN interfaces.
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+        let newListener = try NWListener(using: parameters)
         self.listener = newListener
 
         newListener.newConnectionHandler = { [weak self] connection in
@@ -82,6 +88,13 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 switch state {
                 case .ready:
                     print("[ScrcpyConnection] 正在端口 \(nwPort) 监听连接 (Audio: \(self.audioEnabled ? "开启" : "关闭"))")
+                    let timeout = DispatchWorkItem { [weak self] in
+                        guard let self, self.incomingConnections.count < self.expectedConnections else { return }
+                        self.handleDisconnect()
+                        self.stop()
+                    }
+                    self.channelTimeout = timeout
+                    self.queue.asyncAfter(deadline: .now() + 15, execute: timeout)
                     finish(.success(()))
                 case .failed(let error):
                     print("[ScrcpyConnection] 监听器失败: \(error)")
@@ -99,9 +112,17 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     private func handleIncomingConnection(_ connection: NWConnection) {
         queue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self, !self.hasDisconnected, self.incomingConnections.count < self.expectedConnections else {
+                connection.cancel()
+                return
+            }
             self.incomingConnections.append(connection)
             let index = self.incomingConnections.count
+            if index == self.expectedConnections {
+                self.channelTimeout?.cancel()
+                self.listener?.cancel()
+                self.listener = nil
+            }
             print("[ScrcpyConnection] 建立新 Socket 连接 #\(index)")
             let isControl = self.controlEnabled && index == (self.audioEnabled ? 3 : 2)
             if isControl {
@@ -114,6 +135,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                                 done()
                             })
                         })
+                        self.onControlReady?()
                     }
                 }
             }
@@ -237,6 +259,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             if self.isAudioDisabledByDevice || isComplete || error != nil {
                 print("⚠️ [Audio Socket] 音频流关闭，视频与控制流继续保持: \(String(describing: error))")
                 if self.audioConnection === connection {
+                    self.onAudioUnavailable?()
                     self.audioConnection?.cancel()
                     self.audioConnection = nil
                 }
@@ -255,18 +278,16 @@ public final class ScrcpyConnection: @unchecked Sendable {
             audioReadOffset += 4
             isAudioHeaderReceived = true
 
-            let codecStr = String(data: codecRaw, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
-            print("🎵 [ScrcpyConnection] 接收到音频流 Codec 标识: '\(codecStr)'")
-
-            if codecRaw.allSatisfy({ $0 == 0 }) || codecStr.allSatisfy({ $0 == "\0" }) {
+            // Server reports capture disabled (0) or configuration error (1).
+            if codecRaw.elementsEqual([0, 0, 0, 0]) || codecRaw.elementsEqual([0, 0, 0, 1]) {
                 print("⚠️ [ScrcpyConnection] 设备端显式禁用了音频流 (系统低于 Android 11 或捕获失败)")
                 isAudioDisabledByDevice = true
                 audioBuffer.removeAll()
                 audioReadOffset = 0
-                audioConnection?.cancel()
-                audioConnection = nil
                 return
             }
+            let codecStr = String(data: codecRaw, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
+            print("🎵 [ScrcpyConnection] 接收到音频流 Codec 标识: '\(codecStr)'")
         }
 
         // 2. Framed audio packets: 12B Header (8B PTS/flags + 4B Length) + Payload
@@ -343,13 +364,16 @@ public final class ScrcpyConnection: @unchecked Sendable {
     }
 
     /// Sends a control message to the Android device
-    public func sendControlMessage(_ message: ControlMessage) {
+    public func sendControlMessage(_ message: ControlMessage, completion: (@Sendable (Bool) -> Void)? = nil) {
         let data = message.serialize()
         queue.async { [weak self] in
-            self?.controlConnection?.send(content: data, completion: .contentProcessed { error in
-                if let err = error {
-                    print("[ScrcpyConnection] Send failed: \(err)")
-                }
+            guard let self, !self.hasDisconnected, let control = self.controlConnection else {
+                completion?(false)
+                return
+            }
+            control.send(content: data, completion: .contentProcessed { error in
+                if let error { print("[ScrcpyConnection] Send failed: \(error)") }
+                completion?(error == nil)
             })
         }
     }
@@ -363,32 +387,36 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     public func stop() {
         playbackControl.disconnected()
-        queue.async { [weak self] in
-            self?.playbackControl.disconnected()
-            self?.listener?.cancel()
-            self?.listener = nil
-            self?.videoConnection?.cancel()
-            self?.videoConnection = nil
-            self?.audioConnection?.cancel()
-            self?.audioConnection = nil
-            self?.controlConnection?.cancel()
-            self?.controlConnection = nil
-            self?.incomingConnections.forEach { $0.cancel() }
-            self?.incomingConnections.removeAll()
-            self?.videoBuffer.removeAll()
-            self?.videoReadOffset = 0
-            self?.audioBuffer.removeAll()
-            self?.audioReadOffset = 0
-            self?.controlBuffer.removeAll()
-            self?.isHeaderReceived = false
-            self?.isAudioHeaderReceived = false
-            self?.isAudioDisabledByDevice = false
-            self?.hasDisconnected = true
-            self?.onVideoData = nil
-            self?.onAudioData = nil
-            self?.onDeviceName = nil
-            self?.onDisconnected = nil
-            self?.onDeviceMessage = nil
+        queue.async { [self] in
+            channelTimeout?.cancel()
+            channelTimeout = nil
+            playbackControl.disconnected()
+            listener?.cancel()
+            listener = nil
+            videoConnection?.cancel()
+            videoConnection = nil
+            audioConnection?.cancel()
+            audioConnection = nil
+            controlConnection?.cancel()
+            controlConnection = nil
+            incomingConnections.forEach { $0.cancel() }
+            incomingConnections.removeAll()
+            videoBuffer.removeAll()
+            videoReadOffset = 0
+            audioBuffer.removeAll()
+            audioReadOffset = 0
+            controlBuffer.removeAll()
+            isHeaderReceived = false
+            isAudioHeaderReceived = false
+            isAudioDisabledByDevice = false
+            hasDisconnected = true
+            onControlReady = nil
+            onAudioUnavailable = nil
+            onVideoData = nil
+            onAudioData = nil
+            onDeviceName = nil
+            onDisconnected = nil
+            onDeviceMessage = nil
         }
     }
 }

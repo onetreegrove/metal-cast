@@ -266,20 +266,29 @@ public struct ADBSyncClient: Sendable {
         }
     }
 
+    @discardableResult
     public func sendFile(
         connection: ADBSocketConnection,
         localFileURL: URL,
         remoteTempPath: String,
         mtime: Date?,
+        plan: ADBUploadPlanItem? = nil,
         idleTimeout: TimeInterval = transferIdleTimeout,
         onProgress: @escaping @Sendable (UInt64) -> Void
-    ) async throws {
+    ) async throws -> UInt64 {
         let sendSpec = "\(remoteTempPath),33188"
         let specBytes = Data(sendSpec.utf8)
         try validatePathLength(specBytes)
 
-        let fileHandle = try FileHandle(forReadingFrom: localFileURL)
-        defer { try? fileHandle.close() }
+        let descriptor = Darwin.open(localFileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw ADBFileError.invalidFileName("无法打开本地文件: \(String(cString: strerror(errno)))")
+        }
+        defer { Darwin.close(descriptor) }
+        let source = try ADBLocalFileSnapshot(localFileURL, descriptor: descriptor)
+        if let plan, plan.source != source || plan.fileSize != source.size {
+            throw ADBFileError.targetChanged("上传前本地源文件已变化")
+        }
 
         try await sendSyncPathRequest(
             connection: connection,
@@ -291,13 +300,13 @@ public struct ADBSyncClient: Sendable {
 
         enum SendRaceEvent: Sendable {
             case serverOkay
-            case writerDone
+            case writerDone(UInt64)
         }
 
         let mtimeU32 = Self.clampMtimeToUInt32(mtime)
         let doneState = SendDoneState()
 
-        try await withThrowingTaskGroup(of: SendRaceEvent.self) { group in
+        return try await withThrowingTaskGroup(of: SendRaceEvent.self) { group -> UInt64 in
             // 1. Reader task: listens for early FAIL during streaming or OKAY after DONE.
             group.addTask {
                 let tagData = try await connection.readExact(4, timeout: nil, stage: "SEND")
@@ -328,7 +337,7 @@ public struct ADBSyncClient: Sendable {
                 var totalSent: UInt64 = 0
                 var lastProgressTime = Date.distantPast
                 var lastReportedBytes: UInt64 = 0
-                let fd = fileHandle.fileDescriptor
+                let fd = descriptor
                 var packetBuffer = [UInt8](repeating: 0, count: 8 + Self.maxDataChunkBytes)
                 packetBuffer[0] = 0x44 // 'D'
                 packetBuffer[1] = 0x41 // 'A'
@@ -356,6 +365,9 @@ public struct ADBSyncClient: Sendable {
                         break
                     }
 
+                    guard UInt64(bytesRead) <= source.size - totalSent else {
+                        throw ADBFileError.targetChanged("传输期间本地文件变大")
+                    }
                     let len = UInt32(bytesRead)
                     packetBuffer[4] = UInt8(len & 0xFF)
                     packetBuffer[5] = UInt8((len >> 8) & 0xFF)
@@ -376,6 +388,11 @@ public struct ADBSyncClient: Sendable {
                     }
                 }
 
+                guard totalSent == source.size,
+                      try ADBLocalFileSnapshot(localFileURL, descriptor: fd) == source,
+                      try ADBLocalFileSnapshot(localFileURL) == source else {
+                    throw ADBFileError.targetChanged("传输期间本地源文件已变化，已取消提交")
+                }
                 if totalSent != lastReportedBytes {
                     onProgress(totalSent)
                 }
@@ -385,7 +402,7 @@ public struct ADBSyncClient: Sendable {
                 doneFrame.appendUInt32LE(mtimeU32)
                 doneState.markSendingDone()
                 try await connection.writeAll(doneFrame, timeout: idleTimeout, stage: "SEND")
-                return .writerDone
+                return .writerDone(totalSent)
             }
 
             guard let first = try await group.next() else {
@@ -398,12 +415,13 @@ public struct ADBSyncClient: Sendable {
                     group.cancelAll()
                     throw ADBFileError.protocolError(stage: "SEND", detail: "服务端在发送 DONE 前提前返回 OKAY")
                 }
-                guard let second = try await group.next(), case .writerDone = second else {
+                guard let second = try await group.next(), case .writerDone(let sent) = second else {
                     group.cancelAll()
                     throw ADBFileError.protocolError(stage: "SEND", detail: "上传写入状态异常结束")
                 }
                 group.cancelAll()
-            case .writerDone:
+                return sent
+            case .writerDone(let sent):
                 // Enforce idleTimeout while awaiting final OKAY/FAIL after DONE.
                 group.addTask {
                     try await Task.sleep(nanoseconds: UInt64(max(0.05, idleTimeout) * 1_000_000_000))
@@ -414,6 +432,7 @@ public struct ADBSyncClient: Sendable {
                     throw ADBFileError.protocolError(stage: "SEND", detail: "上传确认异常结束")
                 }
                 group.cancelAll()
+                return sent
             }
         }
     }

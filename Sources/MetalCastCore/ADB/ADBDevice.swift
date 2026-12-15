@@ -11,7 +11,10 @@ public struct ADBDevice: Identifiable, Sendable, Equatable, Hashable {
         transportId.map { "tid:\($0)" } ?? "serial:\(serial)"
     }
 
-    public var id: String { selectionKey }
+    // Transport IDs are only unique during one adb server lifetime.
+    public var fileWindowKey: String { "\(serial.utf8.count):\(serial):\(selectionKey)" }
+
+    public var id: String { fileWindowKey }
 
     public var isWifi: Bool {
         serial.contains(":") || serial.contains(".")
@@ -89,17 +92,18 @@ public struct ADBDevice: Identifiable, Sendable, Equatable, Hashable {
         previousOnlineSerials: Set<String>
     ) -> ADBDevice? {
         let online = devices.filter { $0.state == .device }
-        if let guid = pairedGuid, !guid.isEmpty,
-           let guidMatched = online.first(where: { $0.serial.contains(guid) }) {
-            return guidMatched
+        if let guid = pairedGuid.map(DiscoveredWirelessDevice.instanceName), !guid.isEmpty {
+            let matches = online.filter { DiscoveredWirelessDevice.instanceName($0.serial) == guid }
+            return matches.count == 1 ? matches.first : nil
         }
 
         let normalizedHost = DiscoveredWirelessDevice.parseEndpoint(pairedHostIP).ip
         guard !normalizedHost.isEmpty else { return nil }
-        return online.first { device in
+        let matches = online.filter { device in
             device.isWifi &&
             !previousOnlineSerials.contains(device.serial) &&
             DiscoveredWirelessDevice.parseEndpoint(device.serial).ip == normalizedHost
         }
+        return matches.count == 1 ? matches.first : nil
     }
 }

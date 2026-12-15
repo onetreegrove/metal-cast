@@ -1,11 +1,24 @@
 import AppKit
 import MetalCastCore
+import MetalKit
+import MetalCastMedia
 import SwiftUI
 
 @main
 struct MetalCastApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @Environment(\.openWindow) private var openWindow
+
+    init() {
+        // Exercise the packaged renderer without opening a window or starting ADB.
+        if CommandLine.arguments.contains("--check-renderer") {
+            guard MTLCreateSystemDefaultDevice() != nil else { exit(77) }
+            let view = MTKView(frame: CGRect(x: 0, y: 0, width: 64, height: 64))
+            guard MetalRenderer(metalView: view) != nil else { exit(1) }
+            print("Metal renderer ready")
+            exit(0)
+        }
+    }
 
     var body: some Scene {
         Window("MetalCast 控制中心", id: AppDelegate.dashboardWindowID) {
@@ -37,10 +50,10 @@ private struct MenuBarMenuView: View {
 
     var body: some View {
         if session.isRunning {
-            Text("投屏中 · \(session.mirroringDeviceDisplayName ?? "设备")")
+            Text("\(session.isStreaming ? "投屏中" : "连接中") · \(session.mirroringDeviceDisplayName ?? "设备")")
             Button("显示投屏窗口") {
                 session.focusMirrorWindow()
-            }
+            }.disabled(!session.isStreaming)
             if session.autoClickActive { Button("停止连点或录制") { session.stopAutoClick() } }
             Button("停止投屏") {
                 session.stopMirroring()

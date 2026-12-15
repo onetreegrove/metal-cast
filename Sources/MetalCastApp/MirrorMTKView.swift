@@ -96,6 +96,10 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         window?.acceptsMouseMovedEvents = true
     }
 
+    func showFeedback(_ text: String) {
+        hudView.show(message: text, isActive: false, isTemporaryReleased: false, autoHideDelay: 4)
+    }
+
     private func setupDragAndDrop() {
         registerForDraggedTypes([.fileURL])
     }
@@ -370,6 +374,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     // MARK: - Drag and Drop (File push & APK silent install)
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !isReadOnly, !serial.isEmpty else { return [] }
         let pboard = sender.draggingPasteboard
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         if pboard.canReadObject(forClasses: [NSURL.self], options: options) {
@@ -384,33 +389,40 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return false
         }
         let items = rawItems.filter(\.isFileURL)
-        guard !items.isEmpty, !serial.isEmpty else {
+        guard !isReadOnly, !items.isEmpty, !serial.isEmpty else {
             return false
         }
 
-        for fileUrl in items {
-            let path = fileUrl.path
-            let filename = fileUrl.lastPathComponent
-
-            Task {
-                if fileUrl.pathExtension.lowercased() == "apk" {
-                    print("📦 [Drag&Drop] 正在静默安装 APK: \(filename) ...")
-                    do {
-                        try await ADBManager.shared.installApk(serial: self.serial, apkPath: path)
-                        print("✅ [Drag&Drop] APK 安装成功: \(filename)")
-                    } catch {
-                        print("❌ [Drag&Drop] APK 安装失败: \(error.localizedDescription)")
-                    }
-                } else {
-                    let remoteDestination = "/sdcard/Download/\(filename)"
-                    print("📤 [Drag&Drop] 正在推送文件到 Android 手机: \(remoteDestination) ...")
-                    do {
-                        try await ADBManager.shared.push(serial: self.serial, localPath: path, remotePath: remoteDestination)
-                        print("✅ [Drag&Drop] 文件推送成功: \(filename)")
-                    } catch {
-                        print("❌ [Drag&Drop] 文件推送失败: \(error.localizedDescription)")
-                    }
+        let session = SessionManager.shared
+        let matches = session.devices.filter { $0.serial == serial && $0.state == .device }
+        guard session.isStreaming, matches.count == 1, let device = matches.first else {
+            showFeedback("请等待设备就绪后再拖放")
+            return false
+        }
+        let files = items.filter { $0.pathExtension.lowercased() != "apk" }
+        let packages = items.filter { $0.pathExtension.lowercased() == "apk" }
+        if !files.isEmpty && device.transportId == nil {
+            showFeedback("设备缺少 transport_id，无法安全上传")
+            return false
+        }
+        let canContinue = { [weak self] in
+            guard let self, !self.isReadOnly, self.serial == device.serial else { return false }
+            return session.isStreaming && session.mirroringSerial == device.serial &&
+                session.devices.contains { $0.id == device.id && $0.state == .device }
+        }
+        Task { @MainActor [weak self] in
+            for package in packages {
+                guard canContinue() else { return }
+                self?.showFeedback("正在安装 \(package.lastPathComponent)")
+                do {
+                    try await ADBManager.shared.installApk(serial: device.serial, apkPath: package.path)
+                    self?.showFeedback("已安装 \(package.lastPathComponent)")
+                } catch {
+                    self?.showFeedback("安装失败 · \(error.localizedDescription)")
                 }
+            }
+            if !files.isEmpty, canContinue() {
+                await FileManagerWindowCoordinator.shared.uploadDroppedFiles(files, to: device, canContinue: canContinue)
             }
         }
         return true

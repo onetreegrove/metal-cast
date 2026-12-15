@@ -1,0 +1,80 @@
+import CoreMedia
+import Foundation
+import Testing
+import MetalCastMedia
+
+@Suite("Media")
+struct MediaTests {
+    private final class Received: @unchecked Sendable {
+        var formats = 0
+        var samples: [CMSampleBuffer] = []
+    }
+
+    // Each fixture is one synthetic 640x480 testsrc2 picture encoded with
+    // libx264/libx265. The number in the file name is the slice count.
+    private func fixture(_ codec: VideoCodec, _ count: Int) throws -> Data {
+        let url = try #require(Bundle.module.url(forResource: String(count), withExtension: codec.rawValue,
+                                                subdirectory: "Fixtures"))
+        return try Data(contentsOf: url)
+    }
+
+    @Test("One packet produces one length-prefixed sample", arguments: [VideoCodec.h264, .h265], [1, 4])
+    func packet(codec: VideoCodec, slices: Int) throws {
+        let parser = AnnexBParser(codec: codec)
+        let received = Received()
+        parser.onFormatDescription = { _ in received.formats += 1 }
+        parser.onSampleBuffer = { received.samples.append($0) }
+        parser.parsePacket(try fixture(codec, slices))
+        #expect(received.formats == 1)
+        try #require(received.samples.count == 1)
+        let sample = received.samples[0]
+        let format = try #require(CMSampleBufferGetFormatDescription(sample))
+        #expect(CMVideoFormatDescriptionGetDimensions(format).width == 640)
+        let block = try #require(CMSampleBufferGetDataBuffer(sample))
+        var offset = 0
+        let size = CMBlockBufferGetDataLength(block)
+        for _ in 0..<slices {
+            var length: UInt32 = 0
+            try #require(CMBlockBufferCopyDataBytes(block, atOffset: offset, dataLength: 4, destination: &length) == noErr)
+            try #require(length != 0)
+            offset += 4 + Int(length.bigEndian)
+        }
+        #expect(offset == size)
+    }
+
+    @Test("Two fragmented multi-slice pictures include the trailing access unit", arguments: [VideoCodec.h264, .h265])
+    func stream(codec: VideoCodec) throws {
+        let parser = AnnexBParser(codec: codec)
+        let received = Received()
+        parser.onSampleBuffer = { received.samples.append($0) }
+        let frame = try fixture(codec, 4)
+        let bytes = frame + frame
+        for index in stride(from: 0, to: bytes.count, by: 127) {
+            let end = min(index + 127, bytes.count)
+            parser.parse(chunk: bytes[index..<end], endOfStream: end == bytes.count)
+        }
+        #expect(received.samples.count == 2)
+    }
+
+    @Test("Late registration replays the cached configuration once")
+    func cachedFormat() throws {
+        let parser = AnnexBParser()
+        let data = try fixture(.h264, 1)
+        parser.parsePacket(data)
+        let received = Received()
+        parser.onFormatDescription = { _ in received.formats += 1 }
+        parser.parsePacket(data)
+        #expect(received.formats == 1)
+    }
+
+    @Test("Screenshots taken in the same second keep distinct files and report write errors")
+    func screenshots() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let date = Date()
+        let urls = try (1...3).map { try ScreenshotStore.write(Data([$0]), to: folder, date: date) }
+        #expect(Set(urls).count == 3)
+        #expect(try Data(contentsOf: urls[0]) == Data([1]))
+        #expect(throws: Error.self) { try ScreenshotStore.write(Data(), to: urls[0]) }
+    }
+}

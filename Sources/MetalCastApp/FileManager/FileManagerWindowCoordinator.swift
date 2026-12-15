@@ -32,7 +32,7 @@ public final class FileManagerWindowCoordinator: ObservableObject {
     }
 
     public func isWindowOpen(for device: ADBDevice) -> Bool {
-        if openWindowKeys.contains(device.selectionKey) {
+        if openWindowKeys.contains(device.fileWindowKey) {
             return true
         }
         return controllers.values.contains { $0.viewModel.boundDevice.serial == device.serial }
@@ -71,21 +71,27 @@ public final class FileManagerWindowCoordinator: ObservableObject {
     }
 
     public func openOrFocus(device: ADBDevice) {
-        guard device.state == .device, device.transportId != nil else { return }
-        let key = device.selectionKey
+        guard let model = focusOrCreate(device: device) else { return }
+        Task { await model.openIfNeeded() }
+    }
 
-        if let existing = controllers[key] {
+    public func uploadDroppedFiles(_ urls: [URL], to device: ADBDevice, canContinue: @escaping () -> Bool) async {
+        guard canContinue(), let model = focusOrCreate(device: device) else { return }
+        await model.openIfNeeded()
+        guard canContinue(), model.boundDevice.id == device.id else { return }
+        await model.uploadToDownloads(urls, canContinue: canContinue)
+    }
+
+    private func focusOrCreate(device: ADBDevice) -> FileManagerViewModel? {
+        guard device.state == .device, device.transportId != nil else { return nil }
+        let key = device.fileWindowKey
+
+        // The same serial can reconnect with a new transport ID. A reused
+        // transport ID must never cause a different serial's window to open.
+        if let existing = controllers[key] ?? controllers.values.first(where: { $0.viewModel.boundDevice.serial == device.serial }) {
+            existing.viewModel.updateReboundDevice(device)
             focusController(existing)
-            return
-        }
-
-        // Enforce single window per physical device even if transport_id changed while previous window stayed open.
-        if let existingSameSerial = controllers.values.first(where: { $0.viewModel.boundDevice.serial == device.serial }) {
-            let oldKey = existingSameSerial.viewModel.bindingKey
-            rebindWindowKey(from: oldKey, to: key)
-            existingSameSerial.viewModel.updateReboundDevice(device)
-            focusController(existingSameSerial)
-            return
+            return existing.viewModel
         }
 
         let viewModel = FileManagerViewModel(device: device, bindingKey: key, fileService: .shared)
@@ -101,9 +107,7 @@ public final class FileManagerWindowCoordinator: ObservableObject {
 
         focusController(controller)
 
-        Task { @MainActor in
-            await viewModel.openInitialSession()
-        }
+        return viewModel
     }
 
     private func rebindWindowKey(from oldKey: String, to newKey: String) {

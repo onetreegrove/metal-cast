@@ -45,6 +45,17 @@ public actor ADBManager {
         return lines.compactMap { ADBDevice.parse(deviceLine: $0) }
     }
 
+    /// Reject missing, empty and incomplete packages before touching an existing device service.
+    public func pushServer(serial: String, localPath: String, remotePath: String) async throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: localPath), options: .mappedIfSafe)
+        guard data.starts(with: [0x50, 0x4b, 0x03, 0x04]),
+              data.range(of: Data("classes.dex".utf8)) != nil,
+              data.suffix(65_557).range(of: Data([0x50, 0x4b, 0x05, 0x06])) != nil else {
+            throw ADBError.pushFailed("scrcpy-server 资源为空或不完整，请检查安装包")
+        }
+        try await push(serial: serial, localPath: localPath, remotePath: remotePath)
+    }
+
     /// Pushes a local file to the remote Android device
     public func push(serial: String, localPath: String, remotePath: String) async throws {
         let result = try await runner.run(args: ["-s", serial, "push", localPath, remotePath])
@@ -538,6 +549,7 @@ public actor ADBManager {
         clipboardAutosync: Bool = true,
         captureOrientation: String? = nil,
         scid: UInt32? = nil,
+        onExit: (@Sendable (Int32) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) throws -> Process {
         let args = Self.buildServerArgs(
@@ -562,7 +574,7 @@ public actor ADBManager {
             scid: scid
         )
 
-        return try runner.spawn(args: args, onOutput: onLog)
+        return try runner.spawn(args: args, onExit: onExit, onOutput: onLog)
     }
 }
 

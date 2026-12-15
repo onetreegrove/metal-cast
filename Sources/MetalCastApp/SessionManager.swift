@@ -36,6 +36,7 @@ private final class StreamTelemetryAccumulator: @unchecked Sendable {
     private var windowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var videoBytes: Int = 0
     private var decodedFrames: Int = 0
+    private var hasDecodedFrame = false
     private var latencySumMs: Double = 0
     private var width: Int = 0
     private var height: Int = 0
@@ -46,11 +47,14 @@ private final class StreamTelemetryAccumulator: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordDecodedFrame(latencyMs: Double) {
+    func recordDecodedFrame(latencyMs: Double) -> Bool {
         lock.lock()
         decodedFrames += 1
         latencySumMs += latencyMs
+        let first = !hasDecodedFrame
+        hasDecodedFrame = true
         lock.unlock()
+        return first
     }
 
     func recordResolution(width: Int, height: Int) {
@@ -95,9 +99,16 @@ public final class SessionManager: ObservableObject {
     @Published public var isPairingWireless = false
     @Published public var isSwitchingWireless = false
     private var wirelessScanDepth = 0
-    @Published public var isRunning = false
+    @Published public private(set) var isRunning = false
+    @Published public private(set) var isStreaming = false
+    private var receivedFrame = false
+    private var controlReady = false
+    private var screenOffWhenReady = false
+    private var startupTimeout: Task<Void, Never>?
+    private var audioStatus = "关闭"
     @Published public private(set) var mirroringSerial: String?
     @Published public private(set) var liveTelemetry = LiveStreamTelemetry()
+    @Published public private(set) var wirelessEndpointHistory = WirelessEndpointSnapshot()
     @Published public var statusMessage = "就绪"
 
     private enum PrefKey {
@@ -200,11 +211,8 @@ public final class SessionManager: ObservableObject {
         didSet {
             guard !isRestoringPreferences else { return }
             UserDefaults.standard.set(clipboardSyncEnabled, forKey: PrefKey.clipboardSyncEnabled)
-            guard isRunning, !activeSessionReadOnly else { return }
-            if clipboardSyncEnabled, let activeConnection {
-                ClipboardManager.shared.startMonitoring(connection: activeConnection)
-            } else {
-                ClipboardManager.shared.stopMonitoring()
+            if isRunning && !activeSessionReadOnly && oldValue != clipboardSyncEnabled {
+                stopMirroring(finalStatus: "剪贴板设置已更改，请重新投屏")
             }
         }
     }
@@ -224,6 +232,9 @@ public final class SessionManager: ObservableObject {
         didSet {
             guard !isRestoringPreferences else { return }
             UserDefaults.standard.set(readOnlyMode, forKey: PrefKey.readOnlyMode)
+            if isRunning && oldValue != readOnlyMode {
+                stopMirroring(finalStatus: "只读设置已更改，请重新投屏")
+            }
         }
     }
     @Published public var captureOrientation: MirrorCaptureOrientation = .auto {
@@ -280,6 +291,7 @@ public final class SessionManager: ObservableObject {
         return (trimmed as NSString).abbreviatingWithTildeInPath
     }
 
+    private let wirelessEndpointStore = WirelessEndpointStore()
     private var isRestoringPreferences = false
     private var activeSessionReadOnly = false
 
@@ -333,6 +345,7 @@ public final class SessionManager: ObservableObject {
         invertScroll = loadBool(PrefKey.invertScroll, from: defaults, default: false)
         screenshotCopyOnly = loadBool(PrefKey.screenshotCopyOnly, from: defaults, default: false)
         screenshotDirectoryPath = defaults.string(forKey: PrefKey.screenshotDirectoryPath) ?? ""
+        wirelessEndpointHistory = wirelessEndpointStore.load()
     }
 
     private func loadBool(_ key: String, from defaults: UserDefaults, default fallback: Bool) -> Bool {
@@ -388,6 +401,8 @@ public final class SessionManager: ObservableObject {
                     case .snapshot(_, let list, _):
                         self.applyDeviceList(list)
                     case .disconnected(_, let reason):
+                        self.devices = []
+                        self.selectedDevice = nil
                         self.statusMessage = "ADB 设备跟踪已断开: \(reason)"
                     }
                 }
@@ -422,11 +437,11 @@ public final class SessionManager: ObservableObject {
 
     private func applyDeviceList(_ list: [ADBDevice]) {
         self.devices = list
-        if let current = selectedDevice,
-           let matched = list.first(where: { $0.selectionKey == current.selectionKey }) {
-            self.selectedDevice = matched
-        } else if selectedDevice == nil || !list.contains(where: { $0.selectionKey == selectedDevice?.selectionKey }) {
-            self.selectedDevice = list.first(where: { $0.state == .device })
+        if let current = selectedDevice {
+            selectedDevice = list.first(where: { $0.id == current.id })
+                ?? list.first(where: { $0.serial == current.serial && $0.state == .device })
+        } else {
+            selectedDevice = list.first(where: { $0.state == .device })
         }
     }
 
@@ -448,7 +463,8 @@ public final class SessionManager: ObservableObject {
         }
     }
 
-    private func performWirelessScan() async {
+    @discardableResult
+    private func performWirelessScan() async -> [DiscoveredWirelessDevice] {
         wirelessScanDepth += 1
         isScanningWireless = true
         defer {
@@ -459,8 +475,10 @@ public final class SessionManager: ObservableObject {
         do {
             let list = try await ADBManager.shared.getMdnsServices()
             self.discoveredWirelessDevices = list
+            return list
         } catch {
             print("⚠️ [Session] 扫描无线设备失败: \(error.localizedDescription)")
+            return []
         }
     }
 
@@ -469,15 +487,31 @@ public final class SessionManager: ObservableObject {
         await performWirelessScan()
     }
 
+    public func rememberWirelessConnectEndpoint(ip: String, port: Int) {
+        if let updated = wirelessEndpointStore.saveConnectEndpoint(ip: ip, port: port) {
+            wirelessEndpointHistory = updated
+        }
+    }
+
+    public func rememberWirelessPairEndpoint(ip: String, port: Int) {
+        if let updated = wirelessEndpointStore.savePairEndpoint(ip: ip, port: port) {
+            wirelessEndpointHistory = updated
+        }
+    }
+
     @discardableResult
     public func connectWifi(ip: String, port: Int = 5555) async -> Bool {
-        let normalizedIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = ADBManager.formatEndpointTarget(ip: normalizedIP, port: port)
+        guard let endpoint = WirelessEndpoint(ip: ip, port: port) else {
+            statusMessage = "Wi-Fi 连接地址或端口无效"
+            return false
+        }
+        let target = ADBManager.formatEndpointTarget(ip: endpoint.ip, port: endpoint.port)
         do {
             statusMessage = "正在通过 Wi-Fi 连接 \(target) ..."
-            let success = try await ADBManager.shared.connectWifi(ip: normalizedIP, port: port)
+            let success = try await ADBManager.shared.connectWifi(ip: endpoint.ip, port: endpoint.port)
             await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
             if success {
+                rememberWirelessConnectEndpoint(ip: endpoint.ip, port: endpoint.port)
                 if let matched = devices.first(where: { $0.serial == target && $0.state == .device }) {
                     selectedDevice = matched
                 }
@@ -517,6 +551,10 @@ public final class SessionManager: ObservableObject {
                 return .failed(msg)
             }
 
+            if let endpoint = WirelessEndpoint(address: normalizedAddress) {
+                rememberWirelessPairEndpoint(ip: endpoint.ip, port: endpoint.port)
+            }
+
             statusMessage = "配对成功，正在自动扫描并连接无线调试端口..."
             let retryDelaysNs: [UInt64] = [450_000_000, 750_000_000, 900_000_000]
             var lastConnectError: Error?
@@ -534,14 +572,19 @@ public final class SessionManager: ObservableObject {
                     previousOnlineSerials: previousOnlineSerials
                 ) {
                     selectedDevice = autoConnected
-                    await performWirelessScan()
+                    let services = await performWirelessScan()
+                    if let endpoint = DiscoveredWirelessDevice.endpointForOnlineDevice(
+                        serial: autoConnected.serial, pairedGuid: res.pairedGuid, services: services
+                    ) {
+                        rememberWirelessConnectEndpoint(ip: endpoint.ip, port: endpoint.port)
+                    }
                     statusMessage = "🎉 配对并自动连接成功: \(autoConnected.serial)"
                     return .pairedAndConnected(address: normalizedAddress, connectedTarget: autoConnected.serial)
                 }
 
-                await performWirelessScan()
+                let services = await performWirelessScan()
                 if let candidate = DiscoveredWirelessDevice.selectConnectCandidate(
-                    from: discoveredWirelessDevices,
+                    from: services,
                     pairedHostIP: pairedHostIP,
                     pairedGuid: res.pairedGuid
                 ) {
@@ -565,6 +608,7 @@ public final class SessionManager: ObservableObject {
                             previousOnlineSerials: previousOnlineSerials
                         )
                     if connected || matchedDevice != nil {
+                        rememberWirelessConnectEndpoint(ip: candidate.ip, port: candidate.port)
                         if let matchedDevice {
                             selectedDevice = matchedDevice
                         }
@@ -618,6 +662,7 @@ public final class SessionManager: ObservableObject {
         statusMessage = "正在为 \(device.model ?? device.serial) 切换无线免插线模式..."
         do {
             let ip = try await ADBManager.shared.switchToWireless(serial: device.serial)
+            rememberWirelessConnectEndpoint(ip: ip, port: 5555)
             await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
             let wifiSerial = "\(ip):5555"
             if let wifiDevice = devices.first(where: { $0.serial == wifiSerial && $0.state == .device }) {
@@ -656,13 +701,17 @@ public final class SessionManager: ObservableObject {
         let launchAudioVolume = audioVolume
         let launchReadOnly = readOnlyMode
         let launchControl = !launchReadOnly
+        let launchClipboard = launchControl && clipboardSyncEnabled
         let launchStayAwake = stayAwake
         let launchPowerOffOnClose = powerOffOnClose
         let launchShowTouches = showTouches
         let launchOrientation = captureOrientation
-        let launchScreenOffOnStart = screenOffOnStart
+        screenOffWhenReady = launchControl && screenOffOnStart
 
         activeSessionReadOnly = launchReadOnly
+        receivedFrame = false
+        controlReady = false
+        audioStatus = launchAudioEnabled ? "开启" : "关闭"
         isRunning = true
         mirroringSerial = device.serial
         currentSerial = device.serial
@@ -683,7 +732,7 @@ public final class SessionManager: ObservableObject {
             }
 
             let serverRemotePath = "/data/local/tmp/scrcpy-server.jar"
-            try await ADBManager.shared.push(serial: device.serial, localPath: serverLocalPath, remotePath: serverRemotePath)
+            try await ADBManager.shared.pushServer(serial: device.serial, localPath: serverLocalPath, remotePath: serverRemotePath)
             guard isRunning && sessionGeneration == gen else { return }
 
             // 2. 建立隧道
@@ -729,7 +778,7 @@ public final class SessionManager: ObservableObject {
             connection.onDeviceMessage = { [weak self] msg in
                 if case .clipboard(let text) = msg {
                     Task { @MainActor [weak self] in
-                        guard let self, self.clipboardSyncEnabled, !self.activeSessionReadOnly else { return }
+                        guard let self, self.sessionGeneration == gen, self.isStreaming, launchClipboard, self.clipboardSyncEnabled else { return }
                         ClipboardManager.shared.handleDeviceClipboard(text)
                     }
                 }
@@ -747,71 +796,10 @@ public final class SessionManager: ObservableObject {
                 decoder?.decode(sampleBuffer: sample)
             }
 
-            do {
-                try await connection.startListening()
-            } catch {
-                connection.stop()
-                decoder.invalidateAsync()
-                localAudioPlayer?.stopAsync()
-                throw error
-            }
-            guard isRunning && sessionGeneration == gen else {
-                connection.stop()
-                decoder.invalidateAsync()
-                localAudioPlayer?.stopAsync()
-                Task { try? await ADBManager.shared.removeReverse(serial: device.serial, remoteSocket: socketName) }
-                return
-            }
-
-            // 5. 启动 Android 端 Server
-            let proc: Process
-            do {
-                proc = try await ADBManager.shared.executeServer(
-                    serial: device.serial,
-                    serverRemotePath: serverRemotePath,
-                    maxSize: launchResolution,
-                    bitRate: launchBitrate,
-                    maxFps: launchFps,
-                    control: launchControl,
-                    audio: launchAudioEnabled,
-                    audioCodec: "raw",
-                    audioSource: launchAudioSource.rawValue,
-                    audioDup: launchAudioDup,
-                    videoCodec: launchCodec,
-                    stayAwake: launchStayAwake,
-                    powerOffOnClose: launchPowerOffOnClose,
-                    showTouches: launchShowTouches,
-                    clipboardAutosync: true,
-                    captureOrientation: launchOrientation.serverArg,
-                    scid: scid,
-                    onLog: { log in
-                        let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !clean.isEmpty {
-                            print("📱 [Server Log] \(clean)")
-                        }
-                    }
-                )
-            } catch {
-                connection.stop()
-                decoder.invalidateAsync()
-                localAudioPlayer?.stopAsync()
-                throw error
-            }
-
-            guard isRunning && sessionGeneration == gen else {
-                if proc.isRunning { proc.terminate() }
-                connection.stop()
-                decoder.invalidateAsync()
-                localAudioPlayer?.stopAsync()
-                Task { try? await ADBManager.shared.removeReverse(serial: device.serial, remoteSocket: socketName) }
-                return
-            }
-
             self.currentParser = parser
             self.currentDecoder = decoder
             self.audioPlayer = localAudioPlayer
             self.activeConnection = connection
-            self.activeProcess = proc
 
             let winController = MirrorWindowController(
                 serial: device.serial,
@@ -822,6 +810,10 @@ public final class SessionManager: ObservableObject {
             winController.setAlwaysOnTop(alwaysOnTop)
             winController.applyLiveInputPreferences(rightClickAction: rightClickAction, invertScroll: invertScroll)
             self.mirrorWindowController = winController
+            guard winController.rendererReady else {
+                stopMirroring(finalStatus: "无法初始化 Metal 渲染器")
+                return
+            }
             winController.onAutoClickActivity = { [weak self] active in
                 guard let self, self.sessionGeneration == gen, self.autoClickActive != active else { return }
                 self.autoClickActive = active
@@ -838,8 +830,13 @@ public final class SessionManager: ObservableObject {
                 winController?.renderFrame(pixelBuffer)
             }
 
-            decoder.onFrameDecoded = { latencyMs in
-                telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs)
+            decoder.onFrameDecoded = { [weak self] latencyMs in
+                guard telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionGeneration == gen else { return }
+                    self.receivedFrame = true
+                    self.finishStartupIfReady()
+                }
             }
 
             parser.onFormatDescription = { [weak winController, weak decoder] formatDesc in
@@ -862,17 +859,73 @@ public final class SessionManager: ObservableObject {
                 }
             }
 
-            // 6. 激活剪贴板监控
-            if launchControl && clipboardSyncEnabled {
-                ClipboardManager.shared.startMonitoring(connection: connection)
+            connection.onControlReady = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionGeneration == gen else { return }
+                    self.controlReady = true
+                    self.finishStartupIfReady()
+                }
+            }
+            connection.onAudioUnavailable = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionGeneration == gen else { return }
+                    self.audioStatus = "不可用"
+                    self.audioPlayer?.stopAsync()
+                    self.audioPlayer = nil
+                    self.mirrorWindowController?.setAudioUnavailable()
+                    if self.isStreaming { self.updateStreamingStatus() }
+                }
             }
 
-            if NSApp.activationPolicy() != .regular {
-                NSApp.setActivationPolicy(.regular)
+            // Install all handlers before a device can send its first configuration packet.
+            try await connection.startListening()
+            guard isRunning && sessionGeneration == gen else { return }
+            statusMessage = "正在等待视频首帧和设备连接…"
+            startupTimeout = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard !Task.isCancelled, let self, self.sessionGeneration == gen, !self.isStreaming else { return }
+                self.stopMirroring(finalStatus: self.receivedFrame ? "控制通道连接超时" : "等待视频首帧超时")
             }
-            winController.showWindow(nil)
-            winController.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+
+            let proc = try await ADBManager.shared.executeServer(
+                serial: device.serial,
+                serverRemotePath: serverRemotePath,
+                maxSize: launchResolution,
+                bitRate: launchBitrate,
+                maxFps: launchFps,
+                control: launchControl,
+                audio: launchAudioEnabled,
+                audioCodec: "raw",
+                audioSource: launchAudioSource.rawValue,
+                audioDup: launchAudioDup,
+                videoCodec: launchCodec,
+                stayAwake: launchStayAwake,
+                powerOffOnClose: launchPowerOffOnClose,
+                showTouches: launchShowTouches,
+                clipboardAutosync: launchClipboard,
+                captureOrientation: launchOrientation.serverArg,
+                scid: scid,
+                onExit: { [weak self] code in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.sessionGeneration == gen else { return }
+                        let reason = self.isStreaming ? "投屏服务已退出" : "投屏服务启动失败"
+                        self.stopMirroring(finalStatus: "\(reason)（退出码 \(code)）")
+                    }
+                },
+                onLog: { log in
+                    let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        print("📱 [Server Log] \(clean)")
+                    }
+                }
+            )
+
+            guard isRunning && sessionGeneration == gen else {
+                if proc.isRunning { proc.terminate() }
+                return
+            }
+            activeProcess = proc
+            finishStartupIfReady()
 
             telemetryTask?.cancel()
             telemetryTask = Task { @MainActor [weak self] in
@@ -882,6 +935,7 @@ public final class SessionManager: ObservableObject {
                           let self,
                           self.isRunning,
                           self.sessionGeneration == gen else { break }
+                    guard self.isStreaming else { continue }
                     let snap = telemetryAccumulator.snapshotAndResetWindow()
                     var next = self.liveTelemetry
                     next.fps = snap.fps
@@ -896,26 +950,36 @@ public final class SessionManager: ObservableObject {
                 }
             }
 
-            statusMessage = "投屏运行中 (音频: \(launchAudioEnabled ? "开启" : "关闭"), 编码: \(launchCodec.uppercased())\(launchReadOnly ? ", 只读" : ""))"
-
-            // 7. 熄屏参数处理
-            if launchControl && launchScreenOffOnStart {
-                Task { @MainActor [weak self, weak winController] in
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    guard let self, let winController,
-                          self.isRunning,
-                          self.sessionGeneration == gen,
-                          self.mirrorWindowController === winController,
-                          let conn = self.activeConnection else { return }
-                    conn.sendControlMessage(.setScreenPower(on: false))
-                    winController.setScreenPowerVisual(isOff: true)
-                }
-            }
-
         } catch {
             guard isRunning && sessionGeneration == gen else { return }
             stopMirroring(finalStatus: "启动失败: \(error.localizedDescription)")
         }
+    }
+
+    private func finishStartupIfReady() {
+        guard isRunning, !isStreaming, receivedFrame, activeSessionReadOnly || controlReady,
+              activeProcess?.isRunning == true else { return }
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        isStreaming = true
+        updateStreamingStatus()
+        focusMirrorWindow()
+        guard !activeSessionReadOnly, let connection = activeConnection else { return }
+        if clipboardSyncEnabled { ClipboardManager.shared.startMonitoring(connection: connection) }
+        if screenOffWhenReady {
+            let gen = sessionGeneration
+            connection.sendControlMessage(.setScreenPower(on: false)) { [weak self] sent in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionGeneration == gen else { return }
+                    if sent { self.mirrorWindowController?.setScreenPowerVisual(isOff: true) }
+                    else { self.statusMessage = "发送熄屏指令失败" }
+                }
+            }
+        }
+    }
+
+    private func updateStreamingStatus() {
+        statusMessage = "投屏运行中 (音频: \(audioStatus), 编码: \(liveTelemetry.codecName)\(activeSessionReadOnly ? ", 只读" : ""))"
     }
 
     public var mirroringDeviceDisplayName: String? {
@@ -927,10 +991,11 @@ public final class SessionManager: ObservableObject {
     }
 
     public func focusMirrorWindow() {
-        guard let window = mirrorWindowController?.window else { return }
+        guard isStreaming, let window = mirrorWindowController?.window else { return }
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
+        mirrorWindowController?.showWindow(nil)
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -972,6 +1037,9 @@ public final class SessionManager: ObservableObject {
         guard isRunning else { return nil }
         sessionGeneration &+= 1
         isRunning = false
+        isStreaming = false
+        startupTimeout?.cancel()
+        startupTimeout = nil
         activeSessionReadOnly = false
         mirroringSerial = nil
         telemetryTask?.cancel()
@@ -986,6 +1054,7 @@ public final class SessionManager: ObservableObject {
 
         mirrorWindowController?.endAutoClickSession()
         autoClickActive = false
+        mirrorWindowController?.teardown()
         activeConnection?.stop()
         activeConnection = nil
 
@@ -1009,7 +1078,6 @@ public final class SessionManager: ObservableObject {
 
         if let winController = mirrorWindowController {
             mirrorWindowController = nil
-            winController.teardown()
             if let win = winController.window, win.isVisible || win.isMiniaturized {
                 winController.close()
             }

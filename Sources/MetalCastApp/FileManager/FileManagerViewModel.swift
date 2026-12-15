@@ -318,10 +318,10 @@ public final class FileManagerViewModel: ObservableObject {
             return
         }
 
-        if matched.selectionKey != bindingKey {
+        if matched.fileWindowKey != bindingKey {
             let oldKey = bindingKey
-            bindingKey = matched.selectionKey
-            onBindingKeyChanged?(oldKey, matched.selectionKey)
+            bindingKey = matched.fileWindowKey
+            onBindingKeyChanged?(oldKey, matched.fileWindowKey)
         }
         boundDevice = matched
         await openInitialSession()
@@ -330,17 +330,21 @@ public final class FileManagerViewModel: ObservableObject {
     public func updateReboundDevice(_ device: ADBDevice) {
         let oldKey = bindingKey
         let transportChanged = device.transportId != sessionSnapshot?.sessionId.transportId
-        bindingKey = device.selectionKey
+        bindingKey = device.fileWindowKey
         boundDevice = device
         if oldKey != bindingKey {
             onBindingKeyChanged?(oldKey, bindingKey)
         }
-        if case .disconnected = viewState {
-            Task { await openInitialSession() }
-        } else if transportChanged {
+        if transportChanged && oldKey != bindingKey {
             sessionOpenTask?.cancel()
             sessionOpenTask = nil
-            Task { await openInitialSession() }
+            sessionSnapshot = nil
+        }
+    }
+
+    public func openIfNeeded() async {
+        if sessionSnapshot == nil || isSessionBlocked || sessionOpenTask != nil {
+            await openInitialSession()
         }
     }
 
@@ -405,7 +409,7 @@ public final class FileManagerViewModel: ObservableObject {
                snap.directoryComponents == currentComponents {
                 scheduleSilentDirectoryReload()
             }
-            if snap.kind == .delete && (snap.state == .completed || snap.state == .pendingConfirmation),
+            if snap.kind == .delete && [.completed, .failed, .pendingConfirmation].contains(snap.state),
                snap.sessionId == sessionSnapshot?.sessionId {
                 if let results = snap.deleteResults {
                     if activeSheet == nil {
@@ -647,9 +651,17 @@ public final class FileManagerViewModel: ObservableObject {
         panel.canChooseDirectories = false
         panel.resolvesAliases = false
 
-        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let destination = currentComponents
+        guard panel.runModal() == .OK, !panel.urls.isEmpty, destination == currentComponents, canUpload else { return }
+        await prepareUpload(panel.urls, destination: destination, canContinue: { true })
+    }
 
-        guard canUpload, let snap = sessionSnapshot else {
+    func uploadToDownloads(_ urls: [URL], canContinue: () -> Bool) async {
+        await prepareUpload(urls, destination: [Data("Download".utf8)], canContinue: canContinue)
+    }
+
+    private func prepareUpload(_ urls: [URL], destination: [Data], canContinue: () -> Bool) async {
+        guard !isSessionBlocked, let snap = sessionSnapshot, activeSheet == nil, !isRefreshingForUpload else {
             bannerMessage = "设备会话已失效或当前不可上传，请重新连接后再试。"
             return
         }
@@ -657,9 +669,12 @@ public final class FileManagerViewModel: ObservableObject {
         // Refresh current directory names completely before conflict analysis
         isRefreshingForUpload = true
         defer { isRefreshingForUpload = false }
+        currentComponents = destination
         await loadCurrentDirectory()
         await browseTask?.value
-        guard lastListingFinishedFinal, case .normal = viewStateOrEmptyAsValid() else {
+        guard canContinue() else { return }
+        guard currentComponents == destination, sessionSnapshot?.sessionId == snap.sessionId,
+              activeSheet == nil, canUpload, lastListingFinishedFinal, case .normal = viewStateOrEmptyAsValid() else {
             if !isSessionBlocked {
                 bannerMessage = "目录刷新未完成，无法安全进行同名冲突检查，请重试上传。"
             }
@@ -669,7 +684,7 @@ public final class FileManagerViewModel: ObservableObject {
         let existingNames = rawEntries.map(\.displayName)
         let parentPhysical = currentPhysicalDirectory
         let analysis = ADBTransferPlanner.analyzeUploadConflicts(
-            localURLs: panel.urls,
+            localURLs: urls,
             existingRemoteNames: existingNames,
             parentPhysicalPath: parentPhysical
         )
@@ -796,11 +811,16 @@ public final class FileManagerViewModel: ObservableObject {
         } else {
             resolvedSheet = nil
         }
-        guard let sheet = resolvedSheet, let snap = sessionSnapshot else { return }
+        guard let sheet = resolvedSheet, let snap = sessionSnapshot,
+              case .conflict(let active) = activeSheet, active.id == sheet.id else { return }
         activeSheet = nil
 
         switch sheet.direction {
         case .upload(let targetComponents, let parentPhysicalPath, _):
+            guard canUpload, targetComponents == currentComponents, parentPhysicalPath == currentPhysicalDirectory else {
+                bannerMessage = "上传目录已发生变化，请重新选择文件。"
+                return
+            }
             var finalItems = sheet.nonConflictUploads
             var occupied = Set(rawEntries.map { ADBTransferPlanner.normalizeAndroidName($0.displayName) })
             for item in finalItems {
@@ -825,14 +845,7 @@ public final class FileManagerViewModel: ObservableObject {
                     }
                     occupied.insert(ADBTransferPlanner.normalizeAndroidName(candidate))
                     finalItems.append(
-                        ADBUploadPlanItem(
-                            localURL: baseItem.localURL,
-                            targetFileName: candidate,
-                            originalBaseName: row.originalName,
-                            conflictResolution: .keepBoth,
-                            fileSize: baseItem.fileSize,
-                            mtime: baseItem.mtime
-                        )
+                        baseItem.renamed(to: candidate)
                     )
                 } catch {
                     bannerMessage = "跳过无法重命名项「\(row.originalName)」: \(error.localizedDescription)"
@@ -954,9 +967,7 @@ public final class FileManagerViewModel: ObservableObject {
             let result = try await fileService.verifyPendingTask(taskId: id)
             ledgerEntries = await fileService.actionableLedgerEntries(serial: boundDevice.serial)
             if result == nil {
-                await fileService.dismissPendingTask(taskId: id)
-                bannerMessage = "关联暂存记录已移除，已刷新当前目录并标记任务为已核对。"
-                scheduleSilentDirectoryReload()
+                bannerMessage = "关联暂存记录不存在，无法确认上传是否成功。请核对原目录。"
             }
         } catch {
             bannerMessage = error.localizedDescription
@@ -964,8 +975,15 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public func confirmPendingDeleteTask(id: UUID) async {
-        await fileService.dismissPendingTask(taskId: id)
-        scheduleSilentDirectoryReload()
+        guard let sid = sessionSnapshot?.sessionId, !isSessionBlocked else {
+            bannerMessage = "请先重新连接原设备，删除结果仍待核对。"
+            return
+        }
+        do {
+            let results = try await fileService.verifyPendingDelete(taskId: id, sessionId: sid)
+            if activeSheet == nil { activeSheet = .deleteReport(DeleteReportSheetState(results: results)) }
+            scheduleSilentDirectoryReload()
+        } catch { bannerMessage = error.localizedDescription }
     }
 
     public func verifyPendingLedgerEntry(id: UUID) async {

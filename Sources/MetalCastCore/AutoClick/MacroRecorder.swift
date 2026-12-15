@@ -65,9 +65,10 @@ public final class MacroRecorder {
         // Reserve space for an up per open contact before committing any part of this event.
         let contacts = fingers.count + (event.kind == .down ? 1 : event.kind == .up ? -1 : 0)
         let atSameTime = events.last?.t == t ? simultaneous + 1 : 1
-        let bytes = event.text?.utf8.count ?? 0
+        // Include JSON escaping (e.g. control characters can expand sixfold).
+        let bytes = event.text.map { (try? JSONEncoder().encode($0).count) ?? Int.max } ?? 0
         guard events.count + 1 + contacts <= TouchScript.maxEvents, atSameTime <= TouchScript.maxSimultaneous,
-            t <= TouchScript.maxDuration - 500 - (contacts > 0 ? 1 : 0), bytes <= 8 * 1024 * 1024 - textBytes
+            t <= TouchScript.maxDuration - 500 - (contacts > 0 ? 1 : 0), bytes <= ScriptStore.maximumTextBytes - textBytes
         else {
             failure = ScriptError("录制已超过脚本限制")
             return

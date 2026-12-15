@@ -89,6 +89,22 @@ struct ADBProcessRunnerTests {
         #expect(recorded.contains("PORT:UNSET"))
     }
 
+    @Test("An immediate server exit is observable before any socket has connected")
+    func immediateExit() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let adb = try makeMockExecutable(in: dir, scriptBody: "exit 17")
+        let runner = ADBProcessRunner(customAdbPath: adb.path)
+        let (stream, continuation) = AsyncStream<Int32>.makeStream()
+        let process = try runner.spawn(args: ["shell"], onExit: { code in
+            continuation.yield(code)
+            continuation.finish()
+        })
+        process.waitUntilExit()
+        let code = await stream.first(where: { _ in true })
+        #expect(code == 17)
+    }
+
     @Test("Concurrent cancellation terminates child processes promptly")
     func concurrentCancellation() async throws {
         let dir = try makeTempDir()

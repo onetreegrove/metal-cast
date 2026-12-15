@@ -28,7 +28,13 @@ public actor ADBLedgerStore {
 
     public init(fileURL: URL = defaultLedgerURL()) {
         self.fileURL = fileURL
-        self.ledger = Self.loadFromDisk(url: fileURL)
+        var loaded = Self.loadFromDisk(url: fileURL)
+        if Self.recoverUnfinished(&loaded) {
+            // Keep the conservative state in memory even if writing back fails.
+            do { try Self.write(loaded, to: fileURL) }
+            catch { print("无法写回上传恢复记录: \(error.localizedDescription)") }
+        }
+        self.ledger = loaded
     }
 
     public func entries() -> [ADBLedgerEntry] {
@@ -96,6 +102,15 @@ public actor ADBLedgerStore {
 
     public func markUnfinishedForTermination() throws {
         let previous = ledger.entries
+        guard Self.recoverUnfinished(&ledger) else { return }
+        do { try persist() }
+        catch {
+            ledger.entries = previous
+            throw error
+        }
+    }
+
+    private static func recoverUnfinished(_ ledger: inout ADBLedgerFile) -> Bool {
         var changed = false
         let now = Date()
         for idx in ledger.entries.indices {
@@ -112,17 +127,14 @@ public actor ADBLedgerStore {
                 break
             }
         }
-        if changed {
-            do {
-                try persist()
-            } catch {
-                ledger.entries = previous
-                throw error
-            }
-        }
+        return changed
     }
 
     public func persist() throws {
+        try Self.write(ledger, to: fileURL)
+    }
+
+    private static func write(_ ledger: ADBLedgerFile, to fileURL: URL) throws {
         let parent = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let data = try Self.encoder.encode(ledger)

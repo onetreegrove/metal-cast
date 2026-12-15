@@ -48,7 +48,7 @@ public struct DiscoveredWirelessDevice: Identifiable, Hashable, Sendable {
     }
 
     public var isTlsConnect: Bool {
-        serviceType.contains("tls-connect")
+        serviceType.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == Self.tlsType
     }
 
     public var displayName: String {
@@ -59,29 +59,45 @@ public struct DiscoveredWirelessDevice: Identifiable, Hashable, Sendable {
         return clean.isEmpty ? ip : clean
     }
 
-    /// Picks the best connectable mDNS service matching a just-paired device (preferring GUID, then host IP).
+    private static let tlsType = "_adb-tls-connect._tcp"
+
+    static func instanceName(_ value: String) -> String {
+        let name = value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        for suffix in [".\(tlsType).local", ".\(tlsType)"] where name.hasSuffix(suffix) {
+            return String(name.dropLast(suffix.count))
+        }
+        return name
+    }
+
+    /// ADB may report a TLS service instance as the online serial instead of a socket address.
+    public static func endpointForOnlineDevice(serial: String, pairedGuid: String?, services: [Self]) -> WirelessEndpoint? {
+        if let direct = WirelessEndpoint(address: serial) { return direct }
+        for identity in [serial, pairedGuid].compactMap({ $0 }).map(instanceName) where !identity.isEmpty {
+            let matches = services.filter { $0.isTlsConnect && instanceName($0.name) == identity }
+                .compactMap { WirelessEndpoint(address: $0.address) }
+            if let first = matches.first { return matches.allSatisfy { $0 == first } ? first : nil }
+        }
+        return nil
+    }
+
+    /// Only fall back to IP when pairing did not provide an identity.
     public static func selectConnectCandidate(
         from devices: [DiscoveredWirelessDevice],
         pairedHostIP: String,
         pairedGuid: String?
     ) -> DiscoveredWirelessDevice? {
-        let connectable = devices.filter { !$0.isPairing }
-        if let guid = pairedGuid, !guid.isEmpty {
-            let guidMatches = connectable.filter { $0.name == guid || $0.name.contains(guid) }
-            if let tls = guidMatches.first(where: { $0.isTlsConnect }) {
-                return tls
-            }
-            if let first = guidMatches.first {
-                return first
-            }
+        let connectable = devices.filter { !$0.isPairing && WirelessEndpoint(address: $0.address) != nil }
+        func unique(_ matches: [Self]) -> Self? {
+            let tls = matches.filter(\.isTlsConnect)
+            let candidates = tls.isEmpty ? matches : tls
+            guard let first = candidates.first, candidates.allSatisfy({ $0.address == first.address }) else { return nil }
+            return first
         }
-
+        if let guid = pairedGuid.map(instanceName), !guid.isEmpty {
+            return unique(connectable.filter { instanceName($0.name) == guid })
+        }
         let normalizedHost = parseEndpoint(pairedHostIP).ip
         guard !normalizedHost.isEmpty else { return nil }
-        let hostMatches = connectable.filter { $0.ip == normalizedHost }
-        if let tls = hostMatches.first(where: { $0.isTlsConnect }) {
-            return tls
-        }
-        return hostMatches.first
+        return unique(connectable.filter { $0.ip == normalizedHost })
     }
 }

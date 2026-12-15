@@ -40,6 +40,7 @@ public final class ScriptRunner: @unchecked Sendable {
         public fileprivate(set) var deviationMS = 0.0, elapsed = 0.0
         var firstRoundStartMS = 0.0
         public fileprivate(set) var lastPoint: NormPoint?
+        public fileprivate(set) var pausedBeforeStart = false
         public var active: Bool { [.waiting, .running, .paused].contains(state) }
     }
     public static func monotonicMS() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
@@ -84,7 +85,7 @@ public final class ScriptRunner: @unchecked Sendable {
     public var snapshot: Progress {
         queue.sync {
             var snapshot = progress
-            if snapshot.state == .running || snapshot.state == .paused {
+            if snapshot.state == .running || (snapshot.state == .paused && !snapshot.pausedBeforeStart) {
                 snapshot.elapsed = max(0, now() - started) / 1000
             }
             return snapshot
@@ -119,8 +120,15 @@ public final class ScriptRunner: @unchecked Sendable {
     public func stop(_ reason: String = "已停止") { queue.sync { if progress.active { finish(reason) } } }
     public func pause(releasingAt resolution: ControlMessage.Size? = nil) {
         queue.sync {
-            if resolution != nil, progress.state == .waiting {
-                finish("方向变化，已取消定时任务")
+            if progress.state == .waiting || progress.pausedBeforeStart {
+                if resolution != nil {
+                    finish("方向变化，已取消定时任务")
+                } else if progress.state == .waiting {
+                    progress.pausedBeforeStart = true
+                    progress.state = .paused
+                    setPower(.none)
+                    schedule(.infinity)
+                }
                 return
             }
             guard progress.state == .running else { return }
@@ -142,6 +150,12 @@ public final class ScriptRunner: @unchecked Sendable {
             guard progress.state == .paused else { return }
             if let reason = stopReason() {
                 finish(reason)
+                return
+            }
+            if progress.pausedBeforeStart {
+                progress.pausedBeforeStart = false
+                progress.state = .waiting
+                advance()
                 return
             }
             run = try sink.open()
@@ -261,6 +275,7 @@ public final class ScriptRunner: @unchecked Sendable {
         script = nil
         groups = []
         nextNonMotion = []
+        progress.pausedBeforeStart = false
         progress.state = .finished(reason)
     }
     private func stopReason() -> String? {
@@ -322,7 +337,7 @@ public final class ScriptRunner: @unchecked Sendable {
                 if options.maxRuntime > 0 { limit = started + Double(options.maxRuntime) * 1000 }
                 if case .duration(let seconds) = options.stop { limit = min(limit, started + Double(seconds) * 1000) }
             }
-            progress.elapsed = max(0, time - started) / 1000
+            progress.elapsed = progress.pausedBeforeStart ? 0 : max(0, time - started) / 1000
             if progress.state == .paused {
                 schedule(.infinity)
                 return

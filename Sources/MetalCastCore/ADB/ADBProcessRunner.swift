@@ -45,7 +45,10 @@ public final class ADBProcessRunner: @unchecked Sendable {
         let cached = canUseCache ? cachedDefaultAdbURL : nil
         lock.unlock()
 
-        if let custom, FileManager.default.isExecutableFile(atPath: custom) {
+        if let custom {
+            guard FileManager.default.isExecutableFile(atPath: custom) else {
+                throw ADBFileError.adbServerStartFailed("指定的 adb 不可执行，已停止操作")
+            }
             return URL(fileURLWithPath: custom)
         }
         if let cached, FileManager.default.isExecutableFile(atPath: cached.path) {
@@ -407,6 +410,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
     public func spawn(
         args: [String],
         endpoint: ADBServerEndpoint? = nil,
+        onExit: (@Sendable (Int32) -> Void)? = nil,
         onOutput: (@Sendable (String) -> Void)? = nil
     ) throws -> Process {
         let config = try prepareProcessConfiguration(args: args, endpoint: endpoint)
@@ -431,6 +435,9 @@ public final class ADBProcessRunner: @unchecked Sendable {
             }
         }
 
+        if let onExit {
+            process.terminationHandler = { process in onExit(process.terminationStatus) }
+        }
         try process.run()
         return process
     }
