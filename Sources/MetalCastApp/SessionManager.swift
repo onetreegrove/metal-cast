@@ -26,6 +26,7 @@ public final class SessionManager: ObservableObject {
             guard oldValue?.id != selectedDevice?.id else { return }
             loadingOptions = true
             options = preferences.load(for: selectedDevice)
+            appOptions = preferences.loadAppOptions(for: selectedDevice)
             loadingOptions = false
         }
     }
@@ -40,18 +41,46 @@ public final class SessionManager: ObservableObject {
     @Published private(set) var failures: [ADBDevice.ID: String] = [:]
     @Published var options: MirrorLaunchOptions {
         didSet {
-            guard !loadingOptions, oldValue != options else { return }
-            preferences.save(options, for: selectedDevice)
-            for mirror in selectedSessions {
-                if oldValue.readOnlyMode != options.readOnlyMode ||
-                    (mirror.projection == nil && oldValue.clipboardAllowed != options.clipboardAllowed) {
-                    mirror.stop()
-                } else {
-                    mirror.applyLiveOptions(options)
-                }
+            guard !loadingOptions, oldValue != options, let device = selectedDevice else { return }
+            preferences.save(options, for: device)
+            reconcileRunningSessions(on: device, with: options)
+        }
+    }
+    @Published var appOptions: AppMirrorOptions {
+        didSet {
+            guard !loadingOptions, oldValue != appOptions, let device = selectedDevice else { return }
+            preferences.saveAppOptions(appOptions, for: device)
+        }
+    }
+    @Published var globalDefaultFullOptions: MirrorLaunchOptions {
+        didSet {
+            guard !loadingOptions, oldValue != globalDefaultFullOptions else { return }
+            preferences.save(globalDefaultFullOptions, for: nil)
+            if let device = selectedDevice, !preferences.hasCustomOptions(for: device) {
+                loadingOptions = true
+                options = globalDefaultFullOptions
+                loadingOptions = false
             }
         }
     }
+    @Published var globalDefaultAppOptions: AppMirrorOptions {
+        didSet {
+            guard !loadingOptions, oldValue != globalDefaultAppOptions else { return }
+            preferences.saveAppOptions(globalDefaultAppOptions, for: nil)
+            if let device = selectedDevice, !preferences.hasCustomAppOptions(for: device) {
+                loadingOptions = true
+                appOptions = globalDefaultAppOptions
+                loadingOptions = false
+            }
+        }
+    }
+    @Published public var keepMenuBarResident: Bool {
+        didSet { preferences.keepMenuBarResident = keepMenuBarResident }
+    }
+    @Published public var autoMuteAdditionalWindows: Bool {
+        didSet { preferences.autoMuteAdditionalWindows = autoMuteAdditionalWindows }
+    }
+    @Published private(set) var clipboardOwnerID: UUID?
     private var loadingOptions = false
     private let preferences: MirrorPreferenceStore
     let appService: ADBManager
@@ -60,8 +89,28 @@ public final class SessionManager: ObservableObject {
     private(set) var generation: UInt64?
     // A restart belongs to exactly one outgoing session. Finish it synchronously
     // with removal from sessions, so Stop All cannot race an untracked Task.
-    private var pendingRestarts: [UUID: AppProjection] = [:]
+    private enum PendingRestartTarget {
+        case fullDevice
+        case app(AppProjection)
+    }
+    private var pendingRestarts: [UUID: PendingRestartTarget] = [:]
     private var appLists: [ADBDevice.ID: AndroidAppCatalog] = [:]
+    // Views own the model. The registry lets either entry point find it without retaining
+    // old transports or forming a SessionManager -> model -> SessionManager cycle.
+    private let appManagers = NSMapTable<NSString, AppManagerModel>.strongToWeakObjects()
+    func appManager(for device: ADBDevice) -> AppManagerModel {
+        if let model = appManagers.object(forKey: device.id as NSString), model.isConnected { return model }
+        let model = AppManagerModel(device: device, session: self)
+        appManagers.setObject(model, forKey: device.id as NSString)
+        return model
+    }
+
+    private func refreshAppManager(on device: ADBDevice) {
+        guard let model = appManagers.object(forKey: device.id as NSString), model.isConnected else { return }
+        model.cancelLoading()
+        model.refresh()
+    }
+
     @Published private(set) var packageOperations: Set<ADBDevice.ID> = []
     private var terminating = false
     private var focusedID: UUID?
@@ -106,12 +155,93 @@ public final class SessionManager: ObservableObject {
          launcher: @escaping @MainActor (MirrorSession) async -> Void = { await $0.launch() }) {
         self.preferences = MirrorPreferenceStore(defaults: defaults)
         self.appService = appService
-        self.options = preferences.load(for: nil)
+        let defaultFull = preferences.load(for: nil)
+        let defaultApp = preferences.loadAppOptions(for: nil)
+        self.options = defaultFull
+        self.appOptions = defaultApp
+        self.globalDefaultFullOptions = defaultFull
+        self.globalDefaultAppOptions = defaultApp
+        self.keepMenuBarResident = preferences.keepMenuBarResident
+        self.autoMuteAdditionalWindows = preferences.autoMuteAdditionalWindows
         self.clipboard = clipboard ?? ClipboardManager()
         self.launcher = launcher
         screenshotCopyOnly = defaults.bool(forKey: "MetalCast.Pref.screenshotCopyOnly")
         screenshotDirectoryPath = defaults.string(forKey: "MetalCast.Pref.screenshotDirectoryPath") ?? ""
         wirelessEndpointHistory = wirelessEndpointStore.load()
+    }
+
+    var hasCustomFullOptionsForSelectedDevice: Bool {
+        selectedDevice.map { preferences.hasCustomOptions(for: $0) } ?? false
+    }
+
+    var hasCustomAppOptionsForSelectedDevice: Bool {
+        selectedDevice.map { preferences.hasCustomAppOptions(for: $0) } ?? false
+    }
+
+    // Compare against what is actually running, including legacy defaults. An app never
+    // owns automatic clipboard sync, so a full-device clipboard change must leave it alone.
+    private func needsStop(_ mirror: MirrorSession, for target: MirrorLaunchOptions) -> Bool {
+        mirror.options.readOnlyMode != target.readOnlyMode ||
+        (mirror.projection == nil && mirror.options.clipboardAllowed != target.clipboardAllowed)
+    }
+
+    private func reconcileRunningSessions(on device: ADBDevice, with target: MirrorLaunchOptions) {
+        for mirror in sessions(for: device) {
+            if needsStop(mirror, for: target) {
+                mirror.stop()
+            } else {
+                mirror.applyLiveOptions(target)
+            }
+        }
+    }
+
+    /// Nil means remove this device's override. Revalidate after a modal alert's nested run loop.
+    @discardableResult
+    func updateFullOptions(_ override: MirrorLaunchOptions?, for device: ADBDevice,
+                           confirm: ([MirrorSession]) -> Bool) -> Bool {
+        guard selectedDevice?.id == device.id else { return false }
+        let target = override ?? globalDefaultFullOptions
+        let previous = options
+        let expectedGeneration = generation
+        func affected() -> [MirrorSession] {
+            sessions(for: device).filter { $0.canStop && needsStop($0, for: target) }
+        }
+        let pending = affected()
+        guard pending.isEmpty || confirm(pending),
+              selectedDevice?.id == device.id, generation == expectedGeneration, options == previous,
+              target == (override ?? globalDefaultFullOptions),
+              Set(pending.map(\.id)) == Set(affected().map(\.id)) else { return false }
+        if let override {
+            options = override
+        } else {
+            preferences.resetOptions(for: device)
+            loadingOptions = true
+            options = target
+            loadingOptions = false
+            reconcileRunningSessions(on: device, with: target)
+        }
+        return true
+    }
+
+    func updateAppOptions(_ override: AppMirrorOptions?, for device: ADBDevice) {
+        guard selectedDevice?.id == device.id else { return }
+        if let override {
+            appOptions = override
+        } else {
+            preferences.resetAppOptions(for: device)
+            loadingOptions = true
+            appOptions = globalDefaultAppOptions
+            loadingOptions = false
+        }
+    }
+
+    func appOptions(for device: ADBDevice) -> AppMirrorOptions {
+        preferences.loadAppOptions(for: device)
+    }
+
+    var clipboardOwnerSession: MirrorSession? {
+        guard let ownerID = clipboardOwnerID else { return nil }
+        return sessions.values.first { $0.id == ownerID }
     }
 
     var selectedSessions: [MirrorSession] { selectedDevice.map(sessions(for:)) ?? [] }
@@ -136,10 +266,30 @@ public final class SessionManager: ObservableObject {
     func restartMuMu(_ mirror: MirrorSession, display: Int) {
         guard mirror.isCurrent, display > 0, var projection = mirror.projection,
               projection.screen == .muMuNative, canChooseApp(on: mirror.device) else { return }
+        projection.prepareForReconnect()
         projection.restartDisplay = display
-        projection.allowClipboardPaste = false
         mirror.stop()
-        pendingRestarts[mirror.id] = projection
+        pendingRestarts[mirror.id] = .app(projection)
+        mirror.objectWillChange.send()
+        objectWillChange.send()
+    }
+
+    /// Reconnects ONLY this single mirror window without disturbing peer windows or other devices.
+    /// Optionally switches a MuMu native app session back to a scrcpy virtual display.
+    func reconnectSingleSession(_ mirror: MirrorSession, fallbackToVirtualDisplay: Bool = false) {
+        guard mirror.isCurrent else { return }
+        if var projection = mirror.projection {
+            projection.prepareForReconnect()
+            if projection.screen != .virtual {
+                let useNative = !fallbackToVirtualDisplay && appOptions(for: mirror.device).preferMuMuNativeDisplay
+                projection.screen = useNative ? .muMuNative : .muMuVirtual
+            }
+            mirror.stop()
+            pendingRestarts[mirror.id] = .app(projection)
+        } else {
+            mirror.stop()
+            pendingRestarts[mirror.id] = .fullDevice
+        }
         mirror.objectWillChange.send()
         objectWillChange.send()
     }
@@ -156,8 +306,39 @@ public final class SessionManager: ObservableObject {
         for mirror in sessions(for: device) { mirror.stop() }
     }
 
+    /// Stops all active app windows on `device` and starts full-device mirroring once cleanup finishes.
+    /// Peer devices and independent file transfers remain completely untouched.
+    func switchDeviceToFullScreen(_ device: ADBDevice) {
+        let targets = sessions(for: device)
+        let expectedGen = generation
+        for mirror in targets { mirror.stop() }
+        Task { @MainActor [weak self] in
+            for mirror in targets {
+                await mirror.cleanupTask?.value
+            }
+            guard let self, self.generation == expectedGen, self.isOnline(device),
+                  self.sessions(for: device).isEmpty else { return }
+            self.startOrFocus(device: device)
+        }
+    }
+
     func recentAppIDs(for device: ADBDevice) -> [String] {
         preferences.defaults.stringArray(forKey: "MetalCast.RecentApps." + device.serial) ?? []
+    }
+
+    func cachedCatalog(for device: ADBDevice) -> AndroidAppCatalog? {
+        appLists[device.id]
+    }
+
+    func cachedRecentApps(for device: ADBDevice) -> [AndroidApp] {
+        guard let catalog = appLists[device.id] else { return [] }
+        let ids = recentAppIDs(for: device)
+        return ids.compactMap { id in
+            guard let raw = catalog.apps.first(where: { $0.id == id }) else { return nil }
+            guard raw.space.badge != nil, let alias = copyAlias(for: raw, on: device) else { return raw }
+            return AndroidApp(packageName: raw.packageName, name: alias, isSystem: raw.isSystem,
+                              canLaunch: raw.canLaunch, versionCode: raw.versionCode, space: raw.space) ?? raw
+        }
     }
 
     func profileReady(on device: ADBDevice, parent: Int) async throws -> Bool {
@@ -255,6 +436,7 @@ public final class SessionManager: ObservableObject {
         }
         let updated = list.showingPausedCopies(from: appLists[device.id])
         appLists[device.id] = updated
+        objectWillChange.send()
         let removed = reconcileMuMu(updated, on: device)
         for mirror in sessions(for: device) {
             guard let app = mirror.projection?.app else { continue }
@@ -270,12 +452,13 @@ public final class SessionManager: ObservableObject {
         return updated
     }
 
-    func appUserChanged(on device: ADBDevice) {
+    func appUserChanged(on device: ADBDevice, refresh: Bool = true) {
         appLists[device.id] = nil
         for mirror in sessions(for: device) where mirror.projection != nil {
             mirror.stop(failure: ADBError.appUserChanged.localizedDescription)
         }
-        if self === SessionManager.shared { AppManagerWindowCoordinator.shared.refreshCatalog(on: device) }
+        appManagers.object(forKey: device.id as NSString)?.pasteGrant = nil
+        if refresh { refreshAppManager(on: device) }
     }
 
     private func beginPackageOperation(on device: ADBDevice) throws {
@@ -293,7 +476,11 @@ public final class SessionManager: ObservableObject {
 
     func installDroppedAPK(_ file: URL, on device: ADBDevice, user: Int) async throws {
         try beginPackageOperation(on: device)
-        defer { finishPackageOperation(on: device) }
+        let expectedGeneration = generation
+        defer {
+            finishPackageOperation(on: device)
+            if generation == expectedGeneration { refreshAppManager(on: device) }
+        }
         try await appService.installApk(serial: device.serial, transportId: device.transportId, apkPath: file.path, user: user)
     }
 
@@ -347,7 +534,7 @@ public final class SessionManager: ObservableObject {
             failures[device.id] = "请先停止该设备的\(other.projection == nil ? "整机投屏" : "所有应用投屏")"
             return
         }
-        let settings = preferences.load(for: device)
+        var settings = preferences.load(for: device)
         if let projection {
             guard projection.app.canLaunch else {
                 failures[device.id] = "该应用没有可用的启动入口"
@@ -357,9 +544,14 @@ public final class SessionManager: ObservableObject {
                 failures[device.id] = "启动应用需要控制通道，请先关闭只读投屏"
                 return
             }
+            let effectiveAppOptions = preferences.resolveAppOptions(
+                for: device,
+                oneShot: projection.oneShotQuality
+            )
+            settings = settings.applyingAppOptions(effectiveAppOptions)
         }
         let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: projection,
-                                   initiallyMuted: !sessions.isEmpty, owner: self)
+                                   initiallyMuted: autoMuteAdditionalWindows && !sessions.isEmpty, owner: self)
         failures[device.id] = nil
         latestFocusRequest = mirror.id
         sessions[key] = mirror
@@ -411,9 +603,11 @@ public final class SessionManager: ObservableObject {
         let candidate = active.count == 1 ? active.first : active.first { $0.id == focusedID }
         guard !terminating, let mirror = candidate, mirror.isStreaming, mirror.options.clipboardAllowed,
               isBound(mirror), let connection = mirror.connection else {
+            clipboardOwnerID = nil
             clipboard.setOwner(nil)
             return
         }
+        clipboardOwnerID = mirror.id
         clipboard.setOwner(mirror.id) { [weak connection] text in
             connection?.sendControlMessage(.setClipboard(text: text, paste: false))
         }
@@ -432,8 +626,17 @@ public final class SessionManager: ObservableObject {
             failures[mirror.device.id] = (mirror.appTitle.map { "\($0) · " } ?? "") + failure
         }
         updateClipboardOwner()
-        if let restart, failure == nil, mirror.generation == generation, canChooseApp(on: mirror.device) {
-            startOrFocus(device: mirror.device, projection: restart)
+        if let restart, failure == nil, mirror.generation == generation {
+            switch restart {
+            case .fullDevice:
+                if isOnline(mirror.device) {
+                    startOrFocus(device: mirror.device)
+                }
+            case .app(let projection):
+                if canChooseApp(on: mirror.device) {
+                    startOrFocus(device: mirror.device, projection: projection)
+                }
+            }
         }
     }
 
@@ -512,6 +715,10 @@ public final class SessionManager: ObservableObject {
         appLists = appLists.filter { online.contains($0.key) }
         self.generation = generation
         self.devices = list
+        for model in appManagers.objectEnumerator()?.allObjects as? [AppManagerModel] ?? [] where !model.isConnected {
+            model.close()
+            appManagers.removeObject(forKey: model.device.id as NSString)
+        }
         for mirror in Array(sessions.values) where !isBound(mirror) {
             mirror.stop(failure: "设备已断开或连接已变化，请重新投屏")
         }
@@ -730,20 +937,28 @@ public final class SessionManager: ObservableObject {
         return ok
     }
 
-    func switchToWireless(_ device: ADBDevice, stopping mirrors: [MirrorSession]) async {
-        guard !isSwitchingWireless, !device.isWifi, isOnline(device),
-              !packageOperations.contains(device.id),
-              Set(sessions(for: device).map(\.id)) == Set(mirrors.map(\.id)) else { return }
+    /// Only show status feedback when this request produced a result. The modal
+    /// confirmation can run a nested event loop and change the list of windows.
+    @discardableResult
+    func requestWirelessSwitch(_ device: ADBDevice, confirm: ([MirrorSession]) -> Bool) async -> Bool {
+        let mirrors = sessions(for: device)
+        let expectedGeneration = generation
+        func canSwitch() -> Bool {
+            !terminating && !isSwitchingWireless && !device.isWifi && isOnline(device)
+                && !packageOperations.contains(device.id) && generation == expectedGeneration
+                && !mirrors.contains(where: { $0.phase == .stopping })
+        }
+        guard canSwitch(), mirrors.isEmpty || confirm(mirrors), canSwitch(),
+              Set(sessions(for: device).map(\.id)) == Set(mirrors.map(\.id)) else { return false }
         if let alias = sessions.values.first(where: { wirelessAliases[$0.device.serial] == device.serial }) {
             statusMessage = "已在无线投屏：\(alias.device.mirrorTitle)"
-            return
+            return true
         }
-        let originalGeneration = generation
         switchingSerial = device.serial
         defer { switchingSerial = nil }
         for mirror in mirrors { mirror.stop() }
         for mirror in mirrors { await mirror.cleanupTask?.value }
-        guard !terminating, originalGeneration == generation, isOnline(device) else { return }
+        guard !terminating, expectedGeneration == generation, isOnline(device) else { return false }
 
         statusMessage = "正在为 \(device.model ?? device.serial) 切换无线免插线模式..."
         do {
@@ -762,5 +977,6 @@ public final class SessionManager: ObservableObject {
             await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
             statusMessage = "切换无线模式失败: \(error.localizedDescription)"
         }
+        return true
     }
 }

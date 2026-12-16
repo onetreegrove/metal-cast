@@ -1,79 +1,77 @@
 import MetalCastCore
 import SwiftUI
 
+private enum DashboardRoute: Equatable {
+    case allWindows
+    case device(ADBDevice.ID)
+}
+
+private enum DeviceWorkspaceTab: String, CaseIterable, Hashable {
+    case mirror = "投屏"
+    case apps = "应用与分身"
+    case settings = "投屏设置"
+}
+
+private enum FullDeviceToolTab: Int, CaseIterable, Hashable {
+    case keyMap = 0
+    case autoClick = 1
+    case clipboardAndDrop = 2
+}
+
 public struct DashboardView: View {
     @ObservedObject var session = SessionManager.shared
     @ObservedObject var keyMap = KeyMapManager.shared
     @ObservedObject var fileCoordinator = FileManagerWindowCoordinator.shared
 
-    @State private var showingWirelessSheet = false
-    private var isAppSession: Bool { session.selectedSession?.projection != nil }
-    @State private var showingPreferencesDrawer = false
+    @State private var showingDevice = false
+    private var route: DashboardRoute {
+        guard showingDevice, let device = session.selectedDevice else { return .allWindows }
+        return .device(device.id)
+    }
+    @State private var deviceTab: DeviceWorkspaceTab = .mirror
+    @State private var settingsMode: SettingsConfigMode = .fullDevice
+    @State private var fullToolTab: FullDeviceToolTab = .keyMap
+    @State private var overviewQuery = ""
+
+    @State private var connectSheetDevice: ADBDevice?
+    @State private var showingConnectSheet = false
+    @State private var switchModeDevice: ADBDevice?
+    @State private var showingInlineSwitchToAppBanner = false
     @State private var showingShortcutsModal = false
+    @State private var showingScopeSheet = false
     @State private var showingKeyMapPopover = false
+    @State private var diagnosticsSession: MirrorSession?
+
+    private var isAppSession: Bool { session.selectedSession?.projection != nil }
 
     public init() {}
 
-    private var hasActiveOverlay: Bool {
-        showingPreferencesDrawer || showingShortcutsModal
+    private var onlineDevices: [ADBDevice] {
+        session.devices.filter { $0.state == .device }
     }
 
-    private var nonDefaultAdvancedPreferenceCount: Int {
-        var count = 0
-        if session.options.audioSource != .output { count += 1 }
-        if session.options.audioDuplicate { count += 1 }
-        if session.options.captureOrientation != .auto { count += 1 }
-        if !session.options.stayAwake { count += 1 }
-        if session.options.powerOffOnClose { count += 1 }
-        if session.options.showTouches { count += 1 }
-        if session.options.readOnlyMode { count += 1 }
-        if !session.options.clipboardSyncEnabled { count += 1 }
-        if session.options.invertScroll { count += 1 }
-        if session.options.rightClickAction != .back { count += 1 }
-        if session.screenshotCopyOnly || session.hasValidCustomScreenshotDirectory { count += 1 }
-        return count
+    private var pendingDevices: [ADBDevice] {
+        session.devices.filter { $0.state != .device }
     }
 
-    private var hasAnyNonDefaultAdvancedPreference: Bool {
-        nonDefaultAdvancedPreferenceCount > 0
+    private func selectDevice(_ device: ADBDevice) {
+        guard let current = session.devices.first(where: { $0.id == device.id }) else { return }
+        session.selectedDevice = current
+        deviceTab = .mirror
+        showingInlineSwitchToAppBanner = false
+        showingDevice = true
     }
 
-    // These switches change server launch flags. Never display a permission the active server lacks.
-    private func confirmStopForPrivacyChange() -> Bool {
-        let mirrors = session.selectedSessions
-        guard let mirror = mirrors.first else { return true }
-        let alert = NSAlert()
-        alert.messageText = "更改设置需要停止 \(mirror.device.mirrorTitle) 的投屏"
-        alert.informativeText = "这台设备的 \(mirrors.count) 个窗口、连点和录制都会结束。请先保存内容。"
-        alert.addButton(withTitle: "停止投屏并更改")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        guard session.selectedSessions.map(\.id) == mirrors.map(\.id) else { return false }
-        for item in mirrors { item.stop() }
-        return true
+    private func showApps(for device: ADBDevice) {
+        guard session.selectedDevice?.id == device.id else { return }
+        let needsStop = session.mode(for: device) == .fullDevice
+        deviceTab = needsStop ? .mirror : .apps
+        showingInlineSwitchToAppBanner = needsStop
     }
 
-    private func privacySetting(_ value: Binding<Bool>) -> Binding<Bool> {
-        Binding(get: { value.wrappedValue }, set: { requested in
-            guard requested != value.wrappedValue, confirmStopForPrivacyChange() else { return }
-            value.wrappedValue = requested
-        })
-    }
-
-    private func resetAdvancedPreferencesToDefaults() {
-        if !isAppSession && (session.options.readOnlyMode || !session.options.clipboardSyncEnabled) && !confirmStopForPrivacyChange() { return }
-        session.options.audioSource = .output
-        session.options.audioDuplicate = false
-        session.options.captureOrientation = .auto
-        session.options.stayAwake = true
-        session.options.powerOffOnClose = false
-        session.options.showTouches = false
-        session.options.readOnlyMode = false
-        session.options.clipboardSyncEnabled = true
-        session.options.invertScroll = false
-        session.options.rightClickAction = .back
-        session.screenshotCopyOnly = false
-        session.screenshotDirectoryPath = ""
+    private func openConnectSheet(inspecting device: ADBDevice? = nil) {
+        connectSheetDevice = device
+        showingConnectSheet = true
     }
 
     public var body: some View {
@@ -81,45 +79,38 @@ public struct DashboardView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     sidebarView
-                        .frame(width: 254)
+                        .frame(width: 256)
 
                     Rectangle()
                         .fill(MCTheme.border)
                         .frame(width: 1)
 
-                    workspaceView
+                    workspaceContent
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 Rectangle()
-                    .fill(MCTheme.borderSubtle)
+                    .fill(MCTheme.border)
                     .frame(height: 1)
 
                 footerStatusBar
             }
-            .allowsHitTesting(!hasActiveOverlay)
+            .allowsHitTesting(!showingShortcutsModal)
 
-            if showingPreferencesDrawer {
-                Color.black.opacity(0.32)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            showingPreferencesDrawer = false
-                        }
-                    }
-                    .transition(.opacity)
-                    .zIndex(10)
-
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    advancedPreferencesDrawer
+            // Hidden Cmd+/ shortcut trigger
+            Button("") {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    showingShortcutsModal.toggle()
                 }
-                .transition(.move(edge: .trailing))
-                .zIndex(11)
             }
+            .keyboardShortcut("/", modifiers: .command)
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
 
             if showingShortcutsModal {
-                Color.black.opacity(0.42)
+                MCTheme.modalScrim
                     .ignoresSafeArea()
                     .onTapGesture {
                         withAnimation(.easeOut(duration: 0.15)) {
@@ -132,12 +123,9 @@ public struct DashboardView: View {
                 shortcutsCheatSheetModal
                     .transition(.scale(scale: 0.96).combined(with: .opacity))
                     .zIndex(21)
-            }
 
-            if hasActiveOverlay {
                 Button("") {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        showingPreferencesDrawer = false
+                    withAnimation(.easeOut(duration: 0.15)) {
                         showingShortcutsModal = false
                     }
                 }
@@ -149,112 +137,133 @@ public struct DashboardView: View {
             }
         }
         .background(MCTheme.windowBackground)
-        .frame(minWidth: 880, minHeight: 600)
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        showingShortcutsModal = false
-                        showingPreferencesDrawer.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 12, weight: .medium))
-                        Text("进阶偏好")
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                        if nonDefaultAdvancedPreferenceCount > 0 {
-                            Text("\(nonDefaultAdvancedPreferenceCount)")
-                                .font(.system(size: 10, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 5)
-                                .frame(minWidth: 16, minHeight: 16)
-                                .background(Capsule().fill(MCTheme.accent))
-                        }
-                    }
-                    .padding(.leading, 4)
-                    .padding(.trailing, 6)
-                    .foregroundStyle(showingPreferencesDrawer ? MCTheme.accent : MCTheme.textPrimary)
-                }
-                .help("打开进阶音频、方向、电源、只读、剪贴板与截图设置")
-            }
-
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.fixed, placement: .automatic)
-            }
-
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        showingPreferencesDrawer = false
-                        showingShortcutsModal.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "questionmark.circle")
-                            .font(.system(size: 12, weight: .medium))
-                        Text("快捷键")
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .padding(.leading, 4)
-                    .padding(.trailing, 6)
-                    .foregroundStyle(showingShortcutsModal ? MCTheme.accent : MCTheme.textPrimary)
-                }
-                .keyboardShortcut("/", modifiers: .command)
-                .help("投屏窗口快捷键速查 (⌘/)")
-            }
-        }
+        .frame(minWidth: 960, minHeight: 640)
+        .ignoresSafeArea(.container, edges: .top)
         .onAppear {
             Task {
                 await session.refreshDevices()
                 keyMap.refreshPresets()
             }
         }
-        .sheet(isPresented: $showingWirelessSheet) {
-            if #available(macOS 13.3, *) {
-                WirelessConnectSheet(session: session)
-                    .presentationBackground(MCTheme.cardSurface)
-            } else {
-                WirelessConnectSheet(session: session)
-            }
+        .onChange(of: session.selectedDevice?.id) { id in
+            if id == nil { showingDevice = false }
+            deviceTab = .mirror
+            showingKeyMapPopover = false
+            showingInlineSwitchToAppBanner = false
+        }
+        .sheet(isPresented: $showingConnectSheet) {
+            DeviceConnectAndInfoSheet(
+                session: session,
+                inspectedDevice: connectSheetDevice,
+                onManageDevice: { dev in
+                    selectDevice(dev)
+                }
+            )
+        }
+        .sheet(item: $switchModeDevice) { device in
+            SwitchModeConfirmSheet(device: device)
+        }
+        .sheet(isPresented: $showingScopeSheet) {
+            ConfigurationScopeSheet()
+        }
+        .sheet(item: $diagnosticsSession) { mirror in
+            SessionDiagnosticsSheet(mirror: mirror)
         }
     }
 
-    // MARK: - Left Sidebar (Connected Devices Only + Compact Wireless Sheet Trigger)
+    // MARK: - Left Sidebar
 
     private var sidebarView: some View {
         VStack(spacing: 0) {
+            // Top Traffic-Light Clearance + Light/Dark Switcher (matches artboards 01–09)
+            HStack {
+                Spacer()
+                MCAppearanceSwitcher()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .frame(height: 38)
+
+            // Obsidian Titanium Brand Header
+            HStack(spacing: 10) {
+                MCBrandMark(size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("MetalCast")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    Text("控制中心")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(MCTheme.textSecondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 12)
+
+            // Primary Route: All Windows
+            Button(action: { showingDevice = false }) {
+                HStack(spacing: 9) {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(route == .allWindows ? MCTheme.accent : MCTheme.textSecondary)
+                    Text("全部窗口")
+                        .font(.system(size: 13.5, weight: route == .allWindows ? .semibold : .medium))
+                        .foregroundColor(route == .allWindows ? MCTheme.accent : MCTheme.textPrimary)
+                    Spacer()
+                    let activeCount = session.sessions.count
+                    Text("\(activeCount)")
+                        .font(.system(size: 11, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundColor(route == .allWindows ? .white : MCTheme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule().fill(route == .allWindows ? MCTheme.accentButton : MCTheme.controlWell)
+                        )
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .fill(route == .allWindows ? MCTheme.accentSoft : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .strokeBorder(route == .allWindows ? MCTheme.accentBorder : Color.clear, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+
+            // Connected Devices Header
             HStack {
                 Text("已连接设备")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(MCTheme.textTertiary)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(MCTheme.textSecondary)
                 Spacer()
-                HStack(spacing: 4) {
-                    Button(action: {
-                        showingWirelessSheet = true
-                    }) {
+                HStack(spacing: 2) {
+                    Button(action: { openConnectSheet() }) {
                         Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12, weight: .semibold))
                     }
                     .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
                     .help("无线发现与手动 IP 连接")
 
-                    Button(action: {
-                        Task { await session.refreshDevices() }
-                    }) {
+                    Button(action: { Task { await session.refreshDevices() } }) {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 11.5, weight: .semibold))
                     }
                     .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
                     .help("刷新已连接设备")
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 14)
-            .padding(.bottom, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 4)
 
             if session.devices.isEmpty {
                 VStack(spacing: 8) {
@@ -262,7 +271,7 @@ public struct DashboardView: View {
                         .font(.system(size: 22))
                         .foregroundColor(MCTheme.textTertiary)
                     Text("未检测到已连接设备")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundColor(MCTheme.textSecondary)
                     Text("通过 USB 接入手机开启调试，或点击下方连接无线设备")
                         .font(.system(size: 11))
@@ -273,15 +282,35 @@ public struct DashboardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(session.devices) { device in
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(onlineDevices) { device in
                             DeviceSidebarRow(
                                 device: device,
-                                phase: session.sessions(for: device).first(where: \.isStreaming)?.phase ?? session.sessions(for: device).first?.phase,
+                                sessions: session.sessions(for: device),
                                 failure: session.failures[device.id],
-                                isSelected: session.selectedDevice?.id == device.id
+                                isSelected: route == .device(device.id)
                             ) {
-                                session.selectedDevice = device
+                                selectDevice(device)
+                            }
+                        }
+
+                        if !pendingDevices.isEmpty {
+                            Text("待处理")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(MCTheme.textSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.top, 10)
+                                .padding(.bottom, 2)
+
+                            ForEach(pendingDevices) { device in
+                                DeviceSidebarRow(
+                                    device: device,
+                                    sessions: [],
+                                    failure: session.failures[device.id],
+                                    isSelected: route == .device(device.id)
+                                ) {
+                                    selectDevice(device)
+                                }
                             }
                         }
                     }
@@ -290,126 +319,994 @@ public struct DashboardView: View {
                 }
             }
 
-            VStack(spacing: 0) {
-                Rectangle()
-                    .fill(MCTheme.borderSubtle)
-                    .frame(height: 1)
-                    .padding(.horizontal, 12)
-
+            VStack(spacing: 8) {
                 WirelessTriggerButton(nearbyCount: session.discoveredWirelessDevices.count) {
-                    showingWirelessSheet = true
+                    openConnectSheet()
                 }
-                .padding(12)
+
+                Rectangle()
+                    .fill(MCTheme.border)
+                    .frame(height: 1)
+
+                HStack(spacing: 6) {
+                    PreferencesLink {
+                        HStack(spacing: 6) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("偏好设置")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 34)
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+
+                    Button("⌘/") {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            showingShortcutsModal = true
+                        }
+                    }
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .help("快捷键速查 (⌘/)")
+                }
             }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+            .padding(.top, 4)
         }
         .background(MCTheme.sidebarBackground)
     }
 
-    // MARK: - Right Workspace (Zero-Tab Scheme A)
-
-    private var workspaceView: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 10) {
-                heroDeviceCard
-
-                workspaceStatusSlot
-
-                coreWorkbenchGrid
-
-                if isAppSession {
-                    Label("应用窗口不转发音频和自动同步剪贴板。可在各窗口工具栏重启应用或单独置顶。", systemImage: "rectangle.on.rectangle")
-                        .font(.callout).foregroundStyle(MCTheme.textSecondary)
-                    Text("应用跳转可能显示其他界面。关闭窗口会移除虚拟屏任务，请先保存内容。")
-                        .font(.caption).foregroundStyle(MCTheme.textTertiary)
-                } else {
-                    keyMapCard
-                    workspaceFootnote
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
+    // MARK: - Main Workspace Router
 
     @ViewBuilder
-    private var heroDeviceCard: some View {
-        if let device = session.selectedDevice {
-            let isFileReady = device.state == .device && device.transportId != nil
-            MCCard(padding: 14) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: 14) {
-                        heroIdentityView(for: device)
-                            .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
-                        heroActionsRow(for: device, isFileReady: isFileReady)
-                    }
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        heroIdentityView(for: device)
-                        heroActionsRow(for: device, isFileReady: isFileReady)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
+    private var workspaceContent: some View {
+        switch route {
+        case .allWindows:
+            allWindowsOverview
+        case .device(let deviceID):
+            if let device = session.devices.first(where: { $0.id == deviceID }) {
+                deviceDetailWorkspace(for: device).id(device.id)
+            } else {
+                allWindowsOverview
             }
-        } else {
-            MCCard(padding: 18) {
-                HStack(spacing: 12) {
-                    Image(systemName: "ipad.and.iphone")
-                        .font(.system(size: 20))
+        }
+    }
+
+    // MARK: - Route 1: All Windows Overview (`01 全部窗口`)
+
+    private var allWindowsOverview: some View {
+        let trimmedQuery = overviewQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeSessions = session.orderedSessions.filter { mirror in
+            guard !trimmedQuery.isEmpty else { return true }
+            let haystack = "\(mirror.title) \(mirror.device.serial) \(mirror.projection?.app.packageName ?? "")"
+            return haystack.localizedCaseInsensitiveContains(trimmedQuery)
+        }
+        let activeDeviceIDs = Set(activeSessions.map { $0.device.id })
+        let activeDevices = onlineDevices.filter { activeDeviceIDs.contains($0.id) }
+        let idleDevices = onlineDevices.filter { device in
+            session.sessions(for: device).isEmpty && (
+                trimmedQuery.isEmpty ||
+                device.mirrorTitle.localizedCaseInsensitiveContains(trimmedQuery) ||
+                device.serial.localizedCaseInsensitiveContains(trimmedQuery)
+            )
+        }
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("全部窗口")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    Text("多设备投屏总览 · 多窗口时仅焦点窗口自动同步剪贴板")
+                        .font(.system(size: 12))
+                        .foregroundColor(MCTheme.textSecondary)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12.5))
                         .foregroundColor(MCTheme.textTertiary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("未选择操作设备")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Text("请在左侧已连接设备列表中点选一台设备，或打开无线连接与发现接入手机。")
-                            .font(.system(size: 12))
-                            .foregroundColor(MCTheme.textSecondary)
+                    TextField("搜索设备、应用或分身…", text: $overviewQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                    if !overviewQuery.isEmpty {
+                        Button { overviewQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(MCTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    Spacer()
-                    Button("无线连接与发现") {
-                        showingWirelessSheet = true
+                }
+                .padding(.horizontal, 10)
+                .frame(width: 240, height: 34)
+                .background(MCTheme.windowBackground, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .strokeBorder(MCTheme.border, lineWidth: 1)
+                )
+
+                if !session.orderedSessions.isEmpty {
+                    Button {
+                        for mirror in session.orderedSessions where mirror.isStreaming {
+                            mirror.focus()
+                        }
+                    } label: {
+                        Label("置前投屏窗口", systemImage: "macwindow.on.rectangle")
                     }
                     .buttonStyle(MCButtonStyle(.secondary))
                     .fixedSize()
                 }
             }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+            .background(MCTheme.cardSurface)
+
+            Rectangle().fill(MCTheme.border).frame(height: 1)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    AggregateTelemetryBar(session: session)
+
+                    if activeDevices.isEmpty && idleDevices.isEmpty {
+                        MCCard(padding: 32) {
+                            VStack(spacing: 10) {
+                                Image(systemName: trimmedQuery.isEmpty ? "ipad.and.iphone" : "magnifyingglass")
+                                    .font(.system(size: 28))
+                                    .foregroundColor(MCTheme.textTertiary)
+                                Text(trimmedQuery.isEmpty ? "暂无已连接的 Android 设备" : "未找到匹配的窗口或设备")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(MCTheme.textPrimary)
+                                Text(trimmedQuery.isEmpty
+                                     ? "插入 USB 数据线并允许 USB 调试，或通过无线连接接入手机与模拟器。"
+                                     : "可尝试搜索设备型号、ADB 序列号、分身别名或应用包名。")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(MCTheme.textSecondary)
+                                if trimmedQuery.isEmpty {
+                                    Button("无线连接与发现") { openConnectSheet() }
+                                        .buttonStyle(MCButtonStyle(.primary))
+                                        .padding(.top, 4)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+
+                    ForEach(activeDevices) { device in
+                        let deviceSessions = activeSessions.filter { $0.device.id == device.id }
+                        activeDeviceGroupSection(device: device, sessions: deviceSessions)
+                    }
+
+                    if !idleDevices.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !activeDevices.isEmpty {
+                                Text("其他在线设备（尚未投屏）")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(MCTheme.textSecondary)
+                                    .padding(.horizontal, 2)
+                            }
+                            ForEach(idleDevices) { device in
+                                idleDeviceCard(device: device)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func activeDeviceGroupSection(device: ADBDevice, sessions: [MirrorSession]) -> some View {
+        let isAppMode = session.mode(for: device) == .applications
+        let isFileReady = device.state == .device && device.transportId != nil
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: isAppMode ? "square.stack.3d.up" : (device.isWifi ? "wifi" : "iphone"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(MCTheme.textSecondary)
+                Text(device.model ?? "Android 设备")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(MCTheme.textPrimary)
+                Text("\(device.isWifi ? "Wi-Fi" : "USB") · \(device.serial)\(device.transportId.map { " · tid:\($0)" } ?? "")")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(MCTheme.textSecondary)
+                    .lineLimit(1)
+                MCPillBadge(isAppMode ? "应用多窗模式" : "整机投屏", tone: isAppMode ? .accent : .success)
+
+                Spacer(minLength: 8)
+
+                if isFileReady {
+                    Button {
+                        fileCoordinator.openOrFocus(device: device)
+                    } label: {
+                        Label("手机文件", systemImage: "folder")
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                }
+
+                Button {
+                    selectDevice(device)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("管理设备")
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                }
+                .buttonStyle(MCButtonStyle(.ghost, compact: true))
+            }
+            .padding(.horizontal, 2)
+
+            MCCard(padding: 0) {
+                VStack(spacing: 0) {
+                    ForEach(Array(sessions.enumerated()), id: \.element.id) { idx, mirror in
+                        if idx > 0 {
+                            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                        }
+                        OverviewSessionRow(
+                            mirror: mirror,
+                            onDiagnose: { diagnosticsSession = mirror }
+                        )
+                    }
+                }
+            }
         }
     }
 
-    private func heroIdentityView(for device: ADBDevice) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func idleDeviceCard(device: ADBDevice) -> some View {
+        let isFileReady = device.state == .device && device.transportId != nil
+        return MCCard(padding: 13) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(MCTheme.controlWell)
+                    Image(systemName: device.isWifi ? "wifi" : "iphone")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(MCTheme.textSecondary)
+                }
+                .frame(width: 36, height: 36)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(device.model ?? "Android 设备")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(MCTheme.textPrimary)
+                        Text("\(device.serial)\(device.transportId.map { " · tid:\($0)" } ?? "")")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(MCTheme.textSecondary)
+                    }
+                    Text("已授权在线，尚未投屏 · 支持整机投屏、应用多窗与文件传输")
+                        .font(.system(size: 12))
+                        .foregroundColor(MCTheme.textSecondary)
+                }
+
+                Spacer(minLength: 8)
+
+                if isFileReady {
+                    Button("手机文件") { fileCoordinator.openOrFocus(device: device) }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                }
+                Button("管理设备") { selectDevice(device) }
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                Button {
+                    session.startOrFocus(device: device)
+                } label: {
+                    Label("开始投屏", systemImage: "play.fill")
+                }
+                .buttonStyle(MCButtonStyle(.primary, compact: true))
+                .disabled(device.state != .device || session.switchingSerial == device.serial || session.packageOperations.contains(device.id))
+            }
+        }
+    }
+
+    // MARK: - Route 2: Device Detail Workspace (`02` / `03` / `05` / `06` / `09`)
+
+    private func deviceDetailWorkspace(for device: ADBDevice) -> some View {
+        let mode = session.mode(for: device)
+        let isFileReady = device.state == .device && device.transportId != nil
+
+        return VStack(spacing: 0) {
+            // Sticky Device Header + Underline Tabs
+            VStack(spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 14) {
+                        heroIdentityView(for: device, mode: mode)
+                            .frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
+                        heroActionsRow(for: device, mode: mode, isFileReady: isFileReady)
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        heroIdentityView(for: device, mode: mode)
+                        heroActionsRow(for: device, mode: mode, isFileReady: isFileReady)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
+                .padding(.bottom, 10)
+
+                MCUnderlineTabBar(
+                    items: [
+                        .init(value: DeviceWorkspaceTab.mirror, title: mode == .fullDevice ? "投屏与工具" : "投屏"),
+                        .init(value: DeviceWorkspaceTab.apps, title: "应用与分身"),
+                        .init(value: DeviceWorkspaceTab.settings, title: "投屏设置")
+                    ],
+                    selection: $deviceTab,
+                    showBottomDivider: true,
+                    onBeforeSelect: { target in
+                        if target == .apps {
+                            showApps(for: device)
+                            return false
+                        }
+                        if target == .settings {
+                            settingsMode = mode == .applications ? .appMirror : .fullDevice
+                        }
+                        showingInlineSwitchToAppBanner = false
+                        return true
+                    }
+                )
+                .padding(.horizontal, 14)
+            }
+            .background(MCTheme.cardSurface)
+
+            switch deviceTab {
+            case .mirror:
+                deviceMirrorTab(for: device, mode: mode)
+            case .apps:
+                deviceAppsTab(for: device)
+            case .settings:
+                DeviceSettingsView(session: session, device: device, settingsMode: $settingsMode,
+                                   showingScopeSheet: $showingScopeSheet, openApps: { showApps(for: device) })
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func deviceMirrorTab(for device: ADBDevice, mode: DeviceMirrorMode) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                switch mode {
+                case .idle:
+                    idleDeviceReadyView(for: device)
+                case .fullDevice:
+                    if let fullMirror = session.session(for: device) {
+                        fullDeviceWorkbenchView(for: device, mirror: fullMirror)
+                    } else {
+                        idleDeviceReadyView(for: device)
+                    }
+                case .applications:
+                    appMultiWindowDeviceView(for: device)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 18)
+        }
+    }
+
+    // MARK: - State A: Device Ready Dual-Mode Launcher (`05 设备就绪` / `Single.dc.html`)
+
+    private func idleDeviceReadyView(for device: ADBDevice) -> some View {
+        let catalog = session.cachedCatalog(for: device)
+        let isMuMu = catalog?.profile == .muMu
+        let canLaunch = device.state == .device && session.switchingSerial != device.serial && !session.packageOperations.contains(device.id)
+
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Text("选择投屏方式")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(MCTheme.textPrimary)
+                Text("同一设备整机与应用模式互斥，随时可无感切换")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(MCTheme.textSecondary)
+                Spacer()
+                MCPillBadge(device.state == .device ? "设备就绪" : statusTitle(for: device.state),
+                            tone: device.state == .device ? .success : .warning,
+                            showDot: device.state == .device)
+            }
+
+            activeOverrideStrip
+
+            // Dual Mode Selection Cards
+            HStack(alignment: .top, spacing: 14) {
+                // Card 1: Full-Device Mirroring
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(MCTheme.accentButton)
+                            Image(systemName: "iphone")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                        .frame(width: 36, height: 36)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("整机投屏")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(MCTheme.textPrimary)
+                            Text("VideoToolbox + Metal NV12 0-Copy")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(MCTheme.accent)
+                        }
+                    }
+
+                    Text("完整显示并控制手机主屏幕，独立停靠工具栏不遮挡画面，支持低延迟音频转发、物理息屏、键鼠映射、连点宏与 APK / 文件拖放。")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        session.startOrFocus(device: device)
+                    } label: {
+                        Label("开始整机投屏", systemImage: "play.fill")
+                    }
+                    .buttonStyle(MCButtonStyle(.primary))
+                    .disabled(!canLaunch)
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, minHeight: 172, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
+                        .fill(MCTheme.accentSoft)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
+                        .strokeBorder(MCTheme.accentBorder, lineWidth: 1)
+                )
+
+                // Card 2: Application & Clone Mirroring
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color(red: 0.094, green: 0.102, blue: 0.125))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(Color(red: 0.239, green: 0.267, blue: 0.329), lineWidth: 1)
+                                )
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(.white)
+                        }
+                        .frame(width: 36, height: 36)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("应用与分身投屏")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(MCTheme.textPrimary)
+                            Text(isMuMu ? "MuMu 独立副屏 · 内置多开分身" : "scrcpy 4.1 独立虚拟屏 · 工作资料双开")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(MCTheme.textSecondary)
+                        }
+                    }
+
+                    Text("将指定应用或分身投至独立 Mac 窗口，多账号各自操作互不干扰，不转发音频与自动剪贴板，支持单次授权中文输入与 ⌘V。")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    Button("选择应用或分身") {
+                        deviceTab = .apps
+                    }
+                    .buttonStyle(MCButtonStyle(.secondary))
+                    .disabled(!session.canManageApps(on: device))
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, minHeight: 172, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
+                        .fill(MCTheme.cardSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
+                        .strokeBorder(MCTheme.border, lineWidth: 1)
+                )
+            }
+
+            // Next Launch Summary Strip
+            MCCard(padding: 12) {
+                HStack(spacing: 10) {
+                    MCPillBadge("下次启动参数", tone: .neutral)
+                    Text(session.options.qualityPreset.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    Text("\(session.options.videoShortSummary)\(session.autoMuteAdditionalWindows && !session.sessions.isEmpty ? " · 新窗自动静音" : "")")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("调整设置") {
+                        settingsMode = .fullDevice
+                        deviceTab = .settings
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                }
+            }
+        }
+    }
+
+    // MARK: - State B: Full-Device Live Workbench (`06 整机操作与工具` / `Full.dc.html`)
+
+    private func fullDeviceWorkbenchView(for device: ADBDevice, mirror: MirrorSession) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Inline Switch-to-App Confirmation Banner (matches `Full.dc.html` lines 99–105)
+            if showingInlineSwitchToAppBanner {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(MCTheme.warning)
+                    Text("切换到应用投屏需先停止 \(device.model ?? device.serial) 的整机投屏；文件传输与其他设备窗口将继续运行。")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(MCTheme.warning)
+                    Spacer(minLength: 8)
+                    Button("取消") {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            showingInlineSwitchToAppBanner = false
+                        }
+                    }
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                    Button("停止整机并进入应用") {
+                        mirror.stop()
+                        showingInlineSwitchToAppBanner = false
+                        deviceTab = .apps
+                    }
+                    .buttonStyle(MCButtonStyle(.destructive, compact: true))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(MCTheme.warningSoft, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .strokeBorder(MCTheme.warning.opacity(0.32), lineWidth: 1)
+                )
+            }
+
+            // Unified Telemetry + Live Controls Card
+            FullDeviceLiveControlCard(
+                mirror: mirror,
+                onDiagnose: { diagnosticsSession = mirror }
+            )
+
+            // Unified 「整机专属工具」 3-Tab Card
+            MCCard(padding: 0) {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Text("整机专属工具")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundColor(MCTheme.textPrimary)
+                        Spacer()
+                        MCSegmentedControl(
+                            options: [
+                                .init("键鼠映射 KeyMap", value: FullDeviceToolTab.keyMap),
+                                .init("连点器与宏", value: FullDeviceToolTab.autoClick),
+                                .init("拖放与剪贴板", value: FullDeviceToolTab.clipboardAndDrop)
+                            ],
+                            selection: $fullToolTab
+                        )
+                        .frame(width: 340)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(MCTheme.cardSubtle)
+
+                    Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+
+                    Group {
+                        switch fullToolTab {
+                        case .keyMap:
+                            fullKeyMapToolPane(for: device)
+                        case .autoClick:
+                            FullAutoClickToolPane(mirror: mirror)
+                        case .clipboardAndDrop:
+                            fullClipboardAndDropToolPane(mirror: mirror)
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+
+            // Independent File Manager Strip
+            if device.state == .device && device.transportId != nil {
+                MCCard(padding: 13) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(MCTheme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("独立手机文件传输 · 停止投屏不中断传输")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(MCTheme.textPrimary)
+                            Text("支持原子暂存上传、APFS 冲突策略、批量下载与清理账本核对")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(MCTheme.textSecondary)
+                        }
+                        Spacer()
+                        Button(fileCoordinator.isWindowOpen(for: device) ? "置前任务与账本 →" : "打开手机文件 →") {
+                            fileCoordinator.openOrFocus(device: device)
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                    }
+                }
+            }
+        }
+    }
+
+    private func fullKeyMapToolPane(for device: ADBDevice) -> some View {
+        let selectedPreset = keyMap.preset(for: session.options.presetID)
+        let quickPresets = Array(keyMap.availablePresets.prefix(3))
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("当前方案：\(selectedPreset?.shortTitle ?? "未选择")")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(MCTheme.textPrimary)
+                        MCPillBadge(
+                            session.options.readOnlyMode ? "只读已暂停" : (session.options.keyMapEnabled ? "已启用" : "已关闭"),
+                            tone: session.options.readOnlyMode ? .warning : (session.options.keyMapEnabled ? .success : .neutral)
+                        )
+                        Toggle("", isOn: Binding(
+                            get: { session.options.keyMapEnabled },
+                            set: { if session.selectedDevice?.id == device.id { session.options.keyMapEnabled = $0 } }
+                        ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(session.options.readOnlyMode)
+                    }
+                    Text(keyMapMetaHintText(selectedPreset: selectedPreset))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    ForEach(quickPresets) { preset in
+                        let isCurrent = preset.id == session.options.presetID && session.options.keyMapEnabled
+                        Button(preset.shortTitle) {
+                            var next = session.options
+                            next.presetID = preset.id
+                            next.keyMapEnabled = true
+                            if session.selectedDevice?.id == device.id { session.options = next }
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true, isActive: isCurrent))
+                        .disabled(session.options.readOnlyMode)
+                    }
+
+                    Button("全部方案") {
+                        showingKeyMapPopover.toggle()
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                    .disabled(session.options.readOnlyMode)
+                    .popover(isPresented: $showingKeyMapPopover, arrowEdge: .top) {
+                        KeyMapPickerPopoverView(
+                            keyMap: keyMap,
+                            selectedID: selectedPreset?.id,
+                            select: { id in
+                                var next = session.options
+                                next.presetID = id
+                                next.keyMapEnabled = true
+                                if session.selectedDevice?.id == device.id { session.options = next }
+                            },
+                            onOpenDirectory: openCustomKeyMapDirectory
+                        )
+                    }
+
+                    Button(action: openCustomKeyMapDirectory) {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                    .help("打开自定义 JSON 映射目录")
+                }
+            }
+
+            // Keycap Quick Guide Strip
+            HStack(spacing: 8) {
+                MCKeyCap("~")
+                Text("锁定 / 释放 FPS 鼠标视角")
+                Text("·").foregroundColor(MCTheme.textTertiary)
+                MCKeyCap("WASD")
+                Text("摇杆方向轮盘")
+                Text("·").foregroundColor(MCTheme.textTertiary)
+                MCKeyCap("Alt")
+                Text("小眼睛自由视角")
+                Spacer()
+            }
+            .font(.system(size: 12))
+            .foregroundColor(MCTheme.textSecondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(MCTheme.cardSubtle, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+        }
+        .onChange(of: keyMap.revision) { _ in
+            session.selectedSession?.updateKeyMapProfile()
+        }
+    }
+
+    private struct FullAutoClickToolPane: View {
+        @ObservedObject var mirror: MirrorSession
+
+        var body: some View {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("连点器与触摸宏录制")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(MCTheme.textPrimary)
+                        MCPillBadge(
+                            mirror.autoClickActive ? "运行 / 录制中" : "就绪",
+                            tone: mirror.autoClickActive ? .warning : .neutral,
+                            showDot: mirror.autoClickActive
+                        )
+                    }
+                    Text("支持画面取点、滑动、多指并发、定时启动与随机抖动 · 窗口失焦或最小化后仍继续运行")
+                        .font(.system(size: 12))
+                        .foregroundColor(MCTheme.textSecondary)
+                }
+                Spacer(minLength: 8)
+                if mirror.autoClickActive {
+                    Button("停止连点 (⌘⇧A)") {
+                        mirror.stopAutoClick()
+                    }
+                    .buttonStyle(MCButtonStyle(.destructive, compact: true))
+                }
+                Button("打开连点与宏面板") {
+                    mirror.openLiveAutoClickPanel()
+                }
+                .buttonStyle(MCButtonStyle(.primary, compact: true))
+                .disabled(!mirror.isStreaming || mirror.options.readOnlyMode)
+            }
+        }
+    }
+
+    private func fullClipboardAndDropToolPane(mirror: MirrorSession) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                MCPillBadge(
+                    mirror.ownsClipboard ? "双向剪贴板同步中" : "剪贴板同步已暂停",
+                    tone: mirror.ownsClipboard ? .success : .neutral
+                )
+                Text("多窗口时仅当前焦点且可控的整机窗口与 Mac 自动同步。")
+                    .font(.system(size: 12))
+                    .foregroundColor(MCTheme.textSecondary)
+            }
+            HStack(spacing: 8) {
+                MCPillBadge(
+                    mirror.options.readOnlyMode ? "只读已禁用拖放" : "视窗拖放已启用",
+                    tone: mirror.options.readOnlyMode ? .warning : .accent
+                )
+                Text("拖入本地 .apk 确认目标设备与用户后安装；拖入普通文件自动唤起文件管理器上传至 /sdcard/Download。")
+                    .font(.system(size: 12))
+                    .foregroundColor(MCTheme.textSecondary)
+            }
+        }
+    }
+
+    // MARK: - State C: App Multi-Window Mode (`02 同设备多窗口` / `MuMu.dc.html`)
+
+    private func appMultiWindowDeviceView(for device: ADBDevice) -> some View {
+        let activeSessions = session.sessions(for: device)
+        let recentApps = session.cachedRecentApps(for: device)
+
+        return VStack(alignment: .leading, spacing: 16) {
+            // Top Action Row
+            HStack(spacing: 10) {
+                Text("应用投屏中")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(MCTheme.textPrimary)
+                MCPillBadge("\(activeSessions.count) 个独立窗口", tone: .accent)
+                Text("同设备整机投屏已锁定（互斥保护）")
+                    .font(.system(size: 12))
+                    .foregroundColor(MCTheme.textSecondary)
+                Spacer(minLength: 8)
+
+                Button("切换为整机…") {
+                    switchModeDevice = device
+                }
+                .buttonStyle(MCButtonStyle(.secondary, compact: true))
+
+                Button("全部停止") {
+                    session.stopSessions(for: device)
+                }
+                .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
+                .disabled(!activeSessions.contains(where: \.canStop))
+
+                Button {
+                    deviceTab = .apps
+                } label: {
+                    Label("投应用", systemImage: "plus")
+                }
+                .buttonStyle(MCButtonStyle(.primary, compact: true))
+            }
+
+            // Running App Windows List
+            MCCard(padding: 0) {
+                VStack(spacing: 0) {
+                    ForEach(Array(activeSessions.enumerated()), id: \.element.id) { idx, mirror in
+                        if idx > 0 {
+                            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                        }
+                        OverviewSessionRow(
+                            mirror: mirror,
+                            showStopButton: true,
+                            onDiagnose: { diagnosticsSession = mirror }
+                        )
+                    }
+                }
+            }
+
+            // Next-New-Window Summary Bar
+            MCCard(padding: 12) {
+                HStack(spacing: 10) {
+                    MCPillBadge("下次新开窗口", tone: .neutral)
+                    Text(session.appOptions.qualityPreset.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    Text("\(session.cachedCatalog(for: device)?.profile == .muMu && session.appOptions.preferMuMuNativeDisplay ? "优先 MuMu 独立屏" : "scrcpy 虚拟屏") · \(session.appOptions.shortSummary)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("调整配置") {
+                        settingsMode = .appMirror
+                        deviceTab = .settings
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                }
+            }
+
+            // Multi-Window Encoding Load Banner
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(MCTheme.warning)
+                Text("每个应用窗口独占一路视频编码。同时开启 2 个以上窗口时，建议保持 720P / 30 fps，缩放 Mac 窗口不会降低编码负载。")
+                    .font(.system(size: 12))
+                    .foregroundColor(MCTheme.warning)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(MCTheme.warningSoft, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .strokeBorder(MCTheme.warning.opacity(0.30), lineWidth: 1)
+            )
+
+            // Recent Apps 4-Card Grid
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("最近投屏")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    Text("按本设备自动记录最近 4 个应用实例")
+                        .font(.system(size: 12))
+                        .foregroundColor(MCTheme.textSecondary)
+                    Spacer()
+                    Button("查看全部应用 →") { deviceTab = .apps }
+                        .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                }
+
+                if recentApps.isEmpty {
+                    MCCard(padding: 14) {
+                        HStack {
+                            Text("打开「应用与分身」即可浏览全部应用与分身，投屏后将自动收录至此处。")
+                                .font(.system(size: 12))
+                                .foregroundColor(MCTheme.textSecondary)
+                            Spacer()
+                            Button("前往选择") { deviceTab = .apps }
+                                .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                        }
+                    }
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 10)], spacing: 10) {
+                        ForEach(recentApps) { app in
+                            Button {
+                                var projection = AppProjection(app: app)
+                                if session.cachedCatalog(for: device)?.profile == .muMu {
+                                    projection.screen = session.appOptions.preferMuMuNativeDisplay ? .muMuNative : .muMuVirtual
+                                }
+                                session.startOrFocus(device: device, projection: projection)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Text(String(app.name.split(separator: ".").last?.prefix(1) ?? "?").uppercased())
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .frame(width: 34, height: 34)
+                                        .background(MCTheme.accentButton, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(app.title)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(MCTheme.textPrimary)
+                                            .lineLimit(1)
+                                        Text(app.space.badge ?? "原应用 · 用户 \(app.space.user)")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(MCTheme.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(MCTheme.cardSurface, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                                        .strokeBorder(MCTheme.border, lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Embedded App Manager (`03 应用与分身`)
+
+    @ViewBuilder
+    private func deviceAppsTab(for device: ADBDevice) -> some View {
+        if session.canManageApps(on: device) {
+            EmbeddedAppManager(session: session, device: device)
+                .id("\(device.id)-\(session.generation ?? 0)")
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "cable.connector.slash")
+                    .font(.system(size: 26))
+                    .foregroundColor(MCTheme.textTertiary)
+                Text("当前设备暂不可管理应用")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(MCTheme.textPrimary)
+                Text("请确认设备已完成 USB 调试授权且具备有效的 ADB transport_id。")
+                    .font(.system(size: 12))
+                    .foregroundColor(MCTheme.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(24)
+        }
+    }
+
+    // MARK: - Device Header Identity & Actions
+
+    private func heroIdentityView(for device: ADBDevice, mode: DeviceMirrorMode) -> some View {
+        let catalog = session.cachedCatalog(for: device)
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Text(device.model ?? "Android 设备")
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.system(size: 20, weight: .bold))
                     .foregroundColor(MCTheme.textPrimary)
                     .lineLimit(1)
 
                 MCPillBadge(
                     statusTitle(for: device.state),
-                    tone: device.state == .device ? .success : .warning
+                    tone: device.state == .device ? .success : .warning,
+                    showDot: device.state == .device
                 )
                 .fixedSize()
 
-                MCPillBadge(
-                    device.isWifi ? "Wi-Fi 无线" : "USB 有线",
-                    tone: .neutral
-                )
-                .fixedSize()
-            }
-
-            HStack(spacing: 6) {
-                MCPillBadge(device.serial, tone: .neutral, monospaced: true)
-                    .fixedSize()
-                if let tid = device.transportId {
-                    MCPillBadge("tid:\(tid)", tone: .neutral, monospaced: true)
-                        .fixedSize()
+                if catalog?.profile == .muMu {
+                    MCPillBadge("MuMu 独立屏引擎", tone: .accent).fixedSize()
+                } else if session.clipboardOwnerSession?.device.id == device.id {
+                    MCPillBadge("剪贴板焦点", tone: .accent).fixedSize()
                 }
             }
 
-            if session.mode(for: device) == .applications {
-                Label("已打开 \(session.sessions(for: device).count) 个应用窗口", systemImage: "rectangle.on.rectangle")
-                    .font(.callout.weight(.medium)).foregroundStyle(MCTheme.accent).lineLimit(1)
-            }
+            Text("\(device.isWifi ? "Wi-Fi" : "USB") · \(device.serial)\(device.transportId.map { " · tid:\($0)" } ?? "")")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(MCTheme.textSecondary)
+
             if let failure = session.failures[device.id] {
                 Text(failure)
                     .font(.system(size: 11.5))
@@ -430,11 +1327,9 @@ public struct DashboardView: View {
         }
     }
 
-    private func heroActionsRow(for device: ADBDevice, isFileReady: Bool) -> some View {
+    private func heroActionsRow(for device: ADBDevice, mode: DeviceMirrorMode, isFileReady: Bool) -> some View {
         HStack(spacing: 8) {
-            Button(action: {
-                fileCoordinator.openOrFocus(device: device)
-            }) {
+            Button(action: { fileCoordinator.openOrFocus(device: device) }) {
                 Label(
                     fileCoordinator.isWindowOpen(for: device) ? "置前文件窗口" : "手机文件",
                     systemImage: "folder"
@@ -446,246 +1341,267 @@ public struct DashboardView: View {
             .disabled(!isFileReady)
             .help("打开独立手机文件管理窗口（不依赖投屏状态）")
 
+            Button("设备详情") {
+                openConnectSheet(inspecting: device)
+            }
+            .buttonStyle(MCButtonStyle(.secondary))
+            .fixedSize()
+
             if !device.isWifi {
                 Button(action: {
-                    let mirrors = session.sessions(for: device)
-                    if let mirror = mirrors.first {
-                        let alert = NSAlert()
-                        alert.messageText = "将 \(mirror.device.mirrorTitle) 切换到无线连接？"
-                        alert.informativeText = "这台设备的投屏、连点和录制会停止。切换后可重新开始投屏。"
-                        alert.addButton(withTitle: "停止并切换")
-                        alert.addButton(withTitle: "取消")
-                        guard alert.runModal() == .alertFirstButtonReturn else { return }
-                    }
-                    Task { await session.switchToWireless(device, stopping: mirrors) }
+                    Task { await session.requestWirelessSwitch(device, confirm: confirmWirelessSwitch) }
                 }) {
                     if session.switchingSerial == device.serial {
                         HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("切换无线中…")
-                                .lineLimit(1)
+                            ProgressView().controlSize(.small)
+                            Text("切换无线中…").lineLimit(1)
                         }
                     } else {
-                        Label("一键切无线", systemImage: "bolt.fill")
-                            .lineLimit(1)
+                        Label("一键切无线", systemImage: "bolt.fill").lineLimit(1)
                     }
                 }
                 .buttonStyle(MCButtonStyle(.secondary))
                 .fixedSize()
                 .disabled(device.state != .device || session.isSwitchingWireless || session.packageOperations.contains(device.id) || session.sessions(for: device).contains { $0.phase == .stopping })
-                .help("自动开启 tcpip 5555 并连入无线")
             }
-
-            Button {
-                AppManagerWindowCoordinator.shared.openOrFocus(device)
-            } label: {
-                Label("应用管理", systemImage: "square.grid.2x2")
-            }
-            .buttonStyle(MCButtonStyle(.secondary))
-            .fixedSize()
-            .disabled(!session.canManageApps(on: device))
-            .help("管理已安装的应用、安装 APK 或开启多个应用窗口")
 
             if let mirror = session.session(for: device) {
-                if mirror.isStreaming {
-                    Button("显示窗口") { mirror.focus() }
-                        .buttonStyle(MCButtonStyle(.secondary))
-                        .fixedSize()
-                }
                 Button {
                     mirror.stop()
                 } label: {
                     Label(mirror.phase == .starting ? "取消连接" : mirror.isStreaming ? "停止投屏" : "停止中",
                           systemImage: "stop.fill")
                 }
-                .buttonStyle(MCButtonStyle(.destructive))
+                .buttonStyle(MCButtonStyle(.destructiveOutline))
                 .fixedSize()
                 .disabled(mirror.phase == .stopping)
-            } else {
-                let locked = session.mode(for: device) == .applications
-                Button {
-                    session.startOrFocus(device: device)
-                } label: {
-                    Label("整机投屏", systemImage: locked ? "lock.fill" : "play.fill")
-                }
-                .buttonStyle(MCButtonStyle(.primary))
-                .fixedSize()
-                .disabled(locked || device.state != .device || session.switchingSerial == device.serial || session.packageOperations.contains(device.id))
-                .help(locked ? "请先关闭这台设备的所有应用投屏窗口" : "投屏手机主屏幕")
             }
         }
     }
 
-    @ViewBuilder
-    private var workspaceStatusSlot: some View {
-        if isAppSession, let device = session.selectedDevice {
-            MCCard(padding: 12) {
-                VStack(spacing: 8) {
-                    HStack {
-                        Text("应用投屏").font(.headline)
-                        Text("全部关闭后可开启整机投屏").font(.caption).foregroundStyle(MCTheme.textSecondary)
-                        Spacer()
-                        Button("全部停止") { session.stopSessions(for: device) }
-                            .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
-                            .disabled(!session.selectedSessions.contains(where: \.canStop))
-                    }
-                    ForEach(session.selectedSessions) { mirror in
-                        Divider()
-                        AppStreamRow(mirror: mirror)
-                    }
-                }
-            }
-        } else if let mirror = session.selectedSession, mirror.isStreaming {
-            MirrorTelemetryView(mirror: mirror)
-        } else {
-            activeOverrideStrip
-        }
-    }
+    // MARK: - Full-Device Live Control Card (ObservedObject for 1 Hz Telemetry)
 
-    private struct AppStreamRow: View {
+    private struct FullDeviceLiveControlCard: View {
         @ObservedObject var mirror: MirrorSession
+        private var isAudioEnabled: Bool { mirror.isAudioAvailable }
+        let onDiagnose: () -> Void
+
+        var body: some View {
+            let t = mirror.liveTelemetry
+            return MCCard(padding: 0) {
+                VStack(spacing: 0) {
+                    // Telemetry Sub-Header
+                    HStack(spacing: 10) {
+                        MCPillBadge(
+                            mirror.isStreaming ? "实时串流" : mirror.phase.rawValue,
+                            tone: mirror.isStreaming ? .success : .warning,
+                            showDot: mirror.isStreaming
+                        )
+                        Text(telemetrySummary(t))
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(MCTheme.textPrimary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        MCPillBadge("Metal NV12 0-Copy", tone: .neutral, monospaced: true)
+                        Spacer(minLength: 8)
+                        Text(DashboardView.formatDuration(t.elapsedSeconds))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(MCTheme.textSecondary)
+                            .monospacedDigit()
+                        Button("显示视窗") { mirror.focus() }
+                            .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                            .disabled(!mirror.isStreaming)
+                        Button("连接诊断") { onDiagnose() }
+                            .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(MCTheme.cardSubtle)
+
+                    Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+
+                    // Live Immediate Controls Row
+                    HStack(spacing: 12) {
+                        HStack(spacing: 8) {
+                            Text("Mac 播放音量")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(MCTheme.textPrimary)
+                            Slider(value: $mirror.playbackVolume, in: 0...1)
+                                .controlSize(.small)
+                                .frame(width: 112)
+                                .disabled(!isAudioEnabled)
+                            Text("\(Int(round(mirror.playbackVolume * 100)))%")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(MCTheme.textSecondary)
+                                .monospacedDigit()
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                        .opacity(isAudioEnabled ? 1 : 0.45)
+
+                        Button {
+                            mirror.toggleLiveScreenPower()
+                        } label: {
+                            Label(
+                                mirror.isScreenOffState ? "物理息屏已开启 (⌘⇧P)" : "熄灭手机屏幕 (⌘⇧P)",
+                                systemImage: mirror.isScreenOffState ? "moon.fill" : "moon"
+                            )
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true, isActive: mirror.isScreenOffState))
+                        .disabled(!mirror.canControl)
+
+                        Button {
+                            mirror.toggleLiveAlwaysOnTop()
+                        } label: {
+                            Label(
+                                mirror.isAlwaysOnTopActive ? "窗口已置顶" : "窗口置顶",
+                                systemImage: mirror.isAlwaysOnTopActive ? "pin.fill" : "pin"
+                            )
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true, isActive: mirror.isAlwaysOnTopActive))
+                        .disabled(!mirror.isStreaming)
+
+                        Spacer(minLength: 4)
+
+                        Text("以上均立即生效 · 仅作用于本窗口")
+                            .font(.system(size: 11))
+                            .foregroundColor(MCTheme.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+            }
+        }
+
+        private func telemetrySummary(_ t: LiveStreamTelemetry) -> String {
+            let fps = t.fps > 0.1 ? String(format: "%.0f fps", t.fps) : "-- fps"
+            let mbps = t.bitrateMbps > 0.05 ? String(format: "%.1f Mbps", t.bitrateMbps) : "-- Mbps"
+            let lat = t.decodeLatencyMs > 0.05 ? String(format: "解码 %.1f ms", t.decodeLatencyMs) : "解码 --"
+            let dim = (t.width > 0 && t.height > 0) ? " · \(t.width)×\(t.height)" : ""
+            return "\(fps) · \(mbps) · \(lat)\(dim)"
+        }
+    }
+
+    // MARK: - Overview / Multi-Window Session Row
+
+    private struct OverviewSessionRow: View {
+        @ObservedObject var mirror: MirrorSession
+        var showStopButton: Bool = false
+        let onDiagnose: () -> Void
+        @State private var hovered = false
+
         var body: some View {
             let stats = mirror.liveTelemetry
-            HStack(spacing: 9) {
-                Text(mirror.appTitle ?? "").lineLimit(1).fontWeight(.medium)
-                if mirror.projection?.allowClipboardPaste == true {
-                    Image(systemName: "doc.on.clipboard").help("已允许中文输入和手动粘贴")
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(mirror.projection == nil ? MCTheme.controlWell : MCTheme.accentButton)
+                    Image(systemName: mirror.projection == nil ? "iphone" : "rectangle.on.rectangle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(mirror.projection == nil ? MCTheme.textPrimary : .white)
                 }
-                Spacer(minLength: 0)
-                if mirror.isStreaming {
-                    Text("\(stats.width) × \(stats.height)   \(Int(stats.fps)) fps")
-                        .font(.caption.monospacedDigit()).foregroundStyle(MCTheme.textSecondary)
-                }
-                MCPillBadge(mirror.phase.rawValue, tone: mirror.isStreaming ? .success : .neutral)
-                Button("显示") { mirror.focus() }
-                    .buttonStyle(MCButtonStyle(.secondary, compact: true)).disabled(!mirror.isStreaming)
-                Button(mirror.restartPending ? "取消重启" : mirror.phase == .starting ? "取消" : "停止") { mirror.stop() }
-                    .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true)).disabled(!mirror.canStop)
-            }
-            .help(mirror.projection?.app.id ?? "")
-        }
-    }
+                .frame(width: 38, height: 38)
 
-    private struct MirrorTelemetryView: View {
-        @ObservedObject var mirror: MirrorSession
-
-        var body: some View {
-            let telemetry = mirror.liveTelemetry
-            return ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    liveTelemetryMetricsGroup(telemetry)
-                    Spacer(minLength: 8)
-                    HStack(spacing: 8) {
-                        Text("Metal NV12 0-Copy")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(MCTheme.textTertiary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(mirror.appTitle ?? "整机主屏")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(MCTheme.textPrimary)
                             .lineLimit(1)
-                        liveTelemetryTimerBadge(telemetry.elapsedSeconds)
+
+                        if let badge = mirror.projection?.app.space.badge {
+                            MCPillBadge(badge, tone: .accent)
+                        } else if mirror.projection != nil {
+                            MCPillBadge("原应用 · 用户 \(mirror.projection?.app.space.user ?? 0)", tone: .neutral)
+                        }
+
+                        if mirror.isScreenOffState {
+                            MCPillBadge("物理息屏", tone: .neutral)
+                        }
+                        if mirror.isAlwaysOnTopActive {
+                            MCPillBadge("已置顶", tone: .warning)
+                        }
+                        if let keyMapName = mirror.activeKeyMapName {
+                            MCPillBadge("键鼠映射：\(keyMapName)", tone: .accent)
+                        }
                     }
-                    .fixedSize()
+
+                    Text(subtitleText)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .lineLimit(1)
                 }
 
-                HStack(spacing: 8) {
-                    liveTelemetryMetricsGroup(telemetry)
-                    Spacer(minLength: 8)
-                    liveTelemetryTimerBadge(telemetry.elapsedSeconds)
-                }
+                Spacer(minLength: 8)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        liveTelemetryMetricsGroup(telemetry)
-                        liveTelemetryTimerBadge(telemetry.elapsedSeconds)
+                if mirror.isStreaming && stats.width > 0 {
+                    HStack(spacing: 10) {
+                        Text("\(stats.width)×\(stats.height)")
+                            .foregroundColor(MCTheme.textSecondary)
+                        Text("\(Int(round(stats.fps))) fps")
+                            .fontWeight(.semibold)
+                            .foregroundColor(MCTheme.textPrimary)
+                        if stats.decodeLatencyMs > 0.05 {
+                            Text(String(format: "%.1f ms", stats.decodeLatencyMs))
+                                .foregroundColor(MCTheme.textSecondary)
+                        }
                     }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .fill(MCTheme.cardSubtle)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .strokeBorder(MCTheme.success.opacity(0.28), lineWidth: 1)
-            )
-        }
-
-        private func liveTelemetryMetricsGroup(_ t: LiveStreamTelemetry) -> some View {
-            HStack(spacing: 7) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(MCTheme.success)
-                        .frame(width: 6, height: 6)
-                    Text("实时串流")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(MCTheme.success)
-                }
-                .fixedSize()
-
-                telemetryDotSeparator
-
-                Text(t.fps > 0.1 ? String(format: "%.1f fps", t.fps) : "-- fps")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(MCTheme.textPrimary)
+                    .font(.system(size: 12, design: .monospaced))
                     .monospacedDigit()
-
-                telemetryDotSeparator
-
-                Text(t.bitrateMbps > 0.05 ? String(format: "%.1f Mbps", t.bitrateMbps) : "-- Mbps")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(MCTheme.textPrimary)
-                    .monospacedDigit()
-
-                telemetryDotSeparator
-
-                HStack(spacing: 3) {
-                    Text("解码")
-                        .font(.system(size: 11))
-                        .foregroundColor(MCTheme.textTertiary)
-                    Text(t.decodeLatencyMs > 0.05 ? String(format: "%.1f ms", t.decodeLatencyMs) : "--")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(MCTheme.textPrimary)
-                        .monospacedDigit()
+                } else {
+                    MCPillBadge(mirror.phase.rawValue, tone: .warning)
                 }
 
-                if t.width > 0 && t.height > 0 {
-                    telemetryDotSeparator
-                    Text("\(t.width)×\(t.height)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(MCTheme.textPrimary)
-                        .monospacedDigit()
+                HStack(spacing: 6) {
+                    if mirror.projection == nil && mirror.isAudioAvailable {
+                        Button {
+                            mirror.toggleLocalAudioMute()
+                        } label: {
+                            Image(systemName: mirror.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, iconOnly: true, isActive: mirror.isAudioMuted))
+                        .help(mirror.isAudioMuted ? "取消静音" : "本地静音")
+                    }
+
+                    Button("显示窗口") { mirror.focus() }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                        .disabled(!mirror.isStreaming)
+
+                    Button(action: onDiagnose) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                    .help("单窗管线连接诊断")
+
+                    if showStopButton {
+                        Button(mirror.restartPending ? "取消重启" : "停止") { mirror.stop() }
+                            .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
+                            .disabled(!mirror.canStop)
+                    }
                 }
             }
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(hovered ? MCTheme.hoverFill : Color.clear)
+            .onHover { hovered = $0 }
         }
 
-        private var telemetryDotSeparator: some View {
-            Text("·")
-                .font(.system(size: 11))
-                .foregroundColor(MCTheme.textTertiary.opacity(0.75))
-        }
-
-        private func liveTelemetryTimerBadge(_ seconds: Int) -> some View {
-            Text(DashboardView.formatDuration(seconds))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(MCTheme.textSecondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(MCTheme.controlWell)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-                )
-                .fixedSize()
+        private var subtitleText: String {
+            if let projection = mirror.projection {
+                let screen = projection.screen == .muMuNative ? "MuMu 独立屏 · 关窗后模拟器内保活" : "scrcpy 虚拟屏 · 关窗即释放任务"
+                let paste = projection.allowClipboardPaste ? "已单次授权 ⌘V" : "未授权 ⌘V"
+                return "\(screen) · 无音频转发 · \(paste)"
+            }
+            let audio = mirror.isAudioAvailable
+                ? (mirror.isAudioMuted ? "本地已静音" : "Mac 音频播放中")
+                : "音频已关闭"
+            let clip = mirror.ownsClipboard ? "双向剪贴板同步" : "剪贴板同步已暂停"
+            return "\(audio) · \(clip) · " + (mirror.options.readOnlyMode ? "只读模式" : "支持拖入 APK / 文件")
         }
     }
+
+    // MARK: - Active Override Strip
 
     @ViewBuilder
     private var activeOverrideStrip: some View {
@@ -711,10 +1627,8 @@ public struct DashboardView: View {
 
     private func overrideAlertPill(_ text: String, isWarning: Bool) -> some View {
         Button {
-            withAnimation(.easeOut(duration: 0.2)) {
-                showingShortcutsModal = false
-                showingPreferencesDrawer = true
-            }
+            settingsMode = .fullDevice
+            deviceTab = .settings
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "exclamationmark.circle")
@@ -726,234 +1640,14 @@ public struct DashboardView: View {
             .foregroundColor(isWarning ? MCTheme.warning : MCTheme.accent)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(isWarning ? MCTheme.warningSoft : MCTheme.accentSoft)
-            )
+            .background(Capsule().fill(isWarning ? MCTheme.warningSoft : MCTheme.accentSoft))
             .overlay(
                 Capsule()
-                    .strokeBorder(
-                        isWarning ? MCTheme.warning.opacity(0.35) : MCTheme.accentBorder,
-                        lineWidth: 1
-                    )
+                    .strokeBorder(isWarning ? MCTheme.warning.opacity(0.35) : MCTheme.accentBorder, lineWidth: 1)
             )
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help("点击打开进阶偏好设置调整此项覆盖")
-    }
-
-    // MARK: - Core Workbench (Left Video + Right Core Audio/Behavior)
-
-    private var coreWorkbenchGrid: some View {
-        HStack(alignment: .top, spacing: 11) {
-            MCCard(padding: 13) {
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack {
-                        Text("画面与编码参数")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Spacer()
-                        Text(session.selectedDevice == nil ? "默认设置" : "本设备 · 下次连接生效")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(MCTheme.textTertiary)
-                    }
-
-                    labeledSegment("目标分辨率限制") {
-                        MCSegmentedControl(
-                            options: [
-                                .init("原生原画", value: UInt16(0)),
-                                .init("1080P", value: UInt16(1080)),
-                                .init("720P", value: UInt16(720))
-                            ],
-                            selection: $session.options.selectedResolution
-                        )
-                    }
-
-                    labeledSegment("最大帧率上限") {
-                        MCSegmentedControl(
-                            options: [
-                                .init("自适应", value: UInt16(0)),
-                                .init("30 fps", value: UInt16(30)),
-                                .init("60 fps", value: UInt16(60)),
-                                .init("120 fps", value: UInt16(120))
-                            ],
-                            selection: $session.options.selectedFps
-                        )
-                    }
-
-                    labeledSegment("视频比特率") {
-                        MCSegmentedControl(
-                            options: [
-                                .init("8 Mbps", value: UInt32(8_000_000)),
-                                .init("16 Mbps", value: UInt32(16_000_000)),
-                                .init("32 Mbps", value: UInt32(32_000_000))
-                            ],
-                            selection: $session.options.selectedBitrate
-                        )
-                    }
-
-                    labeledSegment("硬件视频编码") {
-                        MCSegmentedControl(
-                            options: [
-                                .init("H.264（高兼容）", value: "h264"),
-                                .init("H.265（省带宽）", value: "h265")
-                            ],
-                            selection: $session.options.selectedCodec
-                        )
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
-            .frame(maxWidth: .infinity)
-
-            MCCard(padding: 13) {
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack {
-                        Text("常用音频与设备行为")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Spacer()
-                        Text(isAppSession ? "应用投屏仅支持置顶" : "音量与置顶即时生效")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(MCTheme.textTertiary)
-                    }
-
-                    flatInsetGroup {
-                        flatSwitchRow(
-                            title: "低延迟音频转发",
-                            description: "将手机媒体与游戏音频通过 Mac 播放",
-                            isOn: isAppSession ? .constant(false) : $session.options.isAudioEnabled
-                        )
-                        .disabled(isAppSession)
-
-                        flatDivider
-
-                        flatAudioVolumeRow
-                            .disabled(isAppSession || !session.options.isAudioEnabled)
-                            .opacity(!isAppSession && session.options.isAudioEnabled ? 1.0 : 0.45)
-
-                        flatDivider
-
-                        flatSwitchRow(
-                            title: "投屏窗口置顶显示",
-                            description: "让投屏画面悬浮在其他应用窗口上方",
-                            isOn: $session.options.alwaysOnTop
-                        )
-
-                        flatDivider
-
-                        flatSwitchRow(
-                            title: "启动后自动熄灭手机屏幕",
-                            description: "降低手机发热并保持电脑端触控渲染",
-                            isOn: isAppSession ? .constant(false) : $session.options.screenOffOnStart
-                        )
-                        .disabled(isAppSession || session.options.readOnlyMode)
-                        .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    // MARK: - KeyMap Card (Lightweight Subtitle Row) & Footnote
-
-    private var keyMapCard: some View {
-        let selectedPreset = keyMap.preset(for: session.options.presetID)
-        let isDimmed = session.options.readOnlyMode || !session.options.keyMapEnabled
-
-        return MCCard(padding: 12) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Text("键鼠映射")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                            .fixedSize()
-
-                        Toggle("", isOn: $session.options.keyMapEnabled)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .disabled(session.options.readOnlyMode)
-
-                        if session.options.readOnlyMode {
-                            MCPillBadge("只读已暂停", tone: .warning)
-                                .fixedSize()
-                        }
-
-                        KeyMapSelectorTriggerButton(
-                            preset: selectedPreset,
-                            totalCount: keyMap.availablePresets.count,
-                            isMappingEnabled: session.options.keyMapEnabled
-                        ) {
-                            showingKeyMapPopover.toggle()
-                        }
-                        .disabled(session.options.readOnlyMode)
-                        .popover(isPresented: $showingKeyMapPopover, arrowEdge: .top) {
-                            KeyMapPickerPopoverView(
-                                keyMap: keyMap,
-                                selectedID: selectedPreset?.id,
-                                select: { id in
-                                    var next = session.options
-                                    next.presetID = id
-                                    next.keyMapEnabled = true
-                                    session.options = next
-                                },
-                                onOpenDirectory: openCustomKeyMapDirectory
-                            )
-                        }
-                    }
-
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 6) {
-                        Button {
-                            keyMap.refreshPresets()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                        .help("重新扫描内置与自定义 JSON 方案")
-
-                        Button(action: openCustomKeyMapDirectory) {
-                            Label("配置 JSON", systemImage: "folder")
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                        .fixedSize()
-                        .help("打开 ~/Library/Application Support/MetalCast/keymap 目录添加或编辑 JSON 配置文件")
-                    }
-                }
-
-                HStack(spacing: 12) {
-                    Text(keyMapMetaHintText(selectedPreset: selectedPreset))
-                        .font(.system(size: 11))
-                        .foregroundColor(MCTheme.textTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(keyMapMetaHintText(selectedPreset: selectedPreset))
-
-                    Spacer(minLength: 8)
-
-                    if let preset = selectedPreset, !session.options.readOnlyMode {
-                        Text(preset.fileName)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(MCTheme.textTertiary.opacity(0.8))
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                }
-                .opacity(isDimmed ? 0.55 : 1.0)
-            }
-        }
-        .onChange(of: keyMap.revision) { _ in
-            session.selectedSession?.updateKeyMapProfile()
-        }
     }
 
     private func keyMapMetaHintText(selectedPreset: KeyMapPreset?) -> String {
@@ -968,217 +1662,7 @@ public struct DashboardView: View {
             return "开关开启后自动恢复「\(preset.shortTitle)」"
         }
         let switchPart = preset.switchKeyLabel.map { " · \($0) 锁视角" } ?? ""
-        return "\(preset.keysCount) 键\(switchPart) · \(preset.summary)"
-    }
-
-    private var footnoteCapabilityStatus: String {
-        if session.options.readOnlyMode {
-            return "只读投屏已开启 · 键鼠、输入法与剪贴板回传已暂停"
-        }
-        if session.sessions.count > 1 && session.options.clipboardSyncEnabled {
-            return "仅当前投屏窗口同步剪贴板 · ⌘V 粘贴到此设备"
-        }
-        return "原生输入法直通 · 双向剪贴板 \(session.options.clipboardSyncEnabled ? "已开启" : "已暂停")"
-    }
-
-    private var workspaceFootnote: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                Text("拖放本地 APK 至投屏画面可静默安装，拖入普通文件推送至 /sdcard/Download")
-                    .lineLimit(1)
-                    .fixedSize()
-                Spacer(minLength: 8)
-                Text(footnoteCapabilityStatus)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("拖放本地 APK 至投屏画面可静默安装，拖入普通文件推送至 /sdcard/Download")
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(footnoteCapabilityStatus)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .font(.system(size: 11))
-        .foregroundColor(MCTheme.textTertiary)
-        .padding(.horizontal, 4)
-    }
-
-    // MARK: - Slide-Over Advanced Preferences Drawer
-
-    private var advancedPreferencesDrawer: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.selectedDevice.map { "本设备 · \($0.mirrorTitle)" } ?? "默认设置")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(MCTheme.textPrimary)
-                    Text("所有改动自动持久化 · 标注项支持实时生效")
-                        .font(.system(size: 11))
-                        .foregroundColor(MCTheme.textTertiary)
-                }
-                Spacer()
-                if hasAnyNonDefaultAdvancedPreference {
-                    Button("恢复默认") {
-                        resetAdvancedPreferencesToDefaults()
-                    }
-                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                    .fixedSize()
-                    .help("将全部进阶偏好恢复为默认设置")
-                }
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        showingPreferencesDrawer = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                .help("关闭 (Esc)")
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            Rectangle()
-                .fill(MCTheme.borderSubtle)
-                .frame(height: 1)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    drawerGroup(title: "音频与采集方向") {
-                        labeledSegment("音频来源") {
-                            MCSegmentedControl(
-                                options: MirrorAudioSource.allCases.map { .init($0.title, value: $0) },
-                                selection: $session.options.audioSource
-                            )
-                        }
-                        .disabled(!session.options.isAudioEnabled)
-                        .opacity(session.options.isAudioEnabled ? 1.0 : 0.45)
-
-                        flatInsetGroup {
-                            flatSwitchRow(
-                                title: "手机端保留发声",
-                                description: "Android 13+ 转发音频时保留手机扬声器同时播放",
-                                isOn: $session.options.audioDuplicate
-                            )
-                            .disabled(!session.options.isAudioEnabled || session.options.audioSource == .mic)
-                            .opacity((!session.options.isAudioEnabled || session.options.audioSource == .mic) ? 0.45 : 1.0)
-                        }
-
-                        labeledSegment("采集方向锁定") {
-                            MCSegmentedControl(
-                                options: MirrorCaptureOrientation.allCases.map { .init($0.title, value: $0) },
-                                selection: $session.options.captureOrientation
-                            )
-                        }
-                    }
-                    .disabled(isAppSession)
-                    .opacity(isAppSession ? 0.45 : 1)
-
-                    drawerGroup(title: "设备电源与画面反馈") {
-                        flatInsetGroup {
-                            flatSwitchRow(
-                                title: "保持手机屏幕常亮",
-                                description: "投屏期间阻止设备自动休眠锁屏，避免中断操作",
-                                isOn: $session.options.stayAwake
-                            )
-                            .disabled(session.options.readOnlyMode)
-                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-
-                            flatDivider
-
-                            flatSwitchRow(
-                                title: "关闭投屏时自动息屏",
-                                description: "结束投屏或关闭窗口时自动熄灭手机屏幕",
-                                isOn: $session.options.powerOffOnClose
-                            )
-                            .disabled(session.options.readOnlyMode)
-                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-
-                            flatDivider
-
-                            flatSwitchRow(
-                                title: "显示触控点",
-                                description: "在手机画面上显示触控白点，便于演示或键位调试",
-                                isOn: $session.options.showTouches
-                            )
-                            .disabled(session.options.readOnlyMode)
-                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                        }
-                    }
-                    .disabled(isAppSession)
-                    .opacity(isAppSession ? 0.45 : 1)
-
-                    drawerGroup(title: "键鼠、剪贴板与只读保护") {
-                        flatInsetGroup {
-                            flatSwitchRow(
-                                title: "只读投屏模式",
-                                description: "仅观看画面，禁止控制、同步和窗口拖放（重新投屏生效）",
-                                isOn: privacySetting($session.options.readOnlyMode)
-                            )
-
-                            flatDivider
-
-                            flatSwitchRow(
-                                title: "双向剪贴板自动同步",
-                                description: "多窗时只同步当前投屏窗口，重新投屏后生效",
-                                isOn: isAppSession ? .constant(false) : privacySetting($session.options.clipboardSyncEnabled)
-                            )
-                            .disabled(isAppSession || session.options.readOnlyMode)
-                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-
-                            flatDivider
-
-                            flatSwitchRow(
-                                title: "反转滚轮方向",
-                                description: "切换投屏窗口内的垂直滚轮滚动方向（实时生效）",
-                                isOn: $session.options.invertScroll
-                            )
-                            .disabled(session.options.readOnlyMode)
-                            .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                        }
-
-                        labeledSegment("鼠标右键行为（实时生效）") {
-                            MCSegmentedControl(
-                                options: MirrorRightClickAction.allCases.map { .init($0.title, value: $0) },
-                                selection: $session.options.rightClickAction
-                            )
-                        }
-                        .disabled(session.options.readOnlyMode)
-                        .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                    }
-
-                    drawerGroup(title: "截图输出（所有设备共用）") {
-                        flatInsetGroup {
-                            flatSwitchRow(
-                                title: "截图仅复制到剪贴板",
-                                description: "截图后直接写入剪贴板，不保存 PNG 文件到磁盘",
-                                isOn: $session.screenshotCopyOnly
-                            )
-
-                            flatDivider
-
-                            screenshotDirectoryRow
-                                .disabled(session.screenshotCopyOnly)
-                                .opacity(session.screenshotCopyOnly ? 0.45 : 1.0)
-                        }
-                    }
-                }
-                .padding(16)
-            }
-        }
-        .frame(width: 372)
-        .frame(maxHeight: .infinity)
-        .background(MCTheme.cardSurface.onTapGesture {})
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(MCTheme.border)
-                .frame(width: 1)
-        }
-        .shadow(color: Color.black.opacity(0.36), radius: 18, x: -6, y: 0)
+        return "\(preset.fileName) · \(preset.keysCount) 键\(switchPart) · \(preset.summary)"
     }
 
     // MARK: - Shortcuts Cheat Sheet Modal
@@ -1188,7 +1672,7 @@ public struct DashboardView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("投屏窗口快捷键与手势速查")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(MCTheme.textPrimary)
                     Text(isAppSession ? "应用投屏已禁用整机按键、键鼠映射、宏和文件拖放" : "按 Esc 或 ⌘/ 关闭 · 拖放 APK 可安装，普通文件通过文件管理器上传至 Download")
                         .font(.system(size: 11))
@@ -1204,22 +1688,22 @@ public struct DashboardView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                .help("关闭 (Esc)")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
 
-            Rectangle()
-                .fill(MCTheme.borderSubtle)
-                .frame(height: 1)
+            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
 
             if isAppSession {
                 flatInsetGroup {
                     shortcutRow("返回", keys: ["Cmd", "B"])
                     shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
                     shortcutRow("截图", keys: ["Cmd", "Shift", "S"])
-                    if session.selectedSessions.contains(where: { $0.projection?.allowClipboardPaste == true }) { shortcutRow("手动粘贴", keys: ["Cmd", "V"]) }
-                }.padding(16)
+                    if session.selectedSessions.contains(where: { $0.projection?.allowClipboardPaste == true }) {
+                        shortcutRow("手动粘贴", keys: ["Cmd", "V"])
+                    }
+                }
+                .padding(16)
             } else {
                 deviceShortcuts
             }
@@ -1234,7 +1718,7 @@ public struct DashboardView: View {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(MCTheme.border, lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.45), radius: 24, y: 8)
+        .shadow(color: Color.black.opacity(0.28), radius: 22, y: 8)
     }
 
     private var deviceShortcuts: some View {
@@ -1286,7 +1770,7 @@ public struct DashboardView: View {
         .padding(16)
     }
 
-    // MARK: - Flat Inset List Building Blocks
+    // MARK: - Building Blocks
 
     private func drawerGroup<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1295,113 +1779,6 @@ public struct DashboardView: View {
                 .foregroundColor(MCTheme.textTertiary)
             content()
         }
-    }
-
-    private func flatInsetGroup<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 0) {
-            content()
-        }
-        .background(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .fill(MCTheme.cardSubtle)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-        )
-    }
-
-    private var flatDivider: some View {
-        Rectangle()
-            .fill(MCTheme.borderSubtle)
-            .frame(height: 1)
-    }
-
-    private func labeledSegment<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(MCTheme.textSecondary)
-            content()
-        }
-    }
-
-    private func flatSwitchRow(title: String, description: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(MCTheme.textPrimary)
-                Text(description)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(MCTheme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            Toggle("", isOn: isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7.5)
-    }
-
-    private var flatAudioVolumeRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Mac 播放音量")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(MCTheme.textPrimary)
-                Spacer()
-                Text("\(Int(round(session.options.audioVolume * 100)))%")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(MCTheme.textSecondary)
-                    .monospacedDigit()
-            }
-
-            HStack(spacing: 8) {
-                Image(systemName: session.options.audioVolume <= 0.001 ? "speaker.slash" : "speaker.wave.2")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(MCTheme.textSecondary)
-                    .frame(width: 14)
-                Slider(value: $session.options.audioVolume, in: 0...1)
-                    .controlSize(.small)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7.5)
-    }
-
-    private var screenshotDirectoryRow: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("截图保存目录")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(MCTheme.textPrimary)
-                Text(session.screenshotDirectoryDisplayName)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(MCTheme.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer(minLength: 8)
-
-            if session.hasValidCustomScreenshotDirectory {
-                Button("默认") {
-                    session.screenshotDirectoryPath = ""
-                }
-                .buttonStyle(MCButtonStyle(.ghost, compact: true))
-            }
-
-            Button("选择…") {
-                chooseScreenshotDirectory()
-            }
-            .buttonStyle(MCButtonStyle(.secondary, compact: true))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
     }
 
     private func shortcutRow(_ label: String, keys: [String]) -> some View {
@@ -1429,13 +1806,16 @@ public struct DashboardView: View {
     // MARK: - Bottom Status Bar
 
     private var footerStatusBar: some View {
-        HStack(spacing: 12) {
+        let streamingCount = session.sessions.values.filter(\.isStreaming).count
+        return HStack(spacing: 12) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(session.selectedSessions.contains(where: \.isStreaming) ? MCTheme.success : MCTheme.textTertiary)
+                    .fill(streamingCount > 0 ? MCTheme.success : MCTheme.textTertiary)
                     .frame(width: 7, height: 7)
                 Group {
-                    if isAppSession {
+                    if case .allWindows = route {
+                        Text("VideoToolbox + Metal 0-Copy 就绪")
+                    } else if isAppSession {
                         Text("当前设备有 \(session.selectedSessions.count) 个应用窗口")
                     } else if let mirror = session.selectedSession {
                         MirrorStatusText(mirror: mirror)
@@ -1443,21 +1823,21 @@ public struct DashboardView: View {
                         Text(session.statusMessage)
                     }
                 }
-                    .font(.system(size: 11))
-                    .foregroundColor(MCTheme.textSecondary)
-                    .lineLimit(1)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(MCTheme.textPrimary)
+                .lineLimit(1)
             }
 
             Spacer()
 
-            Text("投屏中 \(session.sessions.values.filter(\.isStreaming).count) 个窗口 · 已接入 \(session.devices.count) 台 · 附近无线 \(session.discoveredWirelessDevices.count) 台")
-                .font(.system(size: 11))
+            Text("投屏中 \(streamingCount) 个窗口 · 已接入 \(onlineDevices.count) 台 · 待授权 \(pendingDevices.count) 台 · 附近无线 \(session.discoveredWirelessDevices.count) 台")
+                .font(.system(size: 11.5, design: .monospaced))
                 .monospacedDigit()
-                .foregroundColor(MCTheme.textTertiary)
+                .foregroundColor(MCTheme.textSecondary)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 30)
-        .background(MCTheme.cardSubtle)
+        .padding(.horizontal, 16)
+        .frame(height: 32)
+        .background(MCTheme.sidebarBackground)
     }
 
     // MARK: - Helpers
@@ -1473,7 +1853,7 @@ public struct DashboardView: View {
         }
     }
 
-    private static func formatDuration(_ totalSeconds: Int) -> String {
+    fileprivate static func formatDuration(_ totalSeconds: Int) -> String {
         let clamped = max(0, totalSeconds)
         let hours = clamped / 3600
         let minutes = (clamped % 3600) / 60
@@ -1491,22 +1871,9 @@ public struct DashboardView: View {
             keyMap.refreshPresets()
         }
     }
-
-    private func chooseScreenshotDirectory() {
-        let panel = NSOpenPanel()
-        panel.title = "选择截图保存目录"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = session.resolvedScreenshotDirectoryURL
-        if panel.runModal() == .OK, let url = panel.url {
-            session.screenshotDirectoryPath = url.path
-        }
-    }
 }
 
-// MARK: - Sidebar Views
+// MARK: - Sidebar Subviews
 
 private struct MirrorStatusText: View {
     @ObservedObject var mirror: MirrorSession
@@ -1517,69 +1884,77 @@ private struct MirrorStatusText: View {
 
 private struct DeviceSidebarRow: View {
     let device: ADBDevice
-    let phase: MirrorSession.Phase?
+    let sessions: [MirrorSession]
     let failure: String?
     let isSelected: Bool
     let onSelect: () -> Void
     @State private var isHovered = false
 
-    private var badgeTitle: String {
-        if let phase { return phase.rawValue }
-        if failure != nil { return "失败" }
+    private var isAppMode: Bool { sessions.contains { $0.projection != nil } }
+    private var hasStreaming: Bool { sessions.contains(where: \.isStreaming) }
+
+    private var badgeInfo: (title: String?, tone: MCPillTone, showDotOnly: Bool) {
+        if !sessions.isEmpty {
+            if isAppMode {
+                return ("\(sessions.count) 窗", hasStreaming ? .success : .accent, false)
+            }
+            return ("整机", hasStreaming ? .success : .accent, false)
+        }
+        if failure != nil { return ("失败", .warning, false) }
         switch device.state {
-        case .device: return device.isWifi ? "Wi-Fi" : "USB"
-        case .unauthorized: return "未授权"
-        case .offline: return "离线"
-        case .recovery: return "Recovery"
-        case .bootloader: return "Bootloader"
-        case .unknown: return "未知"
+        case .device: return (nil, .success, true)
+        case .unauthorized: return ("待授权", .warning, false)
+        case .offline: return ("离线", .warning, false)
+        case .recovery: return ("Recovery", .warning, false)
+        case .bootloader: return ("Bootloader", .warning, false)
+        case .unknown: return ("未知", .warning, false)
         }
     }
 
     var body: some View {
+        let isWarningState = device.state != .device
         Button(action: onSelect) {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isSelected ? MCTheme.accent : MCTheme.controlWell)
-                    Image(systemName: device.isWifi ? "wifi" : "iphone")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(isSelected ? .white : MCTheme.textSecondary)
+                        .fill(isSelected ? MCTheme.accentButton : (isWarningState ? MCTheme.warningSoft : MCTheme.controlWell))
+                    Image(systemName: isAppMode ? "square.stack.3d.up" : (device.isWifi ? "wifi" : "iphone"))
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundColor(isSelected ? .white : (isWarningState ? MCTheme.warning : MCTheme.textSecondary))
                 }
                 .frame(width: 30, height: 30)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.model ?? "Android 设备")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(MCTheme.textPrimary)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(isSelected ? MCTheme.accent : MCTheme.textPrimary)
                         .lineLimit(1)
-                    Text(device.serial)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(MCTheme.textTertiary)
+                    Text("\(device.isWifi ? "Wi-Fi" : "USB") · \(device.transportId.map { "tid:\($0)" } ?? device.serial)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(isWarningState ? MCTheme.warning : MCTheme.textSecondary)
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
 
-                Text(badgeTitle)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(phase == .streaming ? MCTheme.success : device.state == .device && failure == nil ? MCTheme.textSecondary : MCTheme.warning)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(device.state == .device ? MCTheme.controlWell : MCTheme.warningSoft)
-                    )
+                let badge = badgeInfo
+                if let title = badge.title {
+                    MCPillBadge(title, tone: badge.tone)
+                } else if badge.showDotOnly {
+                    Circle()
+                        .fill(MCTheme.success)
+                        .frame(width: 7, height: 7)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .fill(isSelected ? MCTheme.accentSoft : (isHovered ? MCTheme.hoverFill : Color.clear))
+                    .fill(isSelected ? MCTheme.accentSoft : (isWarningState ? MCTheme.warningSoft : (isHovered ? MCTheme.hoverFill : Color.clear)))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .strokeBorder(isSelected ? MCTheme.accentBorder : Color.clear, lineWidth: 1)
+                    .strokeBorder(isSelected ? MCTheme.accentBorder : (isWarningState ? MCTheme.warning.opacity(0.32) : Color.clear), lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
@@ -1601,10 +1976,10 @@ private struct WirelessTriggerButton: View {
             HStack(spacing: 8) {
                 HStack(spacing: 7) {
                     Image(systemName: "wifi")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(MCTheme.textSecondary)
-                    Text("无线连接与发现")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(MCTheme.accent)
+                    Text("无线连接")
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(MCTheme.textPrimary)
                         .lineLimit(1)
                 }
@@ -1613,9 +1988,8 @@ private struct WirelessTriggerButton: View {
 
                 HStack(spacing: 4) {
                     MCPillBadge(
-                        nearbyCount > 0 ? "\(nearbyCount) 附近" : "无广播",
-                        tone: nearbyCount > 0 ? .success : .neutral,
-                        showDot: nearbyCount > 0
+                        nearbyCount > 0 ? "\(nearbyCount) 附近" : "扫描",
+                        tone: nearbyCount > 0 ? .accent : .neutral
                     )
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
@@ -1623,7 +1997,7 @@ private struct WirelessTriggerButton: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 9)
             .background(
                 ZStack {
                     RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
@@ -1642,488 +2016,5 @@ private struct WirelessTriggerButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-    }
-}
-
-// MARK: - Unified Wireless Discovery + Manual IP Sheet
-
-private struct WirelessSheetBodyHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
-private struct WirelessConnectSheet: View {
-    private enum ManualWirelessMode: String, CaseIterable {
-        case connect
-        case pair
-    }
-
-    private enum FeedbackTone {
-        case success
-        case warning
-        case danger
-
-        var color: Color {
-            switch self {
-            case .success: return MCTheme.success
-            case .warning: return MCTheme.warning
-            case .danger: return MCTheme.danger
-            }
-        }
-    }
-
-    @ObservedObject var session: SessionManager
-    @Environment(\.dismiss) private var dismiss
-
-    private let maxBodyHeight: CGFloat = 480
-
-    @State private var manualMode: ManualWirelessMode = .connect
-    @State private var connectInput: WirelessEndpointInput
-    @State private var pairInput: WirelessEndpointInput
-    @FocusState private var focusedHost: ManualWirelessMode?
-    @State private var manualPairCodeInput = ""
-    @State private var pairingTarget: DiscoveredWirelessDevice?
-    @State private var pairCodeInput = ""
-    @State private var isSubmittingPair = false
-    @State private var isConnecting = false
-    @State private var feedbackMessage: String?
-    @State private var feedbackTone: FeedbackTone = .success
-    @State private var measuredBodyHeight: CGFloat = 0
-
-    @MainActor
-    init(session: SessionManager) {
-        self.session = session
-        let history = session.wirelessEndpointHistory
-        _connectInput = State(initialValue: WirelessEndpointInput(host: history.initialConnectIP, port: history.initialConnectPort))
-        _pairInput = State(initialValue: WirelessEndpointInput(host: history.initialPairIP, port: history.initialPairPort))
-    }
-
-    private var isPairBusy: Bool {
-        isSubmittingPair || session.isPairingWireless
-    }
-
-    private var isManualPairValid: Bool {
-        pairInput.endpoint != nil && !manualPairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func submitPair(address: String, code: String, clearInlineTarget: Bool) {
-        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedAddress.isEmpty, !trimmedCode.isEmpty, !isPairBusy else { return }
-        isSubmittingPair = true
-        feedbackMessage = nil
-        Task {
-            let outcome = await session.pairAndConnectWirelessDevice(address: trimmedAddress, code: trimmedCode)
-            isSubmittingPair = false
-            handlePairOutcome(outcome, clearInlineTarget: clearInlineTarget)
-        }
-    }
-
-    private func handlePairOutcome(_ outcome: SessionManager.WirelessPairOutcome, clearInlineTarget: Bool) {
-        switch outcome {
-        case .pairedAndConnected(_, let connectedTarget):
-            if clearInlineTarget {
-                pairingTarget = nil
-                pairCodeInput = ""
-            }
-            manualPairCodeInput = ""
-            feedbackTone = .success
-            feedbackMessage = "已完成配对并连接 \(connectedTarget)"
-            dismiss()
-        case .pairedOnly(_, let hostIP, let message):
-            if clearInlineTarget {
-                pairingTarget = nil
-                pairCodeInput = ""
-            }
-            manualPairCodeInput = ""
-            if !hostIP.isEmpty {
-                connectInput = WirelessEndpointInput(host: hostIP, port: "")
-            }
-            manualMode = .connect
-            feedbackTone = .warning
-            feedbackMessage = message
-        case .failed(let message):
-            feedbackTone = .danger
-            feedbackMessage = message
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Image(systemName: "wifi")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(MCTheme.accent)
-                    Text("无线连接与局域网发现")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(MCTheme.textPrimary)
-                }
-                Text("局域网 mDNS 自动发现与手动配对 / IP 连接统一收口在此面板，不占用主侧栏空间。")
-                    .font(.system(size: 12))
-                    .foregroundColor(MCTheme.textSecondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
-
-            Rectangle()
-                .fill(MCTheme.borderSubtle)
-                .frame(height: 1)
-
-            Group {
-                if measuredBodyHeight > maxBodyHeight || session.discoveredWirelessDevices.count > 2 {
-                    ScrollView {
-                        measuredSheetBodyContent
-                    }
-                    .frame(height: maxBodyHeight)
-                } else {
-                    measuredSheetBodyContent
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .onPreferenceChange(WirelessSheetBodyHeightKey.self) { height in
-                if abs(measuredBodyHeight - height) > 0.5 {
-                    measuredBodyHeight = height
-                }
-            }
-
-            Rectangle()
-                .fill(MCTheme.borderSubtle)
-                .frame(height: 1)
-
-            HStack {
-                Spacer()
-                Button("完成") {
-                    dismiss()
-                }
-                .buttonStyle(MCButtonStyle(.secondary))
-                .keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-        }
-        .frame(width: 540)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(MCTheme.cardSurface)
-        .onAppear {
-            Task { await session.scanWirelessDevices() }
-        }
-        .onChange(of: focusedHost) { focus in
-            if focus != .connect { connectInput.finishEditingHost() }
-            if focus != .pair { pairInput.finishEditingHost() }
-        }
-        .onChange(of: session.discoveredWirelessDevices.map(\.id)) { ids in
-            if !isPairBusy, let target = pairingTarget, !ids.contains(target.id) {
-                pairingTarget = nil
-                pairCodeInput = ""
-            }
-        }
-    }
-
-    private var measuredSheetBodyContent: some View {
-        sheetBodyContent
-            .background(
-                GeometryReader { geo in
-                    Color.clear.preference(key: WirelessSheetBodyHeightKey.self, value: geo.size.height)
-                }
-            )
-    }
-
-    private var sheetBodyContent: some View {
-        VStack(spacing: 12) {
-            // Section 1: mDNS Auto-Discovery
-            MCCard(padding: 14, backgroundColor: MCTheme.cardSubtle, borderColor: MCTheme.borderSubtle) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("局域网无线发现（mDNS / Bonjour）")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Text("手机开启「开发者选项 → 无线调试」后自动显现")
-                                .font(.system(size: 11))
-                                .foregroundColor(MCTheme.textTertiary)
-                        }
-                        Spacer()
-                        Button(action: {
-                            Task { await session.scanWirelessDevices() }
-                        }) {
-                            HStack(spacing: 5) {
-                                if session.isScanningWireless {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                }
-                                Text("重新扫描")
-                            }
-                        }
-                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                        .disabled(session.isScanningWireless || isConnecting || isPairBusy)
-                    }
-
-                    if session.discoveredWirelessDevices.isEmpty {
-                        HStack {
-                            Spacer()
-                            Text("暂未发现局域网无线调试广播")
-                                .font(.system(size: 12))
-                                .foregroundColor(MCTheme.textTertiary)
-                                .padding(.vertical, 12)
-                            Spacer()
-                        }
-                    } else {
-                        VStack(spacing: 6) {
-                            ForEach(session.discoveredWirelessDevices) { dev in
-                                HStack(spacing: 10) {
-                                    Circle()
-                                        .fill(dev.isPairing ? MCTheme.warning : MCTheme.success)
-                                        .frame(width: 7, height: 7)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(dev.displayName)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundColor(MCTheme.textPrimary)
-                                            .lineLimit(1)
-                                        Text(dev.address)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundColor(MCTheme.textTertiary)
-                                            .lineLimit(1)
-                                    }
-
-                                    Spacer()
-
-                                    if dev.isPairing {
-                                        Button("配对") {
-                                            pairingTarget = dev
-                                            pairCodeInput = ""
-                                            feedbackMessage = nil
-                                        }
-                                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                                        .disabled(isConnecting || isPairBusy)
-                                    } else {
-                                        Button("连接") {
-                                            isConnecting = true
-                                            feedbackMessage = nil
-                                            Task {
-                                                let ok = await session.connectDiscoveredWirelessDevice(dev)
-                                                isConnecting = false
-                                                if ok {
-                                                    dismiss()
-                                                } else {
-                                                    feedbackTone = .danger
-                                                    feedbackMessage = session.statusMessage
-                                                }
-                                            }
-                                        }
-                                        .buttonStyle(MCButtonStyle(.primary, compact: true))
-                                        .disabled(isConnecting || isPairBusy)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                                        .fill(MCTheme.cardSurface)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                                        .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-                                )
-                            }
-                        }
-                    }
-
-                    if let target = pairingTarget {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("正在配对：\(target.displayName) (\(target.address))")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(MCTheme.textPrimary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Button("取消配对") {
-                                    pairingTarget = nil
-                                    pairCodeInput = ""
-                                }
-                                .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                                .disabled(isPairBusy)
-                            }
-
-                            HStack(alignment: .bottom, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("6 位无线配对码")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(MCTheme.textSecondary)
-                                    TextField("输入手机显示的 6 位配对码", text: $pairCodeInput)
-                                        .font(.system(size: 13, design: .monospaced))
-                                        .mcInputField(height: 32)
-                                }
-
-                                Button {
-                                    submitPair(address: target.address, code: pairCodeInput, clearInlineTarget: true)
-                                } label: {
-                                    Text(isPairBusy ? "配对连接中…" : "配对并连接")
-                                        .frame(minHeight: 18)
-                                }
-                                .buttonStyle(MCButtonStyle(.primary))
-                                .disabled(pairCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPairBusy || isConnecting)
-                            }
-                        }
-                        .padding(12)
-                        .background(
-                            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                                .fill(MCTheme.cardSurface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                                .strokeBorder(MCTheme.accentBorder, lineWidth: 1)
-                        )
-                    }
-                }
-            }
-
-            // Section 2: Manual IP Connect / Manual adb pair
-            MCCard(padding: 14, backgroundColor: MCTheme.cardSubtle, borderColor: MCTheme.borderSubtle) {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .center, spacing: 10) {
-                            Text("手动无线配对与连接")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Spacer()
-                        }
-
-                        MCSegmentedControl(
-                            options: [
-                                .init("IP 端口连接", value: ManualWirelessMode.connect),
-                                .init("配对码配对 (adb pair)", value: ManualWirelessMode.pair)
-                            ],
-                            selection: $manualMode
-                        )
-
-                        Text(
-                            manualMode == .connect
-                                ? "适用于已知 IP 的 tcpip 5555 或无线调试连接端口（支持直接粘贴 IP:端口）"
-                                : "在手机「无线调试 → 使用配对码配对设备」中查看配对 IP:端口 与 6 位配对码"
-                        )
-                        .font(.system(size: 11))
-                        .foregroundColor(MCTheme.textTertiary)
-                    }
-
-                    if manualMode == .connect {
-                        HStack(alignment: .bottom, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("IP 地址")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(MCTheme.textSecondary)
-                                TextField("例如 192.168.1.50", text: $connectInput.host)
-                                    .focused($focusedHost, equals: .connect)
-                                    .onSubmit { connectInput.finishEditingHost() }
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .mcInputField(height: 32)
-                            }
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("端口")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(MCTheme.textSecondary)
-                                TextField("5555", text: $connectInput.port)
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .mcInputField(height: 32)
-                            }
-                            .frame(width: 90)
-
-                            Button {
-                                guard let endpoint = connectInput.endpoint else { return }
-                                connectInput = WirelessEndpointInput(host: endpoint.ip, port: String(endpoint.port))
-                                session.rememberWirelessConnectEndpoint(ip: endpoint.ip, port: endpoint.port)
-                                isConnecting = true
-                                feedbackMessage = nil
-                                Task {
-                                    let ok = await session.connectWifi(ip: endpoint.ip, port: endpoint.port)
-                                    isConnecting = false
-                                    if ok {
-                                        dismiss()
-                                    } else {
-                                        feedbackTone = .danger
-                                        feedbackMessage = session.statusMessage
-                                    }
-                                }
-                            } label: {
-                                Text(isConnecting ? "连接中…" : "连接")
-                                    .frame(minHeight: 18)
-                            }
-                            .buttonStyle(MCButtonStyle(.primary))
-                            .disabled(connectInput.endpoint == nil || isConnecting || isPairBusy)
-                        }
-                    } else {
-                        VStack(spacing: 8) {
-                            HStack(alignment: .bottom, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("配对 IP 地址")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(MCTheme.textSecondary)
-                                    TextField("例如 192.168.1.50（可粘贴 IP:端口）", text: $pairInput.host)
-                                        .focused($focusedHost, equals: .pair)
-                                        .onSubmit { pairInput.finishEditingHost() }
-                                        .font(.system(size: 12.5, design: .monospaced))
-                                        .mcInputField(height: 32)
-                                }
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("配对端口")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(MCTheme.textSecondary)
-                                    TextField("如 37123", text: $pairInput.port)
-                                        .font(.system(size: 12.5, design: .monospaced))
-                                        .mcInputField(height: 32)
-                                }
-                                .frame(width: 100)
-                            }
-
-                            HStack(alignment: .bottom, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("6 位无线配对码")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(MCTheme.textSecondary)
-                                    TextField("输入手机显示的 6 位配对码", text: $manualPairCodeInput)
-                                        .font(.system(size: 12.5, design: .monospaced))
-                                        .mcInputField(height: 32)
-                                }
-
-                                Button {
-                                    guard let endpoint = pairInput.endpoint else { return }
-                                    pairInput = WirelessEndpointInput(host: endpoint.ip, port: String(endpoint.port))
-                                    session.rememberWirelessPairEndpoint(ip: endpoint.ip, port: endpoint.port)
-                                    let target = ADBManager.formatEndpointTarget(ip: endpoint.ip, port: endpoint.port)
-                                    submitPair(address: target, code: manualPairCodeInput, clearInlineTarget: false)
-                                } label: {
-                                    Text(isPairBusy ? "配对连接中…" : "配对并连接")
-                                        .frame(minHeight: 18)
-                                }
-                                .buttonStyle(MCButtonStyle(.primary))
-                                .disabled(!isManualPairValid || isConnecting || isPairBusy)
-                            }
-                        }
-                    }
-                    let input = manualMode == .connect ? connectInput : pairInput
-                    if !input.host.isEmpty && input.endpoint == nil {
-                        Text("请输入有效地址和 1–65535 的端口。IPv6 地址带端口时请使用 [地址]:端口。")
-                            .font(.system(size: 11))
-                            .foregroundColor(MCTheme.warning)
-                    }
-                }
-            }
-
-            if let msg = feedbackMessage {
-                Text(msg)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(feedbackTone.color)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(18)
     }
 }

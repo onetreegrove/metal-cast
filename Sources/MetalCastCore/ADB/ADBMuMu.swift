@@ -71,7 +71,7 @@ enum MuMu {
 }
 
 extension ADBManager {
-    func hasMuMuCloner(_ device: ADBDevice) async throws -> Bool {
+    public func hasMuMuCloner(_ device: ADBDevice) async throws -> Bool {
         let path = try await appCommand(device, ["shell", "pm", "path", "--user", "0", MuMu.cloner],
                                         allowMissingPackage: true)
         return path == MuMu.clonerPath

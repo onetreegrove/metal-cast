@@ -44,8 +44,7 @@ struct CloneSmokeTests {
         while model.loading && ContinuousClock.now < loadDeadline { try await Task.sleep(for: .milliseconds(50)) }
         try #require(model.canChange)
         func start(_ app: AndroidApp) async throws -> MirrorSession {
-            model.allowPaste = true
-            model.launch(app)
+            model.launch(app, allowPasteOverride: true)
             let stream = try #require(manager.session(for: device, app: app))
             let end = ContinuousClock.now + .seconds(45)
             while stream.isCurrent && !stream.isStreaming && ContinuousClock.now < end {

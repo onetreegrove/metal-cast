@@ -20,6 +20,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public let isReadOnly: Bool
     public private(set) var isAudioEnabled: Bool
     var rendererReady: Bool { renderer != nil }
+    var lastPresentation: ContinuousClock.Instant? { renderer?.lastPresentation }
 
     func setAudioUnavailable() {
         isAudioEnabled = false
@@ -54,7 +55,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private var toolbarPosition: DockToolbarPosition = .right
     private var isToolbarHidden = false
-    private var isAlwaysOnTop = false
+    public private(set) var isAlwaysOnTop = false
     private var activeConstraints: [NSLayoutConstraint] = []
     private var keyMonitor: Any?
     private var appResignObserver: Any?
@@ -222,6 +223,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.onTogglePin = { [weak self] in
             guard let self else { return }
             self.setAlwaysOnTop(!self.isAlwaysOnTop)
+            self.mirror?.objectWillChange.send()
+            self.mtkView.showFeedback(self.isAlwaysOnTop ? "窗口已置顶" : "已取消窗口置顶", symbolName: "pin.fill")
+        }
+        toolbarView.onOpenFiles = { [weak self] in
+            guard let device = self?.mirror?.device, device.state == .device, device.transportId != nil else {
+                self?.mtkView.showFeedback("当前设备连接缺少 transport_id，暂无法打开文件管理")
+                return
+            }
+            FileManagerWindowCoordinator.shared.openOrFocus(device: device)
         }
         toolbarView.delegate = self
         toolbarView.setAudioEnabled(self.isAudioEnabled)
@@ -497,6 +507,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func setScreenPowerVisual(isOff: Bool) {
         toolbarView.setScreenOff(isOff)
+        mirror?.updateScreenOffState(isOff)
+    }
+
+    public func syncAudioMutedUI(_ muted: Bool) {
+        toolbarView.setAudioMuted(muted)
     }
 
     public func applyLiveInputPreferences(rightClickAction: MirrorRightClickAction, invertScroll: Bool) {
@@ -852,6 +867,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         guard !isReadOnly else { return }
         print("🌙 [ScreenPower] 手机屏幕物理电源: \(isOff ? "熄灭 (投屏保持)" : "点亮")")
         mtkView.inputController.setScreenPower(on: !isOff)
+        mirror?.updateScreenOffState(isOff)
+        mtkView.showFeedback(isOff ? "物理息屏已开启 · 省电降温中" : "物理屏幕已点亮", symbolName: isOff ? "moon.fill" : "sun.max.fill")
     }
 
     public func toolbarDidClickRotate() {

@@ -3,6 +3,22 @@ import SwiftUI
 
 public struct FileManagerView: View {
     @ObservedObject var viewModel: FileManagerViewModel
+    @State private var isDropTargeted = false
+
+    private struct QuickLocation: Identifiable {
+        let id: String
+        let title: String
+        let icon: String
+        let components: [Data]
+    }
+
+    private static let quickLocations: [QuickLocation] = [
+        .init(id: "root", title: "共享存储", icon: "internaldrive", components: []),
+        .init(id: "download", title: "Download", icon: "arrow.down.circle", components: [Data("Download".utf8)]),
+        .init(id: "dcim", title: "DCIM", icon: "camera", components: [Data("DCIM".utf8)]),
+        .init(id: "documents", title: "Documents", icon: "doc.text", components: [Data("Documents".utf8)]),
+        .init(id: "pictures", title: "Pictures", icon: "photo.on.rectangle", components: [Data("Pictures".utf8)])
+    ]
 
     private static let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -16,15 +32,49 @@ public struct FileManagerView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            toolbarView
-            Rectangle().fill(MCTheme.border).frame(height: 1)
-            bannerArea
-            mainSplitArea
+            HStack(spacing: 0) {
+                quickLocationsSidebar
+                    .frame(width: 186)
+
+                Rectangle().fill(MCTheme.border).frame(width: 1)
+
+                VStack(spacing: 0) {
+                    toolbarView
+                    Rectangle().fill(MCTheme.border).frame(height: 1)
+                    bannerArea
+                    mainSplitArea
+                }
+                .overlay {
+                    if isDropTargeted {
+                        RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
+                            .fill(MCTheme.accentSoft)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
+                                    .strokeBorder(MCTheme.accent, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                            )
+                            .overlay(
+                                MCPillBadge("松开以上传文件至当前目录", tone: .accent)
+                                    .scaleEffect(1.15)
+                            )
+                            .padding(8)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard viewModel.canUpload, !urls.isEmpty else { return false }
+                    Task { @MainActor in
+                        await viewModel.uploadDroppedURLs(urls)
+                    }
+                    return true
+                } isTargeted: { targeted in
+                    isDropTargeted = targeted && viewModel.canUpload
+                }
+            }
             Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
             statusBarView
         }
         .background(MCTheme.windowBackground)
-        .frame(minWidth: 820, minHeight: 560)
+        .frame(minWidth: 920, minHeight: 580)
         .background(
             Button("") { viewModel.selectAllOperable() }
                 .keyboardShortcut("a", modifiers: .command)
@@ -42,6 +92,120 @@ public struct FileManagerView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Quick Locations Sidebar
+
+    private var quickLocationsSidebar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("手机文件")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(MCTheme.textPrimary)
+                    MCPillBadge("独立运行", tone: .success)
+                }
+                Text(viewModel.windowTitle)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(MCTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+
+            Text("常用位置")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(MCTheme.textTertiary)
+                .padding(.horizontal, 12)
+                .padding(.top, 2)
+
+            VStack(spacing: 3) {
+                ForEach(Self.quickLocations) { loc in
+                    let isSelected = viewModel.currentComponents == loc.components
+                    Button {
+                        Task { await viewModel.navigate(to: loc.components) }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: loc.icon)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(isSelected ? MCTheme.accent : MCTheme.textSecondary)
+                                .frame(width: 16)
+                            Text(loc.title)
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundColor(isSelected ? MCTheme.accent : MCTheme.textPrimary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(
+                            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                                .fill(isSelected ? MCTheme.accentSoft : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                                .strokeBorder(isSelected ? MCTheme.accentBorder : Color.clear, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.viewState == .loading || viewModel.isOpeningSession)
+                }
+            }
+            .padding(.horizontal, 8)
+
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.doc")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(MCTheme.textTertiary)
+                    Text("可直接拖入 Mac 文件上传至当前目录")
+                        .font(.system(size: 11))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .fill(MCTheme.cardSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .strokeBorder(MCTheme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                )
+
+                HStack {
+                    Text("外观主题")
+                        .font(.system(size: 11))
+                        .foregroundColor(MCTheme.textTertiary)
+                    Spacer()
+                    MCAppearanceSwitcher()
+                }
+                .padding(.horizontal, 2)
+
+                Button {
+                    if let delegate = NSApp.delegate as? AppDelegate {
+                        delegate.openDashboard()
+                    }
+                } label: {
+                    HStack {
+                        Spacer()
+                        Text("← 返回控制中心")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(MCTheme.accent)
+                        Spacer()
+                    }
+                    .frame(height: 30)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+        }
+        .background(MCTheme.sidebarBackground)
     }
 
     // MARK: - Toolbar
@@ -71,6 +235,30 @@ public struct FileManagerView: View {
             }
 
             breadcrumbBar
+
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(MCTheme.textTertiary)
+                TextField("筛选当前目录…", text: $viewModel.filterQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                if !viewModel.filterQuery.isEmpty {
+                    Button { viewModel.filterQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(MCTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(width: 156, height: 28)
+            .background(MCTheme.cardSurface, in: RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
+                    .strokeBorder(MCTheme.border, lineWidth: 1)
+            )
 
             HStack(spacing: 8) {
                 Button(action: {
@@ -342,6 +530,27 @@ public struct FileManagerView: View {
 
     private var fileTableView: some View {
         VStack(spacing: 0) {
+            // Dashed Drop Hint Strip (`Files.dc.html` line 73)
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.doc")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(MCTheme.textTertiary)
+                Text("可直接将 Mac 文件拖入列表上传至当前目录；同名文件将弹出 APFS 大小写与冲突确认。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(MCTheme.textSecondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(MCTheme.cardSurface)
+            .overlay(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .strokeBorder(MCTheme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            )
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
             HStack(spacing: 8) {
                 headerButton(.name)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -360,23 +569,35 @@ public struct FileManagerView: View {
 
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(viewModel.sortedEntries) { entry in
-                        FileRowView(
-                            entry: entry,
-                            isSelected: viewModel.selectedEntryIds.contains(entry.id),
-                            kindLabel: viewModel.entryKindLabel(entry),
-                            formattedSize: viewModel.formattedSize(entry),
-                            formattedDate: entry.mtime.map { Self.dateFormatter.string(from: $0) } ?? "—",
-                            onSelect: { modifiers in
-                                viewModel.selectRow(entry, modifiers: modifiers)
-                            },
-                            onActivate: {
-                                Task { await viewModel.activateEntry(entry) }
-                            }
-                        )
-                        Rectangle()
-                            .fill(MCTheme.borderSubtle)
-                            .frame(height: 1)
+                    if viewModel.visibleEntries.isEmpty && !viewModel.filterQuery.isEmpty {
+                        VStack(spacing: 6) {
+                            Text("当前目录下没有匹配「\(viewModel.filterQuery)」的文件")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(MCTheme.textSecondary)
+                            Button("清除筛选") { viewModel.filterQuery = "" }
+                                .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                    } else {
+                        ForEach(viewModel.visibleEntries) { entry in
+                            FileRowView(
+                                entry: entry,
+                                isSelected: viewModel.selectedEntryIds.contains(entry.id),
+                                kindLabel: viewModel.entryKindLabel(entry),
+                                formattedSize: viewModel.formattedSize(entry),
+                                formattedDate: entry.mtime.map { Self.dateFormatter.string(from: $0) } ?? "—",
+                                onSelect: { modifiers in
+                                    viewModel.selectRow(entry, modifiers: modifiers)
+                                },
+                                onActivate: {
+                                    Task { await viewModel.activateEntry(entry) }
+                                }
+                            )
+                            Rectangle()
+                                .fill(MCTheme.borderSubtle)
+                                .frame(height: 1)
+                        }
                     }
                 }
             }

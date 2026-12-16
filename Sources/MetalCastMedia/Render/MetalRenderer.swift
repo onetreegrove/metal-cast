@@ -16,6 +16,13 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     private var latestPixelBuffer: CVPixelBuffer?
     private var needsDisplayPending = false
     private var drawFrameCount = 0
+    private var lastPresented: ContinuousClock.Instant?
+
+    public var lastPresentation: ContinuousClock.Instant? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastPresented
+    }
 
     private static let embeddedShaderSource = """
     #include <metal_stdlib>
@@ -262,6 +269,13 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
             }
         }
 
+        // A decoded frame and even a committed command buffer need not reach the screen.
+        drawable.addPresentedHandler { [weak self] frame in
+            guard let self, frame.presentedTime > 0 else { return }
+            self.lock.lock()
+            self.lastPresented = .now
+            self.lock.unlock()
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }

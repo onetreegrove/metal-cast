@@ -39,7 +39,7 @@ struct MuMuSmokeTests {
         let deadline = ContinuousClock.now + .seconds(5)
         while model.loading && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
         try #require(model.canChange)
-        model.useMuMuScreen = ProcessInfo.processInfo.environment["METALCAST_MUMU_VIRTUAL"] == nil
+        manager.appOptions.preferMuMuNativeDisplay = ProcessInfo.processInfo.environment["METALCAST_MUMU_VIRTUAL"] == nil
         func start(_ app: AndroidApp) async throws -> MirrorSession {
             model.launch(app)
             let stream = try #require(manager.session(for: device, app: app))

@@ -111,6 +111,27 @@ extension ADBManager {
         return .missing
     }
 
+    /// Read-only, only requested while the connection inspector is visible.
+    public func inspectProjection(on device: ADBDevice, app: AndroidApp?, display: Int?) async throws
+        -> (user: Int, unlocked: Bool?, targetVisible: Bool?) {
+        let current = try await currentAppUser(device)
+        guard let app else { return (current, nil, nil) }
+        guard current == app.space.parent else { throw ADBError.appUserChanged }
+        let user = app.space.user
+        let state = try? await appCommand(device, ["shell", "am", "get-started-user-state", String(user)], timeout: 3)
+        let unlocked: Bool? = switch state {
+        case "RUNNING_UNLOCKED": true
+        case "RUNNING_LOCKED", "STOPPING", "SHUTDOWN", "BOOTING", "RUNNING_UNLOCKING", "User is not started: \(user)": false
+        default: nil
+        }
+        try Task.checkCancellation()
+        guard let display, display > 0, unlocked != false,
+              let summary = try? await appCommand(device, ["shell", Self.activitySummary], timeout: 3),
+              summary.contains("Display #") else { return (user, unlocked, nil) }
+        let matched = try? await matchesInstance(summary, app: app, display: display, device: device)
+        return (user, unlocked, matched)
+    }
+
     func prepareLauncher(_ app: AndroidApp, on device: ADBDevice) async throws -> AppLauncher {
         guard app.canLaunch, try await appCommand(device, ["get-serialno"]) == device.serial else {
             throw ADBError.commandFailed("无法确认应用投屏的目标设备或应用")

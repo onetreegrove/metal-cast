@@ -1,5 +1,88 @@
+import AppKit
 import Foundation
 import MetalCastCore
+
+public enum AppAppearanceMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色 Aqua"
+        case .dark: return "暗色 DarkAqua"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .system: return "自动"
+        case .light: return "亮"
+        case .dark: return "暗"
+        }
+    }
+
+    public var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+public enum MirrorQualityPreset: String, CaseIterable, Codable, Sendable, Identifiable {
+    case multiWindow
+    case balanced
+    case smooth
+    case custom
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .multiWindow: return "多窗省资源"
+        case .balanced: return "均衡"
+        case .smooth: return "流畅优先"
+        case .custom: return "自定义"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .multiWindow: return "最长边 720 px · 30 fps · 8 Mbps · H.264"
+        case .balanced: return "最长边 1080 px · 60 fps · 16 Mbps · H.264"
+        case .smooth: return "原生原画 · 120 fps · 32 Mbps · H.265"
+        case .custom: return "自定义编码与分辨率参数"
+        }
+    }
+
+    public static func matching(resolution: UInt16, fps: UInt16, bitrate: UInt32, codec: String) -> Self {
+        let normalizedCodec = codec == "h265" ? "h265" : "h264"
+        if resolution == 720 && fps == 30 && bitrate == 8_000_000 && normalizedCodec == "h264" {
+            return .multiWindow
+        }
+        if resolution == 1080 && fps == 60 && bitrate == 16_000_000 && normalizedCodec == "h264" {
+            return .balanced
+        }
+        if resolution == 0 && fps == 120 && bitrate == 32_000_000 && normalizedCodec == "h265" {
+            return .smooth
+        }
+        return .custom
+    }
+
+    public var parameters: (resolution: UInt16, fps: UInt16, bitrate: UInt32, codec: String)? {
+        switch self {
+        case .multiWindow: return (720, 30, 8_000_000, "h264")
+        case .balanced: return (1080, 60, 16_000_000, "h264")
+        case .smooth: return (0, 120, 32_000_000, "h265")
+        case .custom: return nil
+        }
+    }
+}
 
 public enum MirrorAudioSource: String, CaseIterable, Codable, Sendable {
     case output
@@ -68,6 +151,49 @@ struct AppProjection: Equatable, Sendable {
     var allowClipboardPaste = false
     var screen: Screen = .virtual
     var restartDisplay: Int?
+    /// One-shot quality override for this single app window launch (memory-only, never persisted).
+    var oneShotQuality: AppMirrorOptions?
+
+    mutating func prepareForReconnect() {
+        allowClipboardPaste = false
+        oneShotQuality = nil
+        restartDisplay = nil
+    }
+}
+
+/// Separate per-device & global-default configuration for Application Mirroring windows.
+/// Kept completely isolated from full-device `MirrorLaunchOptions` so changing app quality
+/// never mutates full-device settings or audio/privacy permissions.
+struct AppMirrorOptions: Codable, Equatable, Sendable {
+    var selectedResolution: UInt16 = 720
+    var selectedFps: UInt16 = 30
+    var selectedBitrate: UInt32 = 8_000_000
+    var selectedCodec = "h264"
+    var preferMuMuNativeDisplay = true
+
+    var qualityPreset: MirrorQualityPreset {
+        MirrorQualityPreset.matching(
+            resolution: selectedResolution,
+            fps: selectedFps,
+            bitrate: selectedBitrate,
+            codec: selectedCodec
+        )
+    }
+
+    mutating func applyPreset(_ preset: MirrorQualityPreset) {
+        guard let params = preset.parameters else { return }
+        selectedResolution = params.resolution
+        selectedFps = params.fps
+        selectedBitrate = params.bitrate
+        selectedCodec = params.codec
+    }
+
+    var shortSummary: String {
+        let res = selectedResolution == 0 ? "原生原画" : "\(selectedResolution)P"
+        let fps = selectedFps == 0 ? "自适应帧率" : "\(selectedFps) fps"
+        let mbps = "\(selectedBitrate / 1_000_000) Mbps"
+        return "\(res) · \(fps) · \(mbps) · \(selectedCodec.uppercased())"
+    }
 }
 
 /// Value snapshot. Only explicitly live settings are applied to an existing server.
@@ -95,9 +221,43 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
 
     var clipboardAllowed: Bool { !readOnlyMode && clipboardSyncEnabled }
 
+    var qualityPreset: MirrorQualityPreset {
+        MirrorQualityPreset.matching(
+            resolution: selectedResolution,
+            fps: selectedFps,
+            bitrate: selectedBitrate,
+            codec: selectedCodec
+        )
+    }
+
+    mutating func applyPreset(_ preset: MirrorQualityPreset) {
+        guard let params = preset.parameters else { return }
+        selectedResolution = params.resolution
+        selectedFps = params.fps
+        selectedBitrate = params.bitrate
+        selectedCodec = params.codec
+    }
+
+    var videoShortSummary: String {
+        let res = selectedResolution == 0 ? "原生原画" : "最长边 \(selectedResolution) px"
+        let fps = selectedFps == 0 ? "自适应帧率" : "\(selectedFps) fps"
+        let mbps = "\(selectedBitrate / 1_000_000) Mbps"
+        return "\(res) · \(fps) · \(mbps) · \(selectedCodec.uppercased())"
+    }
+
+    func applyingAppOptions(_ appOptions: AppMirrorOptions) -> Self {
+        var result = self
+        result.selectedResolution = appOptions.selectedResolution
+        result.selectedFps = appOptions.selectedFps
+        result.selectedBitrate = appOptions.selectedBitrate
+        result.selectedCodec = appOptions.selectedCodec
+        return result
+    }
+
     func forAppDisplay() -> Self {
         var result = self
         result.isAudioEnabled = false
+        result.alwaysOnTop = false
         result.clipboardSyncEnabled = false
         result.stayAwake = false
         result.screenOffOnStart = false
@@ -112,15 +272,78 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
 
 struct MirrorPreferenceStore {
     let defaults: UserDefaults
+
+    static let keepMenuBarResidentKey = "MetalCast.Pref.keepMenuBarResident"
+    static let autoMuteAdditionalWindowsKey = "MetalCast.Pref.autoMuteAdditionalWindows"
+
     private func key(_ device: ADBDevice?) -> String {
         let prefix = "MetalCast.MirrorOptions.v1."
         return prefix + (device.map { "device." + $0.serial } ?? "default")
+    }
+
+    private func appKey(_ device: ADBDevice?) -> String {
+        let prefix = "MetalCast.AppMirrorOptions.v1."
+        return prefix + (device.map { "device." + $0.serial } ?? "default")
+    }
+
+    var keepMenuBarResident: Bool {
+        get { defaults.object(forKey: Self.keepMenuBarResidentKey) as? Bool ?? true }
+        nonmutating set { defaults.set(newValue, forKey: Self.keepMenuBarResidentKey) }
+    }
+
+    var autoMuteAdditionalWindows: Bool {
+        get { defaults.object(forKey: Self.autoMuteAdditionalWindowsKey) as? Bool ?? true }
+        nonmutating set { defaults.set(newValue, forKey: Self.autoMuteAdditionalWindowsKey) }
+    }
+
+    func hasCustomOptions(for device: ADBDevice) -> Bool {
+        defaults.data(forKey: key(device)) != nil
+    }
+
+    func hasCustomAppOptions(for device: ADBDevice) -> Bool {
+        defaults.data(forKey: appKey(device)) != nil
+    }
+
+    var hasGlobalDefaultAppOptions: Bool {
+        defaults.data(forKey: appKey(nil)) != nil
+    }
+
+    func resolveAppOptions(for device: ADBDevice, oneShot: AppMirrorOptions?) -> AppMirrorOptions {
+        if let oneShot {
+            return oneShot
+        }
+        return loadAppOptions(for: device)
+    }
+
+    func resetOptions(for device: ADBDevice) {
+        defaults.removeObject(forKey: key(device))
+    }
+
+    func resetAppOptions(for device: ADBDevice) {
+        defaults.removeObject(forKey: appKey(device))
     }
 
     func save(_ options: MirrorLaunchOptions, for device: ADBDevice?) {
         if let data = try? JSONEncoder().encode(options) {
             defaults.set(data, forKey: key(device))
         }
+    }
+
+    func saveAppOptions(_ options: AppMirrorOptions, for device: ADBDevice?) {
+        if let data = try? JSONEncoder().encode(options) {
+            defaults.set(data, forKey: appKey(device))
+        }
+    }
+
+    func loadAppOptions(for device: ADBDevice?) -> AppMirrorOptions {
+        if let data = defaults.data(forKey: appKey(device)),
+           let options = try? JSONDecoder().decode(AppMirrorOptions.self, from: data) {
+            return options
+        }
+        if device != nil {
+            return loadAppOptions(for: nil)
+        }
+        return AppMirrorOptions()
     }
 
     func load(for device: ADBDevice?) -> MirrorLaunchOptions {

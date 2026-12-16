@@ -36,13 +36,21 @@ private final class StreamTelemetryAccumulator: @unchecked Sendable {
     private var windowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var videoBytes: Int = 0
     private var decodedFrames: Int = 0
-    private var hasDecodedFrame = false
+    private var lastVideo: ContinuousClock.Instant?
+    private var lastDecode: ContinuousClock.Instant?
+
+    func progress(presented: ContinuousClock.Instant?) -> FrameProgress {
+        lock.lock()
+        defer { lock.unlock() }
+        return FrameProgress(video: lastVideo, decoded: lastDecode, presented: presented)
+    }
     private var latencySumMs: Double = 0
     private var width: Int = 0
     private var height: Int = 0
 
     func recordVideoBytes(_ count: Int) {
         lock.lock()
+        if count > 0 { lastVideo = .now }
         videoBytes += count
         lock.unlock()
     }
@@ -51,8 +59,8 @@ private final class StreamTelemetryAccumulator: @unchecked Sendable {
         lock.lock()
         decodedFrames += 1
         latencySumMs += latencyMs
-        let first = !hasDecodedFrame
-        hasDecodedFrame = true
+        let first = lastDecode == nil
+        lastDecode = .now
         lock.unlock()
         return first
     }
@@ -133,7 +141,18 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var statusMessage = "正在初始化投屏服务…"
     @Published private(set) var liveTelemetry = LiveStreamTelemetry()
     @Published private(set) var autoClickActive = false
-    private var receivedFrame = false
+    @Published private(set) var isAudioMuted: Bool = false
+    @Published var playbackVolume: Float {
+        didSet { audioPlayer?.volume = playbackVolume }
+    }
+    var ownsClipboard: Bool { owner?.clipboardOwnerID == id }
+    @Published private(set) var hasReceivedFirstFrame = false
+    @Published private(set) var hasControlChannel = false
+    @Published private(set) var isScreenOffState = false
+    private let telemetryAccumulator = StreamTelemetryAccumulator()
+    var frameProgress: FrameProgress {
+        telemetryAccumulator.progress(presented: mirrorWindowController?.lastPresentation)
+    }
     private var startup = AppStartGate()
     private var appLaunchSent = false
     private var displayLog = VirtualDisplayLog()
@@ -163,6 +182,22 @@ final class MirrorSession: ObservableObject, Identifiable {
     var canControl: Bool {
         isStreaming && isCurrent && !options.readOnlyMode && instanceTask == nil && displayLease?.isValid != false
     }
+    var displayLeaseValid: Bool { displayLease?.isValid ?? true }
+    var isAudioAvailable: Bool { options.isAudioEnabled && audioPlayer != nil }
+    var isAlwaysOnTopActive: Bool { mirrorWindowController?.isAlwaysOnTop ?? liveOptions.alwaysOnTop }
+    var activeKeyMapName: String? {
+        guard projection == nil, liveOptions.keyMapEnabled, !options.readOnlyMode else { return nil }
+        return KeyMapManager.shared.preset(for: liveOptions.presetID)?.shortTitle
+    }
+    var displayModeDescription: String {
+        guard let projection else { return "主屏幕 (Display #0)" }
+        switch projection.screen {
+        case .muMuNative:
+            return displayID.map { "MuMu 独立屏 (Display #\($0))" } ?? "MuMu 独立屏"
+        case .muMuVirtual, .virtual:
+            return displayID.map { "scrcpy 虚拟屏 (Display #\($0))" } ?? "scrcpy 虚拟屏"
+        }
+    }
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
          projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager) {
@@ -173,6 +208,8 @@ final class MirrorSession: ObservableObject, Identifiable {
         self.options = projection == nil ? options : options.forAppDisplay()
         self.liveOptions = self.options
         self.initiallyMuted = initiallyMuted
+        self.isAudioMuted = initiallyMuted
+        self.playbackVolume = options.audioVolume
         self.owner = owner
     }
 
@@ -256,8 +293,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         let next = projection == nil ? settings : settings.forAppDisplay()
         let previous = liveOptions
         liveOptions = next
-        audioPlayer?.volume = next.audioVolume
-        if phase == .starting || previous.alwaysOnTop != next.alwaysOnTop {
+        if phase == .starting && projection == nil {
             mirrorWindowController?.setAlwaysOnTop(next.alwaysOnTop)
         }
         mirrorWindowController?.applyLiveInputPreferences(rightClickAction: next.rightClickAction, invertScroll: next.invertScroll)
@@ -296,10 +332,45 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func setAudioMuted(_ isMuted: Bool) {
+        self.isAudioMuted = isMuted
         guard let audioPlayer else { return }
         audioPlayer.isMuted = isMuted
         audioStatus = isMuted ? "静音" : "开启"
+        mirrorWindowController?.syncAudioMutedUI(isMuted)
         updateStreamingStatus()
+        owner?.objectWillChange.send()
+    }
+
+    func toggleLocalAudioMute() {
+        guard isAudioAvailable else { return }
+        setAudioMuted(!isAudioMuted)
+    }
+
+    func updateScreenOffState(_ isOff: Bool) {
+        guard isScreenOffState != isOff else { return }
+        isScreenOffState = isOff
+        owner?.objectWillChange.send()
+    }
+
+    func toggleLiveScreenPower() {
+        guard projection == nil, canControl else { return }
+        let nextOff = !isScreenOffState
+        mirrorWindowController?.setScreenPowerVisual(isOff: nextOff)
+        mirrorWindowController?.toolbarDidToggleScreenPower(nextOff)
+    }
+
+    func toggleLiveAlwaysOnTop() {
+        guard isStreaming, let controller = mirrorWindowController else { return }
+        let nextPin = !controller.isAlwaysOnTop
+        controller.setAlwaysOnTop(nextPin)
+        controller.mtkView.showFeedback(nextPin ? "窗口已置顶" : "已取消窗口置顶", symbolName: "pin.fill")
+        objectWillChange.send()
+        owner?.objectWillChange.send()
+    }
+
+    func openLiveAutoClickPanel() {
+        guard projection == nil, isStreaming else { return }
+        mirrorWindowController?.toolbarDidToggleAutoClicker()
     }
 
     func launch(presentWindow: Bool = true, powerOn: Bool = true) async {
@@ -309,7 +380,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         let launchClipboard = options.clipboardAllowed
         audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
         liveTelemetry = LiveStreamTelemetry(codecName: options.selectedCodec == "h265" ? "H.265" : "H.264")
-        let telemetryAccumulator = StreamTelemetryAccumulator()
+        let telemetryAccumulator = self.telemetryAccumulator
 
         do {
             // 1. 推送 scrcpy-server.jar
@@ -334,7 +405,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             var localAudioPlayer: AudioPlayer?
             if options.isAudioEnabled {
                 let player = AudioPlayer()
-                player.volume = liveOptions.audioVolume
+                player.volume = playbackVolume
                 player.isMuted = initiallyMuted
                 localAudioPlayer = player
             }
@@ -418,7 +489,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 guard telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs) else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent else { return }
-                    self.receivedFrame = true
+                    self.hasReceivedFirstFrame = true
                     self.finishStartupIfReady()
                 }
             }
@@ -450,6 +521,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent else { return }
                     self.startup.hasControl = true
+                    self.hasControlChannel = true
                     self.finishStartupIfReady()
                 }
             }
@@ -498,7 +570,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 } else if let app = self.projection?.app {
                     self.stop(failure: "未能在虚拟屏打开「\(app.name)」，请检查副屏支持或降低分辨率后重试")
                 } else {
-                    self.stop(failure: self.receivedFrame ? "控制通道连接超时" : "等待视频首帧超时")
+                    self.stop(failure: self.hasReceivedFirstFrame ? "控制通道连接超时" : "等待视频首帧超时")
                 }
             }
 
@@ -638,7 +710,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             launchInstance(app, display: displayID, restart: false)
             return
         }
-        guard receivedFrame, options.readOnlyMode || startup.hasControl, displayLease?.isValid != false else { return }
+        guard hasReceivedFirstFrame, options.readOnlyMode || startup.hasControl, displayLease?.isValid != false else { return }
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .streaming
@@ -687,6 +759,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         owner?.cancelRestart(self)
         guard phase != .stopping else { return }
         phase = .stopping
+        hasControlChannel = false
         let launch = launchTask
         launchTask = nil
         launch?.cancel()

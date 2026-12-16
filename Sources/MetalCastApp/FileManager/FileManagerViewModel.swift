@@ -88,14 +88,30 @@ public final class FileManagerViewModel: ObservableObject {
     public var onBindingKeyChanged: ((String, String) -> Void)?
     @Published public var boundDevice: ADBDevice
     @Published public var sessionSnapshot: ADBFileSessionSnapshot?
-    @Published public var currentComponents: [Data] = []
+    @Published public var currentComponents: [Data] = [] {
+        didSet {
+            guard oldValue != currentComponents else { return }
+            filterQuery = ""
+            selectedEntryIds.removeAll()
+            selectionAnchorId = nil
+        }
+    }
+    @Published var filterQuery = "" {
+        didSet {
+            guard filterQuery != oldValue else { return }
+            rebuildVisibleEntries()
+        }
+    }
+    @Published private(set) var visibleEntries: [ADBRemoteEntry] = []
     @Published public var rawEntries: [ADBRemoteEntry] = [] {
         didSet {
             rebuildSortedEntries()
             rebuildSelectionFlags()
         }
     }
-    @Published public private(set) var sortedEntries: [ADBRemoteEntry] = []
+    @Published public private(set) var sortedEntries: [ADBRemoteEntry] = [] {
+        didSet { rebuildVisibleEntries() }
+    }
     @Published public var selectedEntryIds: Set<Data> = [] {
         didSet {
             rebuildSelectionFlags()
@@ -202,8 +218,18 @@ public final class FileManagerViewModel: ObservableObject {
         }
     }
 
+    private func rebuildVisibleEntries() {
+        let term = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        visibleEntries = term.isEmpty ? sortedEntries : sortedEntries.filter {
+            $0.displayName.localizedCaseInsensitiveContains(term)
+        }
+        let ids = Set(visibleEntries.map(\.id))
+        selectedEntryIds.formIntersection(ids)
+        if let anchor = selectionAnchorId, !ids.contains(anchor) { selectionAnchorId = nil }
+    }
+
     private func rebuildSelectionFlags() {
-        hasOperableSelection = rawEntries.contains {
+        hasOperableSelection = visibleEntries.contains {
             selectedEntryIds.contains($0.id) &&
             $0.kind == .regular &&
             !$0.isRestricted &&
@@ -212,7 +238,7 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public var operableSelectedEntries: [ADBRemoteEntry] {
-        rawEntries.filter {
+        visibleEntries.filter {
             selectedEntryIds.contains($0.id) &&
             $0.kind == .regular &&
             !$0.isRestricted &&
@@ -531,12 +557,13 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public func selectRow(_ entry: ADBRemoteEntry, modifiers: NSEvent.ModifierFlags) {
+        guard visibleEntries.contains(where: { $0.id == entry.id }) else { return }
         if modifiers.contains(.shift),
            let anchorId = selectionAnchorId,
-           let anchorIdx = sortedEntries.firstIndex(where: { $0.id == anchorId }),
-           let targetIdx = sortedEntries.firstIndex(where: { $0.id == entry.id }) {
+           let anchorIdx = visibleEntries.firstIndex(where: { $0.id == anchorId }),
+           let targetIdx = visibleEntries.firstIndex(where: { $0.id == entry.id }) {
             let range = min(anchorIdx, targetIdx)...max(anchorIdx, targetIdx)
-            let rangeIds = Set(sortedEntries[range].map(\.id))
+            let rangeIds = Set(visibleEntries[range].map(\.id))
             if modifiers.contains(.command) {
                 selectedEntryIds.formUnion(rangeIds)
             } else {
@@ -556,7 +583,8 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public func selectAllOperable() {
-        let operable = rawEntries.filter { $0.kind == .regular && !$0.isRestricted && $0.isLosslessUTF8 }
+        selectionAnchorId = nil
+        let operable = visibleEntries.filter { $0.kind == .regular && !$0.isRestricted && $0.isLosslessUTF8 }
         selectedEntryIds = Set(operable.map(\.id))
     }
 
@@ -658,6 +686,21 @@ public final class FileManagerViewModel: ObservableObject {
 
     func uploadToDownloads(_ urls: [URL], canContinue: () -> Bool) async {
         await prepareUpload(urls, destination: [Data("Download".utf8)], canContinue: canContinue)
+    }
+
+    public func uploadDroppedURLs(_ urls: [URL]) async {
+        guard canUpload else { return }
+        let fileURLs = urls.filter { url in
+            guard url.isFileURL else { return false }
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        }
+        guard !fileURLs.isEmpty else {
+            bannerMessage = "暂不支持直接拖放上传文件夹，请选择或拖入单个或多个文件。"
+            return
+        }
+        let destination = currentComponents
+        await prepareUpload(fileURLs, destination: destination, canContinue: { true })
     }
 
     private func prepareUpload(_ urls: [URL], destination: [Data], canContinue: () -> Bool) async {
@@ -931,6 +974,12 @@ public final class FileManagerViewModel: ObservableObject {
     public func confirmDelete() async {
         guard case .deleteConfirm(let sheet) = activeSheet, let snap = sessionSnapshot else { return }
         activeSheet = nil
+        let current = operableSelectedEntries.map { ADBDeleteTarget(remoteEntry: $0) }
+        guard sheet.directoryComponents == currentComponents, sheet.physicalDirectory == currentPhysicalDirectory,
+              !current.isEmpty, sheet.targets == current else {
+            bannerMessage = "当前目录或选择已变化，请重新确认要删除的文件。"
+            return
+        }
         do {
             _ = try await fileService.enqueueDelete(
                 sessionId: snap.sessionId,

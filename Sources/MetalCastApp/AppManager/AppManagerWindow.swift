@@ -30,12 +30,6 @@ final class AppManagerWindowCoordinator: ObservableObject {
         windows.values.map { $0.model.device }.sorted { $0.mirrorTitle < $1.mirrorTitle }
     }
 
-    func refreshCatalog(on device: ADBDevice) {
-        guard let model = windows[device.serial]?.model, model.device.id == device.id, model.isConnected else { return }
-        model.cancelLoading()
-        model.refresh()
-    }
-
     func focus(_ device: ADBDevice) {
         guard let controller = windows[device.serial], let window = controller.window else { return }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
@@ -53,7 +47,7 @@ final class AppManagerWindowCoordinator: ObservableObject {
             old.close()
         }
         if windows[device.serial] == nil {
-            let model = AppManagerModel(device: device, session: session)
+            let model = session.appManager(for: device)
             let controller = AppManagerWindowController(model: model)
             controller.didClose = { [weak self, weak controller] in
                 guard self?.windows[device.serial] === controller else { return }
@@ -94,7 +88,7 @@ final class AppManagerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        model.close()
+        // The inline manager may still be using this catalog or awaiting profile setup.
         didClose?()
     }
 }
@@ -104,6 +98,7 @@ final class AppManagerModel: ObservableObject {
     let device: ADBDevice
     let session: SessionManager
     private let generation: UInt64?
+    private var invalidated = false
     private var loadTask: Task<Void, Never>?
     private var profileTask: Task<Void, Never>?
     @Published private(set) var pendingCopy: AndroidApp?
@@ -112,8 +107,9 @@ final class AppManagerModel: ObservableObject {
     @Published private(set) var mutatingPackage = false
     @Published private(set) var message = ""
     @Published private(set) var hasError = false
-    @Published var allowPaste = false
-    @Published var useMuMuScreen = true
+    // Authorization belongs to the requesting UI, even when both windows share the catalog.
+    @Published var pasteGrant: UUID?
+    var useMuMuScreen: Bool { session.appOptions(for: device).preferMuMuNativeDisplay }
 
     init(device: ADBDevice, session: SessionManager) {
         self.device = device
@@ -121,7 +117,7 @@ final class AppManagerModel: ObservableObject {
         self.generation = session.generation
     }
 
-    var isConnected: Bool { session.generation == generation && session.canManageApps(on: device) }
+    var isConnected: Bool { !invalidated && session.generation == generation && session.canManageApps(on: device) }
     var busy: Bool { loading || mutatingPackage }
     var canChange: Bool { isConnected && !busy && !session.packageOperations.contains(device.id) && catalog != nil }
 
@@ -132,7 +128,11 @@ final class AppManagerModel: ObservableObject {
     }
 
     func close() {
+        guard !invalidated else { return }
+        invalidated = true
         cancelLoading()
+        catalog = nil
+        pasteGrant = nil
         profileTask?.cancel()
         profileTask = nil
         pendingCopy = nil
@@ -153,7 +153,7 @@ final class AppManagerModel: ObservableObject {
                     profileTask?.cancel()
                     profileTask = nil
                     pendingCopy = nil
-                    allowPaste = false
+                    pasteGrant = nil
                 }
                 catalog = list
                 if case .ready = list.profile {
@@ -167,10 +167,9 @@ final class AppManagerModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 catalog = nil
+                pasteGrant = nil
                 if case ADBError.appUserChanged = error {
-                    allowPaste = false
-                    session.appUserChanged(on: device)
-                    return
+                    session.appUserChanged(on: device, refresh: false)
                 }
                 hasError = true
                 message = success + " " + error.localizedDescription
@@ -178,16 +177,28 @@ final class AppManagerModel: ObservableObject {
         }
     }
 
-    func launch(_ app: AndroidApp) {
+    func launch(
+        _ app: AndroidApp,
+        oneShotQuality: AppMirrorOptions? = nil,
+        screenOverride: AppProjection.Screen? = nil,
+        requestID: UUID? = nil,
+        allowPasteOverride: Bool? = nil
+    ) {
         guard canChange, let catalog,
               let selected = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
               !catalog.isUnavailable(selected), selected.canLaunch, session.canChooseApp(on: device) else { return }
-        var projection = AppProjection(app: selected, allowClipboardPaste: allowPaste)
+        let ownsGrant = requestID != nil && requestID == pasteGrant
+        let grantPaste = allowPasteOverride ?? ownsGrant
+        var projection = AppProjection(
+            app: selected,
+            allowClipboardPaste: grantPaste,
+            oneShotQuality: oneShotQuality
+        )
         if catalog.profile == .muMu {
-            projection.screen = useMuMuScreen ? .muMuNative : .muMuVirtual
+            projection.screen = screenOverride ?? (useMuMuScreen ? .muMuNative : .muMuVirtual)
         }
         session.startOrFocus(device: device, projection: projection)
-        allowPaste = false
+        if ownsGrant { pasteGrant = nil }
     }
 
     func chooseAPK() {
@@ -360,13 +371,14 @@ final class AppManagerModel: ObservableObject {
                 guard isConnected else { throw ADBError.commandFailed("设备连接已变化") }
                 try await session.changePackage(change, on: device, user: user)
                 mutatingPackage = false
+                guard isConnected else { return }
                 if case .setUpProfile = change { waitForProfile(user: user) }
-                catalog = nil
                 refresh(success: success)
             } catch {
                 mutatingPackage = false
+                guard isConnected else { return }
                 if case ADBError.appUserChanged = error {
-                    allowPaste = false
+                    pasteGrant = nil
                     catalog = nil
                     session.appUserChanged(on: device)
                     refresh(success: error.localizedDescription)

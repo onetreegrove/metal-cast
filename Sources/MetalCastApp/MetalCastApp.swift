@@ -30,7 +30,12 @@ struct MetalCastApp: App {
                     appDelegate.ensureRegularPolicy()
                 }
         }
-        .defaultSize(width: 960, height: 640)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1180, height: 740)
+
+        Settings {
+            PreferencesView()
+        }
 
         MenuBarExtra("MetalCast", systemImage: "rectangle.on.rectangle") {
             MenuBarMenuView {
@@ -58,6 +63,7 @@ private struct MenuBarMenuView: View {
         Button("打开控制中心") {
             onOpenDashboard()
         }
+        PreferencesLink { Text("偏好设置…") }
 
         if !appCoordinator.openDevices.isEmpty {
             Divider()
@@ -113,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        AppAppearanceManager.shared.applyCurrentAppearance()
         applyDevelopmentAppIconIfNeeded()
         _ = FileManagerWindowCoordinator.shared
 
@@ -200,7 +207,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.pendingPolicySync = nil
                 guard !self.isCompletingTermination, NSApp.modalWindow == nil else { return }
-                let targetPolicy: NSApplication.ActivationPolicy = self.hasOpenUserWindow(excluding: closingWindow) ? .regular : .accessory
+                let keepResident = SessionManager.shared.keepMenuBarResident
+                let targetPolicy: NSApplication.ActivationPolicy = (self.hasOpenUserWindow(excluding: closingWindow) || !keepResident) ? .regular : .accessory
                 if NSApp.activationPolicy() != targetPolicy {
                     NSApp.setActivationPolicy(targetPolicy)
                 }
@@ -338,6 +346,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.applicationIconImage = icon
                 return
             }
+        }
+    }
+}
+
+/// SwiftUI Settings scene entry point shared by the sidebar, device settings and menu bar.
+struct PreferencesLink<Label: View>: View {
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        if #available(macOS 14, *) {
+            SettingsLink(label: label)
+        } else {
+            Button {
+                NSApp.setActivationPolicy(.regular)
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+            } label: { label() }
         }
     }
 }

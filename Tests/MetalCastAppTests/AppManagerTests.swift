@@ -37,11 +37,13 @@ struct AppManagerTests {
             echo 'package:com.android.settings versionCode:34'
             echo 'package:com.android.provider versionCode:33' ;;
           "-t 42 shell pm list packages -3 --show-versioncode --user 0"*)
-            if [ ! -e "\(dir.path)/uninstalled" ]; then echo 'package:com.demo.notes versionCode:11'; fi ;;
+            if [ ! -e "\(dir.path)/uninstalled" ]; then echo 'package:com.demo.notes versionCode:11'; fi
+            if [ -e "\(dir.path)/installed" ]; then echo 'package:com.demo.added versionCode:1'; fi ;;
           "-t 42 shell pm uninstall --user 0 com.demo.notes")
             touch "\(dir.path)/uninstalled" && echo Success ;;
           "-t 42 install -r --user 0 "*"sample.apk")
             sleep 0.25
+            touch "\(dir.path)/installed"
             echo Success ;;
           *) exit 1 ;;
         esac
@@ -53,7 +55,7 @@ struct AppManagerTests {
         let a = ADBDevice(serial: "SERIAL", state: .device, transportId: "42")
         let b = ADBDevice(serial: "OTHER", state: .device, transportId: "43")
         manager.applyDeviceList([a, b], generation: 1)
-        let model = AppManagerModel(device: a, session: manager)
+        let model = manager.appManager(for: a)
         manager.selectedDevice = b
         manager.startOrFocus(device: b)
         model.refresh()
@@ -63,10 +65,11 @@ struct AppManagerTests {
         let notes = try #require(catalog.apps.first { $0.name == "Notes" })
         let settings = try #require(catalog.apps.first { $0.name == "Settings" })
         let hidden = try #require(catalog.apps.first { !$0.canLaunch })
-        model.allowPaste = true
-        model.launch(hidden)
-        model.launch(notes)
-        model.launch(settings)
+        let requestID = UUID()
+        model.pasteGrant = requestID
+        model.launch(hidden, requestID: requestID)
+        model.launch(notes, requestID: requestID)
+        model.launch(settings, requestID: requestID)
         let target = try #require(manager.session(for: a, app: notes))
         let sibling = try #require(manager.session(for: a, app: settings))
         #expect(manager.sessions(for: a).count == 2)
@@ -87,7 +90,12 @@ struct AppManagerTests {
             #expect(target.isCurrent)
         }
         try await install.value
+        let refreshDeadline = ContinuousClock.now + .seconds(5)
+        while model.loading && ContinuousClock.now < refreshDeadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(model.canChange)
+        let embedded = manager.appManager(for: a)
+        #expect(embedded === model)
+        #expect(embedded.catalog?.apps.contains { $0.packageName == "com.demo.added" } == true)
         let outdated = try #require(AndroidApp(packageName: notes.packageName, name: notes.name,
                                                isSystem: false, versionCode: "10"))
         do {
@@ -103,11 +111,11 @@ struct AppManagerTests {
         let updated = try await manager.catalog(for: a, refresh: false)
         #expect(!updated.apps.contains { $0.id == notes.id })
         try Data().write(to: dir.appendingPathComponent("changed-user"))
-        model.allowPaste = true
+        model.pasteGrant = requestID
         model.refresh(force: false)
         let end = ContinuousClock.now + .seconds(5)
         while model.loading && ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(model.catalog?.user == 11 && !model.allowPaste)
+        #expect(model.catalog?.user == 11 && model.pasteGrant == nil)
         #expect(!sibling.isCurrent && manager.session(for: b)?.isCurrent == true)
         model.launch(settings)
         #expect(manager.session(for: a, app: settings)?.isCurrent != true)

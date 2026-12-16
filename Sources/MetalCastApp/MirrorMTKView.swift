@@ -45,7 +45,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         addSubview(hudView)
 
         NSLayoutConstraint.activate([
-            hudView.topAnchor.constraint(equalTo: topAnchor, constant: 42),
+            hudView.topAnchor.constraint(equalTo: topAnchor, constant: 44),
             hudView.centerXAnchor.constraint(equalTo: centerXAnchor),
             hudView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
             hudView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12)
@@ -102,8 +102,19 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         window?.acceptsMouseMovedEvents = true
     }
 
-    func showFeedback(_ text: String) {
-        hudView.show(message: text, isActive: false, isTemporaryReleased: false, autoHideDelay: 4)
+    func showFeedback(_ text: String, symbolName: String? = nil) {
+        let inferredSymbol: String = {
+            if let symbolName { return symbolName }
+            if text.contains("截图") { return "camera.fill" }
+            if text.contains("息屏") { return "moon.fill" }
+            if text.contains("点亮") { return "sun.max.fill" }
+            if text.contains("音频") || text.contains("静音") { return "speaker.slash.fill" }
+            if text.contains("剪贴板") || text.contains("粘贴") { return "doc.on.clipboard" }
+            if text.contains("安装") || text.contains("上传") { return "arrow.down.doc.fill" }
+            if text.contains("置顶") { return "pin.fill" }
+            return "info.circle.fill"
+        }()
+        hudView.show(message: text, isActive: false, isTemporaryReleased: false, autoHideDelay: 3.5, symbolName: inferredSymbol)
     }
 
     private func setupDragAndDrop() {
@@ -435,7 +446,6 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
                 do {
                     try await SessionManager.shared.installDroppedAPK(package, on: device, user: installUser)
                     self?.showFeedback("已安装 \(package.lastPathComponent)")
-                    AppManagerWindowCoordinator.shared.refreshCatalog(on: device)
                 } catch {
                     if case ADBError.appUserChanged = error {
                         SessionManager.shared.appUserChanged(on: device)

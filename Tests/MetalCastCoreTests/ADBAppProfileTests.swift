@@ -219,9 +219,15 @@ struct ADBAppProfileTests {
             try await service.launchInstance(copy, on: phone, display: 0, restart: true)
         }
         try await service.launchInstance(copy, on: phone, display: 25, restart: true)
+        let live = try await service.inspectProjection(on: phone, app: copy, display: 25)
+        #expect(live.user == 10 && live.unlocked == true && live.targetVisible == true)
+        let wrongUser = try await service.inspectProjection(on: phone, app: copy, display: 27)
+        #expect(wrongUser.targetVisible == false)
         try await service.changePackage(.uninstall(copy), on: phone, user: 0)
         for file in ["locked", "other"] {
             try Data().write(to: directory.appendingPathComponent(file))
+            let dormant = try await service.inspectProjection(on: phone, app: copy, display: 25)
+            #expect(dormant.unlocked == false && dormant.targetVisible == nil)
             await #expect(throws: ADBError.self) {
                 try await service.changePackage(.uninstall(copy), on: phone, user: 0)
             }

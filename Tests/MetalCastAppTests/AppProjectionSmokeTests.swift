@@ -80,6 +80,8 @@ struct AppProjectionSmokeTests {
                 manager.selectedDevice = device
                 manager.options = MirrorLaunchOptions(selectedResolution: useNativeSize ? 0 : 720,
                                                       selectedFps: 30, selectedBitrate: 4_000_000)
+                manager.appOptions = AppMirrorOptions(selectedResolution: useNativeSize ? 0 : 720,
+                                                      selectedFps: 30, selectedBitrate: 4_000_000)
                 manager.startOrFocus(device: device, projection: AppProjection(app: app))
             }
             let mirrors = try pair.map { try #require(manager.sessions(for: $0).first) }

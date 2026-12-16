@@ -21,6 +21,7 @@ public final class GameKeyMapHUDView: NSVisualEffectView {
     }
 
     private func setupUI() {
+        appearance = NSAppearance(named: .darkAqua)
         material = .hudWindow
         blendingMode = .withinWindow
         state = .active
@@ -28,6 +29,7 @@ public final class GameKeyMapHUDView: NSVisualEffectView {
         layer?.zPosition = 1000 // Ensure always rendered on top of CAMetalLayer
         layer?.cornerRadius = 16
         layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor(srgbRed: 22.0 / 255.0, green: 26.0 / 255.0, blue: 35.0 / 255.0, alpha: 0.88).cgColor
         layer?.borderWidth = 1
         layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
 
@@ -80,16 +82,26 @@ public final class GameKeyMapHUDView: NSVisualEffectView {
         self.isHidden = true
     }
 
-    public func show(message: String, isActive: Bool, isTemporaryReleased: Bool, autoHideDelay: TimeInterval? = nil) {
+    public func show(
+        message: String,
+        isActive: Bool,
+        isTemporaryReleased: Bool,
+        autoHideDelay: TimeInterval? = nil,
+        symbolName: String = "gamecontroller.fill"
+    ) {
         hideTimer?.invalidate()
         hideTimer = nil
 
         self.isHidden = false
         statusLabel.stringValue = message
 
+        if let icon = NSImage(systemSymbolName: symbolName, accessibilityDescription: message) {
+            iconView.image = icon
+        }
+
         if !isActive {
-            indicatorDot.fillColor = .systemGray
-            iconView.contentTintColor = .systemGray
+            indicatorDot.fillColor = NSColor(srgbRed: 107.0 / 255.0, green: 180.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+            iconView.contentTintColor = NSColor(srgbRed: 107.0 / 255.0, green: 180.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
         } else if isTemporaryReleased {
             indicatorDot.fillColor = .systemOrange
             iconView.contentTintColor = .systemOrange

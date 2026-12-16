@@ -36,12 +36,14 @@ public final class DockToolbarView: NSVisualEffectView {
     var onReopenApp: (() -> Void)?
     var onRestartApp: (() -> Void)?
     var onTogglePin: (() -> Void)?
+    var onOpenFiles: (() -> Void)?
     private var pinned = false
     private weak var pinButton: ToolBarButton?
+    private var separatorViews: [NSBox] = []
 
     func setPinned(_ value: Bool) {
         pinned = value
-        pinButton?.activeTone = value ? .green : .none
+        pinButton?.activeTone = value ? .amber : .none
         pinButton?.toolTip = value ? "取消窗口置顶" : "窗口置顶"
     }
     private var moonButton: ToolBarButton?
@@ -95,9 +97,9 @@ public final class DockToolbarView: NSVisualEffectView {
 
     public func setScreenOff(_ isOff: Bool) {
         self.isScreenOff = isOff
-        self.moonButton?.activeTone = isOff ? .amber : .none
+        self.moonButton?.activeTone = isOff ? .accent : .none
         self.moonButton?.image = symbolImage(named: isOff ? "sun.max.fill" : "moon.fill", tooltip: "屏幕电源")
-        self.moonButton?.toolTip = isOff ? "点亮手机物理屏幕" : "熄灭手机物理屏幕 (省电降温，投屏持续)"
+        self.moonButton?.toolTip = isOff ? "点亮手机物理屏幕 (⌘⇧P)" : "熄灭手机物理屏幕 (省电降温 · ⌘⇧P)"
     }
 
     public func toggleScreenPower() {
@@ -163,8 +165,19 @@ public final class DockToolbarView: NSVisualEffectView {
         applyConstraints()
     }
 
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            borderLine?.fillColor = MCTheme.nsDockBorder
+            for sep in separatorViews {
+                sep.fillColor = MCTheme.nsDockSeparator
+            }
+        }
+    }
+
     private func rebuildUI() {
         stackView.subviews.forEach { $0.removeFromSuperview() }
+        separatorViews.removeAll()
         NSLayoutConstraint.deactivate(layoutConstraints)
         layoutConstraints.removeAll()
 
@@ -267,11 +280,11 @@ public final class DockToolbarView: NSVisualEffectView {
         let screenBtn = createButton(
             systemName: isScreenOff ? "sun.max.fill" : "moon.fill",
             fallbackText: "◐",
-            tooltip: isScreenOff ? "点亮手机物理屏幕" : "熄灭手机物理屏幕 (省电降温，投屏持续)"
+            tooltip: isScreenOff ? "点亮手机物理屏幕 (⌘⇧P)" : "熄灭手机物理屏幕 (省电降温 · ⌘⇧P)"
         ) { [weak self] in
             self?.toggleScreenPower()
         }
-        screenBtn.activeTone = isScreenOff ? .amber : .none
+        screenBtn.activeTone = isScreenOff ? .accent : .none
         self.moonButton = screenBtn
 
         let gameBtn = createButton(systemName: "gamecontroller.fill", fallbackText: "⌖", tooltip: "手游键鼠映射模式 (按 ~ 锁定/释放视角)") { [weak self] in
@@ -337,6 +350,12 @@ public final class DockToolbarView: NSVisualEffectView {
             self?.delegate?.toolbarDidClickHide()
         }
 
+        let pinBtn = createButton(systemName: "pin.fill", fallbackText: "钉", tooltip: "窗口置顶") { [weak self] in
+            self?.onTogglePin?()
+        }
+        pinButton = pinBtn
+        setPinned(pinned)
+
         if appDisplay {
             let reopen = createButton(systemName: "rectangle.portrait.and.arrow.right", fallbackText: "↗", tooltip: "重新打开所选应用") { [weak self] in
                 self?.onReopenApp?()
@@ -344,17 +363,17 @@ public final class DockToolbarView: NSVisualEffectView {
             let restart = createButton(systemName: "arrow.clockwise", fallbackText: "↻", tooltip: "重启应用（强制停止后重新启动）") { [weak self] in
                 self?.onRestartApp?()
             }
-            let pin = createButton(systemName: "pin.fill", fallbackText: "钉", tooltip: "窗口置顶") { [weak self] in
-                self?.onTogglePin?()
-            }
-            pinButton = pin
-            setPinned(pinned)
             controlButtons = [backBtn, reopen, restart]
             applyReadOnlyState()
-            let items: [NSView] = [backBtn, restart, reopen, sep1, snapBtn, pin, sep2, posBtn, hideBtn]
+            let items: [NSView] = [backBtn, restart, reopen, sep1, snapBtn, pinBtn, sep2, posBtn, hideBtn]
             items.forEach { stackView.addArrangedSubview($0) }
             return
         }
+
+        let filesBtn = createButton(systemName: "folder.fill", fallbackText: "夹", tooltip: "打开手机文件管理") { [weak self] in
+            self?.onOpenFiles?()
+        }
+
         controlButtons = [
             backBtn, homeBtn, recentsBtn,
             gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, volUpBtn, volDownBtn, powerBtn
@@ -364,7 +383,7 @@ public final class DockToolbarView: NSVisualEffectView {
         let items: [NSView] = [
             backBtn, homeBtn, recentsBtn,
             sep1,
-            gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, snapBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
+            gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, snapBtn, pinBtn, filesBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
             sep2,
             posBtn, hideBtn
         ]
@@ -378,6 +397,7 @@ public final class DockToolbarView: NSVisualEffectView {
         box.fillColor = MCTheme.nsDockSeparator
         box.borderWidth = 0
         box.translatesAutoresizingMaskIntoConstraints = false
+        separatorViews.append(box)
 
         if position == .right {
             box.widthAnchor.constraint(equalToConstant: 22).isActive = true
@@ -426,6 +446,7 @@ private final class FlippedToolbarDocumentView: NSView {
 
 private enum DockActiveTone {
     case none
+    case accent
     case green
     case amber
     case danger
@@ -496,6 +517,11 @@ private final class ToolBarButton: NSButton {
     private func updateVisualAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             switch activeTone {
+            case .accent:
+                contentTintColor = MCTheme.nsDockActiveAccentTint
+                layer?.backgroundColor = MCTheme.nsDockActiveAccentBg.cgColor
+                layer?.borderColor = MCTheme.nsDockActiveAccentBorder.cgColor
+                layer?.borderWidth = 1
             case .green:
                 contentTintColor = MCTheme.nsDockActiveGreenTint
                 layer?.backgroundColor = MCTheme.nsDockActiveGreenBg.cgColor
