@@ -91,8 +91,8 @@ private struct MirrorMenu: View {
             if mirror.autoClickActive {
                 Button("停止连点或录制") { mirror.stopAutoClick() }
             }
-            Button(mirror.phase == .starting ? "取消连接" : "停止投屏") { mirror.stop() }
-                .disabled(mirror.phase == .stopping)
+            Button(mirror.restartPending ? "取消重启" : mirror.phase == .starting ? "取消连接" : "停止投屏") { mirror.stop() }
+                .disabled(!mirror.canStop)
         }
     }
 }

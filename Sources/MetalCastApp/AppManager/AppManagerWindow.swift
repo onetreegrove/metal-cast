@@ -223,6 +223,10 @@ final class AppManagerModel: ObservableObject {
 
     func uninstall(_ app: AndroidApp) {
         guard canChange, let user = catalog?.user, app.canRemove, catalog?.isUnavailable(app) == false else { return }
+        guard catalog?.requiresMuMuManager(app) == false else {
+            configureProfile(for: app)
+            return
+        }
         let target = session.session(for: device, app: app)
         let action = app.space.badge == nil ? "卸载应用" : "删除分身"
         let alert = NSAlert()

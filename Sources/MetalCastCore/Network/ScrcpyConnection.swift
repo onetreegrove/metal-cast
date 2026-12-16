@@ -1,11 +1,44 @@
 import Foundation
 import Network
 
+/// For screens that Android can reassign independently of the video socket.
+/// A delayed verification must not grant another full second of input.
+public final class DisplayInputLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var deadline: ContinuousClock.Instant?
+    private var generation: UInt64 = 0
+
+    public init() {}
+
+    public func confirm(checkedAt: ContinuousClock.Instant) {
+        lock.withLock {
+            let now = ContinuousClock.now
+            if (deadline ?? now) <= now { generation &+= 1 }
+            deadline = checkedAt + .seconds(1)
+        }
+    }
+
+    public func invalidate() {
+        lock.withLock { deadline = nil }
+    }
+
+    func token(at time: ContinuousClock.Instant = .now) -> UInt64? {
+        lock.withLock {
+            guard let deadline, time < deadline else { return nil }
+            return generation
+        }
+    }
+
+    public var isValid: Bool { token() != nil }
+}
+
 public final class ScrcpyConnection: @unchecked Sendable {
     public let port: UInt16
     public let audioEnabled: Bool
     public let controlEnabled: Bool
     public let playbackControl = PlaybackControl()
+    private let inputLease: DisplayInputLease?
+    public var inputAllowed: Bool { controlEnabled && inputLease?.isValid != false }
 
     private var listener: NWListener?
     private var videoConnection: NWConnection?
@@ -35,7 +68,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private var isAudioDisabledByDevice = false
     private var hasDisconnected = false
 
-    public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true) {
+    public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true,
+                inputLease: DisplayInputLease? = nil) {
+        self.inputLease = inputLease
         self.port = port
         self.audioEnabled = audioEnabled
         self.controlEnabled = controlEnabled
@@ -145,6 +180,11 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 connection.stateUpdateHandler = { [weak self, weak connection] state in
                     guard let self, let connection, !self.hasDisconnected else { return }
                     if case .ready = state {
+                        // Native MuMu screens never accept queued macro playback.
+                        if self.inputLease != nil {
+                            self.onControlReady?()
+                            return
+                        }
                         self.playbackControl.connected(write: { [weak self] data, done in
                             connection.send(content: data, completion: .contentProcessed { error in
                                 if error != nil { self?.handleDisconnect() }
@@ -381,10 +421,13 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     /// Sends a control message to the Android device
     public func sendControlMessage(_ message: ControlMessage, completion: (@Sendable (Bool) -> Void)? = nil) {
+        let token = inputLease?.token()
+        guard inputLease == nil || token != nil else { completion?(false); return }
         let data = message.serialize()
         guard !data.isEmpty else { completion?(false); return }
         queue.async { [weak self] in
-            guard let self, !self.hasDisconnected, let control = self.controlConnection else {
+            guard let self, !self.hasDisconnected, let control = self.controlConnection,
+                  self.inputLease?.token() == token else {
                 completion?(false)
                 return
             }

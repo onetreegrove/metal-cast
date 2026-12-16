@@ -58,6 +58,9 @@ public final class SessionManager: ObservableObject {
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
     private(set) var generation: UInt64?
+    // A restart belongs to exactly one outgoing session. Finish it synchronously
+    // with removal from sessions, so Stop All cannot race an untracked Task.
+    private var pendingRestarts: [UUID: AppProjection] = [:]
     private var appLists: [ADBDevice.ID: AndroidAppCatalog] = [:]
     @Published private(set) var packageOperations: Set<ADBDevice.ID> = []
     private var terminating = false
@@ -130,6 +133,25 @@ public final class SessionManager: ObservableObject {
         return sessions.keys.contains { $0.deviceID == device.id } ? .applications : .idle
     }
 
+    func restartMuMu(_ mirror: MirrorSession, display: Int) {
+        guard mirror.isCurrent, display > 0, var projection = mirror.projection,
+              projection.screen == .muMuNative, canChooseApp(on: mirror.device) else { return }
+        projection.restartDisplay = display
+        projection.allowClipboardPaste = false
+        mirror.stop()
+        pendingRestarts[mirror.id] = projection
+        mirror.objectWillChange.send()
+        objectWillChange.send()
+    }
+
+    func hasPendingRestart(_ mirror: MirrorSession) -> Bool { pendingRestarts[mirror.id] != nil }
+
+    func cancelRestart(_ mirror: MirrorSession) {
+        guard pendingRestarts.removeValue(forKey: mirror.id) != nil else { return }
+        mirror.objectWillChange.send()
+        objectWillChange.send()
+    }
+
     func stopSessions(for device: ADBDevice) {
         for mirror in sessions(for: device) { mirror.stop() }
     }
@@ -167,23 +189,80 @@ public final class SessionManager: ObservableObject {
             mode(for: device) != .fullDevice && !preferences.load(for: device).readOnlyMode
     }
 
+    /// Remember verified installations across disconnects. MuMu can keep an
+    /// empty user and later put a different account in the same package slot.
+    private func reconcileMuMu(_ list: AndroidAppCatalog, on device: ADBDevice) -> Set<String> {
+        guard list.profile == .muMu, !list.copiesIncomplete else { return [] }
+        let defaults = preferences.defaults
+        let key = "MetalCast.MuMuInstallations." + device.serial
+        let previous = defaults.data(forKey: key).flatMap {
+            try? JSONDecoder().decode([String: MuMuInstallation].self, from: $0)
+        } ?? [:]
+        var current = list.muMuInstallations
+        var removed = Set<String>()
+        for (id, old) in previous {
+            if let new = current[id] {
+                if new == MuMuInstallation.unknown { current[id] = old }
+                if !new.replaces(old) { continue }
+            }
+            removed.insert(id)
+            defaults.removeObject(forKey: "MetalCast.CopyAlias.\(device.serial).\(id)")
+        }
+        if !removed.isEmpty {
+            let recent = recentAppIDs(for: device).filter { !removed.contains($0) }
+            defaults.set(recent, forKey: "MetalCast.RecentApps." + device.serial)
+        }
+        if current != previous, let data = try? JSONEncoder().encode(current) {
+            defaults.set(data, forKey: key)
+        }
+        return removed
+    }
+
+    private func readCatalog(for device: ADBDevice, generation expected: UInt64?) async throws -> AndroidAppCatalog {
+        let previous = appLists[device.id]
+        for attempt in 0...1 {
+            do {
+                let list = try await appService.appCatalog(on: device, serverPath: MirrorSession.resolveServerPath())
+                if !list.copiesIncomplete || attempt == 1 || (list.profile != .muMu && previous?.profile != .muMu) {
+                    return list
+                }
+            } catch {
+                try Task.checkCancellation()
+                if case ADBError.appUserChanged = error { throw error }
+                guard let previous, previous.profile == .muMu else { throw error }
+                if attempt == 1 {
+                    guard try await appService.activeAppUser(on: device) == previous.user else { throw ADBError.appUserChanged }
+                    return previous.markingCopiesIncomplete()
+                }
+            }
+            try await Task.sleep(for: .milliseconds(350))
+            guard expected == generation && canManageApps(on: device) else { throw ADBError.commandFailed("设备连接已变化") }
+        }
+        throw ADBError.commandFailed("分身列表读取失败")
+    }
+
     /// The window is bound to its device even if another device is selected on the dashboard.
     func catalog(for device: ADBDevice, refresh: Bool) async throws -> AndroidAppCatalog {
         guard canManageApps(on: device) else { throw ADBError.commandFailed("设备已断开或正在切换连接") }
         let originalGeneration = generation
-        if !refresh, let cached = appLists[device.id], try await appService.activeAppUser(on: device) == cached.user,
+        if !refresh, let cached = appLists[device.id], !cached.copiesIncomplete, try await appService.activeAppUser(on: device) == cached.user,
            generation == originalGeneration, canManageApps(on: device), !packageOperations.contains(device.id),
            let current = appLists[device.id], current.user == cached.user { return current }
-        let list = try await appService.appCatalog(on: device, serverPath: MirrorSession.resolveServerPath())
+        let list = try await readCatalog(for: device, generation: originalGeneration)
         try Task.checkCancellation()
         guard originalGeneration == generation, canManageApps(on: device) else {
             throw ADBError.commandFailed("设备连接已变化，请重新打开应用管理")
         }
         let updated = list.showingPausedCopies(from: appLists[device.id])
         appLists[device.id] = updated
+        let removed = reconcileMuMu(updated, on: device)
         for mirror in sessions(for: device) {
             guard let app = mirror.projection?.app else { continue }
-            if app.space.parent != list.user || updated.isUnavailable(app)
+            if case .muMu = app.space, app.space.parent == list.user {
+                if list.copiesIncomplete { continue }
+                if updated.muMuInstallations[app.id] != nil && !removed.contains(app.id) { continue }
+            }
+            if app.space.parent != list.user || updated.isUnavailable(app) || removed.contains(app.id)
                 || (app.space.badge != nil && !updated.apps.contains { $0.space == app.space && $0.id == app.id }) {
                 mirror.stop(failure: "应用所属的 Android 用户或分身状态已变化，请刷新后重新投屏")
             }
@@ -341,6 +420,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func didFinish(_ mirror: MirrorSession, failure: String?) {
+        let restart = pendingRestarts.removeValue(forKey: mirror.id)
         guard sessions[mirror.key] === mirror else { return }
         if focusedID == mirror.id { focusedID = nil }
         sessions.removeValue(forKey: mirror.key)
@@ -352,6 +432,9 @@ public final class SessionManager: ObservableObject {
             failures[mirror.device.id] = (mirror.appTitle.map { "\($0) · " } ?? "") + failure
         }
         updateClipboardOwner()
+        if let restart, failure == nil, mirror.generation == generation, canChooseApp(on: mirror.device) {
+            startOrFocus(device: mirror.device, projection: restart)
+        }
     }
 
     func stopAllAndAwaitCleanup(timeout: TimeInterval = 2) async {

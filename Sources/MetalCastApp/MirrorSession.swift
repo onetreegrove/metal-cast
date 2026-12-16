@@ -145,9 +145,10 @@ final class MirrorSession: ObservableObject, Identifiable {
     private(set) var cleanupTask: Task<Void, Never>?
     private var startupTimeout: Task<Void, Never>?
     private var telemetryTask: Task<Void, Never>?
+    private let displayLease: DisplayInputLease?
     private var displayWatch: Task<Void, Never>?
     private var activeProcess: Process?
-    private var currentSocketName: String?
+    private(set) var currentSocketName: String?
     private var didAttemptPush = false
     private var presentWindow = true
     private var currentDecoder: VTDecoder?
@@ -156,14 +157,19 @@ final class MirrorSession: ObservableObject, Identifiable {
     private(set) var mirrorWindowController: MirrorWindowController?
 
     var isStreaming: Bool { phase == .streaming }
+    var restartPending: Bool { phase == .stopping && owner?.hasPendingRestart(self) == true }
+    var canStop: Bool { phase != .stopping || restartPending }
     var isCurrent: Bool { phase != .stopping && owner?.isBound(self) == true }
-    var canControl: Bool { isStreaming && isCurrent && !options.readOnlyMode && instanceTask == nil }
+    var canControl: Bool {
+        isStreaming && isCurrent && !options.readOnlyMode && instanceTask == nil && displayLease?.isValid != false
+    }
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
          projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager) {
         self.device = device
         self.generation = generation
         self.projection = projection
+        self.displayLease = projection?.screen == .muMuNative ? DisplayInputLease() : nil
         self.options = projection == nil ? options : options.forAppDisplay()
         self.liveOptions = self.options
         self.initiallyMuted = initiallyMuted
@@ -201,19 +207,8 @@ final class MirrorSession: ObservableObject, Identifiable {
             mirrorWindowController?.mtkView.showFeedback("未确认虚拟屏编号，请重新投屏")
             return
         }
-        if restart, var projection, projection.screen == .muMuNative, let owner {
-            // Force-stop can dispose of MuMu's display. Tear down this connection
-            // before relaunching, then resolve the new screen for the same instance.
-            projection.restartDisplay = displayID
-            projection.allowClipboardPaste = false
-            stop()
-            let cleanup = cleanupTask
-            Task { [weak owner, device, generation, projection] in
-                await cleanup?.value
-                guard let owner, owner.generation == generation, owner.canChooseApp(on: device),
-                      owner.session(for: device, app: app) == nil else { return }
-                owner.startOrFocus(device: device, projection: projection)
-            }
+        if restart, projection?.screen == .muMuNative {
+            owner?.restartMuMu(self, display: displayID)
             return
         }
         launchInstance(app, display: displayID, restart: restart)
@@ -223,6 +218,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard instanceTask == nil else { return }
         if isStreaming {
             mirrorWindowController?.mtkView.endManualInput()
+            displayLease?.invalidate()
             mirrorWindowController?.mtkView.isReadOnly = true
             mirrorWindowController?.mtkView.showFeedback(restart ? "正在重启应用…" : "正在打开应用…")
         }
@@ -347,7 +343,8 @@ final class MirrorSession: ObservableObject, Identifiable {
             let connection = ScrcpyConnection(
                 port: 0,
                 audioEnabled: options.isAudioEnabled,
-                controlEnabled: launchControl
+                controlEnabled: launchControl,
+                inputLease: displayLease
             )
             connection.onVideoData = { chunk in
                 telemetryAccumulator.recordVideoBytes(chunk.count)
@@ -602,19 +599,33 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     private func watchMuMuDisplay(_ display: Int, app: AndroidApp, service: ADBManager) {
+        guard let displayLease else { return }
         displayWatch = Task { [weak self, device] in
-            do {
-                while !Task.isCancelled {
-                    try await Task.sleep(for: .seconds(1))
+            var errors = 0
+            while !Task.isCancelled {
+                let started = ContinuousClock.now
+                do {
                     try await service.verifyMuMuDisplay(display, app: app, on: device)
+                    guard !Task.isCancelled, let self, self.isCurrent else { return }
+                    errors = 0
+                    if self.instanceTask == nil {
+                        displayLease.confirm(checkedAt: started)
+                        self.finishStartupIfReady()
+                    }
+                } catch {
+                    guard !Task.isCancelled, let self, self.isCurrent else { return }
+                    displayLease.invalidate()
+                    if case ADBError.appUserChanged = error {
+                        owner?.appUserChanged(on: device)
+                        return
+                    }
+                    errors += 1
+                    if error is MuMuDisplayMismatch || errors >= 3 {
+                        stop(failure: error.localizedDescription)
+                        return
+                    }
                 }
-            } catch {
-                guard !Task.isCancelled, let self, self.isCurrent else { return }
-                if case ADBError.appUserChanged = error {
-                    owner?.appUserChanged(on: device)
-                } else {
-                    stop(failure: error.localizedDescription)
-                }
+                try? await Task.sleep(for: .milliseconds(450))
             }
         }
     }
@@ -627,7 +638,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             launchInstance(app, display: displayID, restart: false)
             return
         }
-        guard receivedFrame, options.readOnlyMode || startup.hasControl else { return }
+        guard receivedFrame, options.readOnlyMode || startup.hasControl, displayLease?.isValid != false else { return }
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .streaming
@@ -673,6 +684,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func stop(failure: String? = nil) {
+        owner?.cancelRestart(self)
         guard phase != .stopping else { return }
         phase = .stopping
         let launch = launchTask
@@ -683,6 +695,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         startupTimeout?.cancel()
         telemetryTask?.cancel()
         displayWatch?.cancel()
+        displayLease?.invalidate()
 
         audioPlayer?.stopAsync()
         audioPlayer = nil

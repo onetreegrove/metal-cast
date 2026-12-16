@@ -528,7 +528,7 @@ public struct DashboardView: View {
                         Spacer()
                         Button("全部停止") { session.stopSessions(for: device) }
                             .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
-                            .disabled(session.selectedSessions.allSatisfy { $0.phase == .stopping })
+                            .disabled(!session.selectedSessions.contains(where: \.canStop))
                     }
                     ForEach(session.selectedSessions) { mirror in
                         Divider()
@@ -560,8 +560,8 @@ public struct DashboardView: View {
                 MCPillBadge(mirror.phase.rawValue, tone: mirror.isStreaming ? .success : .neutral)
                 Button("显示") { mirror.focus() }
                     .buttonStyle(MCButtonStyle(.secondary, compact: true)).disabled(!mirror.isStreaming)
-                Button(mirror.phase == .starting ? "取消" : "停止") { mirror.stop() }
-                    .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true)).disabled(mirror.phase == .stopping)
+                Button(mirror.restartPending ? "取消重启" : mirror.phase == .starting ? "取消" : "停止") { mirror.stop() }
+                    .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true)).disabled(!mirror.canStop)
             }
             .help(mirror.projection?.app.id ?? "")
         }

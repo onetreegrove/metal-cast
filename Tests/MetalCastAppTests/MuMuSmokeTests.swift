@@ -30,6 +30,10 @@ struct MuMuSmokeTests {
         let main = try #require(catalog.apps.first { $0.packageName == name && $0.space == .personal(0) })
         try #require(catalog.profile == .muMu)
         let copy = try #require(catalog.apps.first { $0.packageName == name && $0.space.badge != nil })
+        try #require(catalog.requiresMuMuManager(main) && !catalog.copiesIncomplete)
+        await #expect(throws: ADBError.self) {
+            try await manager.appService.validateRemoval(main, on: device, user: 0)
+        }
         let model = AppManagerModel(device: device, session: manager)
         model.refresh(force: false)
         let deadline = ContinuousClock.now + .seconds(5)
@@ -47,6 +51,37 @@ struct MuMuSmokeTests {
             try #require(stream.canControl, "Startup failed: \(manager.failures)")
             try await Task.sleep(for: .seconds(1))
             return stream
+        }
+        func pid(_ user: Int) async throws -> Int {
+            let ps = try await shell("ps -A -ww -o USER,PID,NAME | grep -F '\(name)'")
+            let matches = ps.split(whereSeparator: \.isNewline).compactMap { line -> Int? in
+                let fields = line.split(whereSeparator: \.isWhitespace)
+                guard fields.count == 3, fields[0].hasPrefix("u\(user)_"), fields[2] == name else { return nil }
+                return Int(fields[1])
+            }
+            try #require(matches.count == 1, "Expected one probe process for user \(user)")
+            return try #require(matches.first)
+        }
+        func hasMapping(_ socket: String) async throws -> Bool {
+            let response = try await ADBProcessRunner.shared.run(args: ["-t", transport, "reverse", "--list"], timeout: 10)
+            try #require(response.exitCode == 0)
+            return response.stdout.split(whereSeparator: \.isWhitespace).contains("localabstract:\(socket)")
+        }
+        func hasServer(_ socket: String) async throws -> Bool {
+            let id = socket.dropFirst("scrcpy_".count)
+            try #require(socket.hasPrefix("scrcpy_") && id.count == 8 && id.allSatisfy(\.isHexDigit))
+            let count = try await shell("ps -A -ww -o ARGS | grep '[c]om.genymobile.scrcpy.Server' | grep -cF 'scid=\(id)'")
+            return try #require(Int(count)) > 0
+        }
+        func assertReleased(_ socket: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(6)
+            repeat {
+                let mapped = try await hasMapping(socket)
+                let running = try await hasServer(socket)
+                if !mapped && !running { return }
+                try await Task.sleep(for: .milliseconds(150))
+            } while ContinuousClock.now < deadline
+            Issue.record("Test socket or server survived shutdown: \(socket)")
         }
         func count(_ user: Int) async throws -> Int {
             let result = try await shell("logcat -d -s CloneProbe:I | grep -F 'UserHandle{\(user)} count=' | tail -1")
@@ -77,6 +112,7 @@ struct MuMuSmokeTests {
             let app = try #require(stream.projection?.app)
             let state = try await shell("dumpsys activity activities | grep -E '^Display #|topResumedActivity='")
             try #require(ADBManager.displayMatch(state, app: app, display: display) == .target)
+            try #require(stream.canControl)
             let before = try await count(app.space.user)
             let original = try luma(stream)
             let input = try #require(stream.mirrorWindowController?.mtkView.inputController)
@@ -90,7 +126,8 @@ struct MuMuSmokeTests {
             #expect(try luma(stream) != original)
         }
         do {
-            if model.useMuMuScreen {
+            let activeCloner = try await shell("dumpsys activity activities | grep 'topResumedActivity=.*com.netease.mumu.cloner/'")
+            if model.useMuMuScreen && activeCloner.isEmpty {
                 let cloner = try #require(catalog.muMuCloner)
                 let management = try await start(cloner)
                 _ = try luma(management)
@@ -100,6 +137,15 @@ struct MuMuSmokeTests {
             let original = try await start(main)
             let clone = try await start(copy)
             try #require(clone.displayID != original.displayID && original.canControl)
+            let mainDisplay = try #require(original.displayID)
+            let oldDisplay = try #require(clone.displayID)
+            let mainSocket = try #require(original.currentSocketName)
+            let oldSocket = try #require(clone.currentSocketName)
+            try #require(try await hasMapping(mainSocket))
+            try #require(try await hasMapping(oldSocket))
+            try #require(try await hasServer(oldSocket))
+            let mainPID = try await pid(0)
+            let oldPID = try await pid(copy.space.user)
             let previous = try await count(copy.space.user)
             try await tap(original)
             #expect(try await count(copy.space.user) == previous)
@@ -107,7 +153,8 @@ struct MuMuSmokeTests {
             try await tap(clone)
             #expect(try await count(0) == current)
             clone.openConfirmedInstance(restart: true)
-            let restartLimit = ContinuousClock.now + .seconds(40)
+            try #require(!clone.canControl)
+            let restartLimit = ContinuousClock.now + .seconds(80)
             while manager.session(for: device, app: copy)?.canControl != true && ContinuousClock.now < restartLimit {
                 if manager.failures[device.id] != nil { break }
                 try await Task.sleep(for: .milliseconds(100))
@@ -115,12 +162,51 @@ struct MuMuSmokeTests {
             let restarted = try #require(manager.session(for: device, app: copy), "Restart failed: \(manager.failures)")
             try #require(restarted.canControl && original.canControl && original.displayID != restarted.displayID)
             try await Task.sleep(for: .seconds(1))
+            let newPID = try await pid(copy.space.user)
+            let newDisplay = try #require(restarted.displayID)
+            let newSocket = try #require(restarted.currentSocketName)
+            try #require(manager.session(for: device, app: main) === original)
+            #expect(try await pid(0) == mainPID)
+            #expect(newPID != oldPID)
+            #expect(original.displayID == mainDisplay && original.currentSocketName == mainSocket)
+            #expect(try await hasMapping(mainSocket))
+            let state = try await shell("dumpsys activity activities | grep -E '^Display #|topResumedActivity='")
+            try #require(ADBManager.displayMatch(state, app: main, display: mainDisplay) == .target)
+            try #require(ADBManager.displayMatch(state, app: copy, display: newDisplay) == .target)
+            if model.useMuMuScreen {
+                try #require(restarted !== clone && !clone.isCurrent && clone.connection == nil && newSocket != oldSocket)
+                try await assertReleased(oldSocket)
+            } else {
+                #expect(restarted === clone && newDisplay == oldDisplay && newSocket == oldSocket)
+            }
+            #expect(try await hasMapping(newSocket))
+            #expect(try await hasServer(newSocket))
+            print("MuMu main PID \(mainPID) display \(mainDisplay), copy PID \(oldPID) -> \(newPID), display \(oldDisplay) -> \(newDisplay)")
             #expect(try await count(copy.space.user) == previous + 1)
             try await tap(restarted)
             #expect(try await count(0) == current)
             restarted.stop()
             await restarted.cleanupTask?.value
+            try await assertReleased(newSocket)
             try await tap(original)
+            if model.useMuMuScreen {
+                let sibling = try await start(copy)
+                let socket = try #require(sibling.currentSocketName)
+                let before = try await pid(copy.space.user)
+                sibling.openConfirmedInstance(restart: true)
+                manager.stopSessions(for: device)
+                await sibling.cleanupTask?.value
+                await original.cleanupTask?.value
+                try await Task.sleep(for: .milliseconds(400))
+                try #require(manager.sessions.isEmpty)
+                #expect(try await pid(copy.space.user) == before)
+                try await assertReleased(socket)
+                print("MuMu Stop All cancelled restart")
+            } else {
+                original.stop()
+                await original.cleanupTask?.value
+            }
+            try await assertReleased(mainSocket)
         } catch {
             await manager.stopAllAndAwaitCleanup(timeout: 10)
             throw error

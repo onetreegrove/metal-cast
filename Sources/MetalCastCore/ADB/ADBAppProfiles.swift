@@ -88,10 +88,8 @@ extension ADBManager {
 
     func profileInventory(_ device: ADBDevice, parent: Int) async throws -> ProfileInventory {
         let users = try await appCommand(device, ["shell", "cmd", "user", "list", "-v"])
-        if parent == 0, await hasMuMuCloner(device) {
-            // MuMu creates ordinary secondary users, even on builds without dpm.
-            let details = try await appCommand(device, ["shell", MuMu.userDetails])
-            return ProfileInventory(work: .muMu, native: MuMu.copies(users: users, details: details))
+        if parent == 0, try await hasMuMuCloner(device) {
+            return ProfileInventory(work: .muMu, native: try await muMuSpaces(device, users: users))
         }
         let owners = try await appCommand(device, ["shell", "dpm", "list-owners"])
         var inventory = try ProfileInventory.parse(users: users, owners: owners, parent: parent)
@@ -140,11 +138,15 @@ extension ADBManager {
         var apps = main.apps
         var warning = main.launchWarning
         var helperVersion: Int?
+        var incomplete = false
+        var installs = [String: MuMuInstallation]()
+        var identities = [String: [Int: MuMuInstallation]]()
         var inventory: ProfileInventory
         do {
             inventory = try await profileInventory(device, parent: main.user)
         } catch {
             try Task.checkCancellation()
+            incomplete = true
             inventory = ProfileInventory(work: .blocked("手机未提供可识别的用户空间信息，暂时无法管理分身。"))
         }
         // MuMu hides its own launcher from some pm list packages builds.
@@ -170,6 +172,15 @@ extension ADBManager {
                 if case .work = space {
                     helperVersion = copies.apps.first(where: \.isHelper)?.versionCode.flatMap(Int.init)
                 }
+                if inventory.work == .muMu {
+                    for copy in copies.apps where !copy.isHelper {
+                        if identities[copy.packageName] == nil {
+                            identities[copy.packageName] = (try? await muMuDataIdentities(copy.packageName, device: device)) ?? [:]
+                            try Task.checkCancellation()
+                        }
+                        installs[copy.id] = identities[copy.packageName]?[space.user] ?? MuMuInstallation()
+                    }
+                }
                 apps += copies.apps.filter { copy in
                     !copy.isHelper && (inventory.work != .muMu ||
                         (copy.canLaunch && main.apps.contains { !$0.isSystem && $0.packageName == copy.packageName }))
@@ -179,6 +190,7 @@ extension ADBManager {
                 if case .work = space {
                     inventory.work = .unavailable(space, "工作资料未解锁或读取受限，请在手机上启用并解锁后刷新。")
                 } else {
+                    if inventory.work == .muMu { incomplete = true }
                     warning = warning ?? "系统分身暂时不可访问，请检查手机设置。"
                 }
             }
@@ -191,13 +203,14 @@ extension ADBManager {
             return groups[app.packageName] ?? []
         }
         return AndroidAppCatalog(user: main.user, apps: apps, launchWarning: warning, profile: inventory.work,
-                                 helperVersion: helperVersion)
+                                 helperVersion: helperVersion, copiesIncomplete: incomplete,
+                                 muMuInstallations: installs)
     }
 
     // pm filters by substring. Require an exact match before every package mutation.
     func isInstalled(_ app: AndroidApp, on device: ADBDevice, in user: Int, matchVersion: Bool) async throws -> Bool {
         if app.isSystem && user == 0 && app.packageName == MuMu.cloner {
-            return await hasMuMuCloner(device)
+            return try await hasMuMuCloner(device)
         }
         let rows = try await packages(on: device, user: user, system: app.isSystem, filter: app.packageName)
         let parsed = AndroidAppCatalog.merge(user: user, thirdParty: rows, system: "", launchers: [])

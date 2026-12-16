@@ -43,6 +43,46 @@ struct ADBMuMuTests {
         #expect(MuMu.externalDisplays(others + "\n" + screen) == [5])
     }
 
+    @Test("A re-created copy can reuse the same inode. Updating the original or restarting keeps the alias")
+    func copyIdentity() throws {
+        let old = """
+            User 10: ceDataInode=7733451 installed=true stopped=false
+          User 0:
+            seq=14, package=com.demo.app
+          User 10:
+            seq=17, package=com.demo.app
+            seq=24, package=com.demo.app.extra
+        """
+        func sample(_ output: String) throws -> MuMuInstallation {
+            try #require(MuMuInstallation.parse(output, package: "com.demo.app")[10])
+        }
+        let original = try sample(old)
+        let new = old.replacingOccurrences(of: "seq=17", with: "seq=19")
+        #expect(try sample(new).replaces(original))
+        #expect(try !sample(old.replacingOccurrences(of: "stopped=false", with: "stopped=true")).replaces(original))
+        #expect(try !sample(new.replacingOccurrences(of: "seq=14", with: "seq=18")).replaces(original))
+        #expect(!MuMuInstallation.unknown.replaces(original))
+    }
+
+    @Test("Late identity checks expire and old control messages cannot outlive their authorization")
+    func inputExpiry() throws {
+        let lease = DisplayInputLease()
+        let connection = ScrcpyConnection(inputLease: lease)
+        #expect(!connection.inputAllowed)
+        lease.confirm(checkedAt: .now - .seconds(2))
+        #expect(!connection.inputAllowed)
+        let now = ContinuousClock.now
+        lease.confirm(checkedAt: now)
+        let active = try #require(lease.token())
+        #expect(connection.inputAllowed)
+        #expect(lease.token(at: now + .seconds(1)) == nil)
+        lease.invalidate()
+        #expect(!connection.inputAllowed)
+        lease.confirm(checkedAt: .now)
+        #expect(lease.token() != active)
+        #expect(ScrcpyConnection().inputAllowed)
+    }
+
     @Test("The server only captures the selected display without managing device power or the clipboard")
     func arguments() {
         let args = ADBManager.buildServerArgs(serial: "DEVICE", appDisplay: true, muMuDisplayID: 17, maxSize: 720,

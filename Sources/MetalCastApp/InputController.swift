@@ -47,7 +47,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
     }
 
     private func send(_ messages: [ControlMessage], source: InputSource, before deadline: Double) -> BatchResult {
-        guard let connection else { return .unavailable }
+        guard let connection, connection.inputAllowed else { return .unavailable }
         if let projection, source != .user || !messages.allSatisfy(projection.permits) { return .unavailable }
         if case .autoClick(let run) = source {
             return connection.playbackControl.submit(messages, run: run, before: deadline)

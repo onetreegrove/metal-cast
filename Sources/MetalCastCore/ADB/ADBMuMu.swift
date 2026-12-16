@@ -1,5 +1,53 @@
 import Foundation
 
+public struct MuMuDisplayMismatch: LocalizedError, Sendable {
+    public var errorDescription: String? { "MuMu 独立屏已关闭或切换应用，已停止该窗口" }
+}
+
+/// MuMu can immediately reuse both a user number and a directory inode.
+/// The package change log is per user. An APK update affects the original
+/// too, while removing and recreating only a copy advances its own sequence.
+public struct MuMuInstallation: Codable, Equatable, Sendable {
+    public static let unknown = Self()
+
+    let inode: UInt64?
+    let sequence: UInt64?
+    let originalSequence: UInt64?
+
+    init(inode: UInt64? = nil, sequence: UInt64? = nil, originalSequence: UInt64? = nil) {
+        self.inode = inode
+        self.sequence = sequence
+        self.originalSequence = originalSequence
+    }
+
+    public func replaces(_ old: Self) -> Bool {
+        if let inode, let previous = old.inode, inode != previous { return true }
+        guard let originalSequence, originalSequence == old.originalSequence,
+              let sequence, let last = old.sequence, sequence > last else { return false }
+        return sequence - last >= 2
+    }
+
+    static func parse(_ output: String, package: String) -> [Int: Self] {
+        var directories = [Int: UInt64]()
+        var sequences = [Int: UInt64]()
+        var current: Int?
+        for line in output.split(whereSeparator: \.isNewline) {
+            if let match = line.firstMatch(of: #/User (\d+): ceDataInode=(\d+) installed=true/#),
+               let id = Int(match.1), let inode = UInt64(match.2), inode > 0 {
+                directories[id] = inode
+            } else if let match = line.wholeMatch(of: #/\s*User (\d+):\s*/#) {
+                current = Int(match.1)
+            } else if let current, line.hasSuffix(", package=" + package),
+                      let match = line.firstMatch(of: #/seq=(\d+),/#) {
+                sequences[current] = UInt64(match.1)
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: Set(directories.keys).union(sequences.keys).map { user in
+            (user, Self(inode: directories[user], sequence: sequences[user], originalSequence: sequences[0]))
+        })
+    }
+}
+
 /// MuMu's native cloner uses named FULL users, not Android clone profiles.
 /// Keep this exception separate from generic profile discovery.
 enum MuMu {
@@ -23,9 +71,45 @@ enum MuMu {
 }
 
 extension ADBManager {
-    func hasMuMuCloner(_ device: ADBDevice) async -> Bool {
-        let path = try? await appCommand(device, ["shell", "pm", "path", "--user", "0", MuMu.cloner])
+    func hasMuMuCloner(_ device: ADBDevice) async throws -> Bool {
+        let path = try await appCommand(device, ["shell", "pm", "path", "--user", "0", MuMu.cloner],
+                                        allowMissingPackage: true)
         return path == MuMu.clonerPath
+    }
+
+    func muMuSpaces(_ device: ADBDevice, users: String) async throws -> [AppSpace] {
+        let details = try await appCommand(device, ["shell", MuMu.userDetails])
+        let spaces = MuMu.copies(users: users, details: details)
+        let rows = users.split(whereSeparator: \.isNewline).filter { $0.contains(": id=") }
+        let count = users.split(whereSeparator: \.isNewline).first.flatMap {
+            $0.contains("users:") ? Int($0.prefix(while: \.isNumber)) : nil
+        }
+        guard rows.contains(where: { $0.contains(": id=0, ") }),
+              count == nil || count == rows.count,
+              rows.filter({ $0.contains(", name=nemu_multi_user_") }).count == spaces.count,
+              details.components(separatedBy: ":nemu_multi_user_").count - 1 == spaces.count else {
+            throw ADBError.commandFailed("MuMu 分身空间信息不完整，请刷新列表")
+        }
+        return spaces
+    }
+
+    /// Recheck actual installs immediately before removal. A newly created
+    /// copy may be stopped, disabled, or absent from the cached launcher list.
+    func validateMuMuOriginalRemoval(_ app: AndroidApp, on device: ADBDevice) async throws {
+        guard try await hasMuMuCloner(device) else { return }
+        let users = try await appCommand(device, ["shell", "cmd", "user", "list", "-v"])
+        for space in try await muMuSpaces(device, users: users) {
+            if try await isInstalled(app, on: device, in: space.user, matchVersion: false) {
+                throw ADBError.commandFailed("此应用仍有 MuMu 分身，请先在 MuMu 分身管理中处理副本。")
+            }
+        }
+    }
+
+    func muMuDataIdentities(_ package: String, device: ADBDevice) async throws -> [Int: MuMuInstallation] {
+        let pattern = package.replacingOccurrences(of: ".", with: "[.]")
+        let output = try await appCommand(device, ["shell",
+            "dumpsys package \(package) | grep -E '^ +User [0-9]+:( ceDataInode=|$)|seq=[0-9]+, package=\(pattern)$'"])
+        return MuMuInstallation.parse(output, package: package)
     }
 
     // Only called for an explicit launch, after matching both installs and the launcher.
@@ -77,16 +161,25 @@ extension ADBManager {
     private func muMuDisplayState(_ device: ADBDevice) async throws -> String {
         let displays = "dumpsys display | grep 'mBaseDisplayInfo=DisplayInfo.*type EXTERNAL.*mumuscreen'"
         let state = try await appCommand(device, ["shell", "am get-current-user; \(displays); \(Self.activitySummary)"], timeout: 6)
-        guard state.split(whereSeparator: \.isNewline).first == "0" else { throw ADBError.appUserChanged }
+        guard let first = state.split(whereSeparator: \.isNewline).first, let current = Int(first), current >= 0 else {
+            throw ADBError.commandFailed("无法确认 MuMu 当前用户")
+        }
+        guard current == 0 else { throw ADBError.appUserChanged }
         return state
     }
 
     /// Never select an arbitrary or default display, even when a launch reports success.
-    private func findMuMuDisplay(_ app: AndroidApp, on device: ADBDevice) async throws -> Int? {
+    private func findMuMuDisplay(_ app: AndroidApp, on device: ADBDevice,
+                                 beforeLaunch: Bool = false) async throws -> Int? {
         let state = try await muMuDisplayState(device)
         let displays = MuMu.externalDisplays(state)
-        guard !displays.isEmpty else {
-            throw ADBError.commandFailed("MuMu 未提供独立屏，请开启后台保活或取消勾选「使用 MuMu 独立屏」")
+        // The first application can allocate the first screen. A restart can
+        // also briefly leave the device with no external displays.
+        if beforeLaunch && displays.isEmpty {
+            let features = try await appCommand(device, ["shell", "pm", "list", "features"])
+            guard features.split(whereSeparator: \.isNewline).contains("feature:android.software.activities_on_secondary_displays") else {
+                throw ADBError.commandFailed("MuMu 未声明独立屏支持，请改用虚拟屏")
+            }
         }
         var found: Int?
         for display in displays {
@@ -99,11 +192,11 @@ extension ADBManager {
     }
 
     public func openMuMuDisplay(_ app: AndroidApp, on device: ADBDevice, restartDisplay: Int?) async throws -> Int {
-        guard app.space.parent == 0, await hasMuMuCloner(device) else {
+        guard app.space.parent == 0, try await hasMuMuCloner(device) else {
             throw ADBError.commandFailed("无法确认 MuMu 设备，请刷新应用列表")
         }
         let launcher = try await prepareLauncher(app, on: device)
-        let running = try await findMuMuDisplay(app, on: device)
+        let running = try await findMuMuDisplay(app, on: device, beforeLaunch: true)
         if let restartDisplay {
             guard running == restartDisplay else { throw ADBError.commandFailed("MuMu 应用窗口已变化，已取消重启") }
         } else if let running {
@@ -124,7 +217,7 @@ extension ADBManager {
         let state = try await muMuDisplayState(device)
         guard MuMu.externalDisplays(state).contains(display),
               try await matchesInstance(state, app: app, display: display, device: device) else {
-            throw ADBError.commandFailed("MuMu 独立屏已关闭或切换应用，已停止该窗口")
+            throw MuMuDisplayMismatch()
         }
     }
 }

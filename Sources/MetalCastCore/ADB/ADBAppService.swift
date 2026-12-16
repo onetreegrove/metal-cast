@@ -15,8 +15,14 @@ public struct AndroidAppCatalog: Sendable {
     public let launchWarning: String?
     public let profile: MetalCastProfile
     public let helperVersion: Int?
+    public let copiesIncomplete: Bool
+    /// Keyed by user and package, including installed copies with no launcher.
+    public let muMuInstallations: [String: MuMuInstallation]
 
-    init(user: Int, apps: [AndroidApp], launchWarning: String?, profile: MetalCastProfile, helperVersion: Int? = nil) {
+    init(user: Int, apps: [AndroidApp], launchWarning: String?, profile: MetalCastProfile, helperVersion: Int? = nil,
+         copiesIncomplete: Bool = false, muMuInstallations: [String: MuMuInstallation] = [:]) {
+        self.copiesIncomplete = copiesIncomplete
+        self.muMuInstallations = muMuInstallations
         self.user = user
         self.apps = apps
         self.launchWarning = launchWarning
@@ -30,11 +36,25 @@ public struct AndroidAppCatalog: Sendable {
     }
 
     public func isUnavailable(_ app: AndroidApp) -> Bool {
+        if case .muMu = app.space { return copiesIncomplete }
         if case .unavailable(let space, _) = profile { return app.space == space }
         return false
     }
 
+    public func requiresMuMuManager(_ app: AndroidApp) -> Bool {
+        guard profile == .muMu, app.space == .personal(0), app.canRemove else { return false }
+        return copiesIncomplete || muMuInstallations.keys.contains { $0.hasSuffix(":" + app.packageName) }
+    }
+
+    public func markingCopiesIncomplete() -> Self {
+        Self(user: user, apps: apps, launchWarning: "分身列表读取不完整，已保留上次结果，请稍后刷新。",
+             profile: profile, copiesIncomplete: true, muMuInstallations: muMuInstallations)
+    }
+
     public func showingPausedCopies(from previous: Self?) -> Self {
+        if copiesIncomplete, let previous, previous.user == user, previous.profile == .muMu {
+            return previous.markingCopiesIncomplete()
+        }
         guard case .unavailable(let space, _) = profile, let previous, previous.user == user else { return self }
         let paused = previous.apps.filter { $0.space == space }
         return Self(user: user, apps: apps + paused, launchWarning: launchWarning, profile: profile)
@@ -74,7 +94,7 @@ public struct AndroidAppCatalog: Sendable {
 
 extension ADBManager {
     func appCommand(_ device: ADBDevice, _ args: [String], timeout: TimeInterval = 15,
-                    expectSuccess: Bool = false) async throws -> String {
+                    expectSuccess: Bool = false, allowMissingPackage: Bool = false) async throws -> String {
         guard let id = device.transportId, !id.isEmpty else {
             throw ADBError.commandFailed("缺少设备连接编号，请重新连接设备")
         }
@@ -95,6 +115,7 @@ extension ADBManager {
                 ? "APK 签名不匹配，请使用同一签名的安装包。请保留工作资料。" : String(errorLine.prefix(500))
             throw ADBError.commandFailed(detail)
         }
+        if allowMissingPackage && result.exitCode == 1 && reason.isEmpty { return "" }
         guard result.exitCode == 0, !expectSuccess || output.split(whereSeparator: \.isNewline).contains("Success") else {
             throw ADBError.commandFailed(reason.isEmpty ? "设备未确认操作成功，请刷新列表" : String(reason.prefix(500)))
         }
@@ -179,6 +200,9 @@ extension ADBManager {
             throw ADBError.commandFailed("目标设备、应用或用户不可移除")
         }
         try await validateSpace(app.space, device: device)
+        if user == 0 && app.space == .personal(0) {
+            try await validateMuMuOriginalRemoval(app, on: device)
+        }
         guard try await isInstalled(app, on: device, in: app.space.user, matchVersion: true) else {
             throw ADBError.commandFailed("应用已变更或不可卸载，请刷新列表")
         }
@@ -197,7 +221,7 @@ extension ADBManager {
         let args: [String]
         switch change {
         case .openMuMuCloner:
-            guard user == 0, await hasMuMuCloner(device) else {
+            guard user == 0, try await hasMuMuCloner(device) else {
                 throw ADBError.commandFailed("无法确认 MuMu 的系统分身工具，请刷新应用列表")
             }
             try await verifyAppUser(device, expected: user)

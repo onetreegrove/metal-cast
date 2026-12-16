@@ -292,10 +292,10 @@ private struct AppManagerRow: View {
                 Button("显示") { mirror.focus() }.disabled(phase != .streaming)
                     .buttonStyle(MCButtonStyle(.secondary, compact: true)).fixedSize()
                 Button { mirror.stop() } label: { Image(systemName: "stop.fill") }
-                    .buttonStyle(MCButtonStyle(.ghost, iconOnly: true)).disabled(phase == .stopping)
-                    .help("停止此应用投屏")
+                    .buttonStyle(MCButtonStyle(.ghost, iconOnly: true)).disabled(!mirror.canStop)
+                    .help(mirror.restartPending ? "取消重启" : "停止此应用投屏")
             } else if unavailable {
-                Text("工作资料不可用").font(.callout).foregroundStyle(MCTheme.warning)
+                Text(model.catalog?.copiesIncomplete == true ? "等待读取分身" : "工作资料不可用").font(.callout).foregroundStyle(MCTheme.warning)
             } else {
                 Button("投屏") { model.launch(app) }
                     .buttonStyle(MCButtonStyle(.secondary, compact: true)).fixedSize()
@@ -318,7 +318,7 @@ private struct AppManagerRow: View {
             Button("显示窗口") { mirror.focus() }.disabled(!mirror.isStreaming)
             Button("重启应用…") { mirror.openProjectedApp(restart: true) }
                 .disabled(!mirror.canControl || model.busy)
-            Button("停止投屏") { mirror.stop() }.disabled(mirror.phase == .stopping)
+            Button(mirror.restartPending ? "取消重启" : "停止投屏") { mirror.stop() }.disabled(!mirror.canStop)
         } else if app.canLaunch && !unavailable {
             Button("开始投屏") { model.launch(app) }.disabled(!canStart)
         }
@@ -334,7 +334,9 @@ private struct AppManagerRow: View {
             NSPasteboard.general.setString(app.packageName, forType: .string)
         }
         Divider()
-        if app.canRemove {
+        if model.catalog?.requiresMuMuManager(app) == true {
+            Button("请先在 MuMu 中管理分身…") { model.configureProfile(for: app) }.disabled(!model.canChange)
+        } else if app.canRemove {
             Button(app.space.badge == nil ? "卸载应用…" : "删除分身…", role: .destructive) { model.uninstall(app) }
                 .disabled(!model.canChange || unavailable)
         } else if case .muMu = app.space {
