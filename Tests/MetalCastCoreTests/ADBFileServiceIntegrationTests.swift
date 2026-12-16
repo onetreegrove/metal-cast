@@ -29,6 +29,53 @@ struct ADBFileServiceIntegrationTests {
         return d
     }
 
+    @Test("Name edits use the bound transport, verify rename identity and surface destination collisions")
+    func fileNameEdits() async throws {
+        let server = try await MockADBTCPServer { conn in
+            Task {
+                defer { conn.close() }
+                guard try await conn.readHostRequest() == "host:transport-id:7" else { return }
+                try await conn.send(Data("OKAY".utf8))
+                let command = try await conn.readHostRequest()
+                try await conn.send(Data("OKAY".utf8))
+                if command == "sync:" {
+                    let tag = String(decoding: try await conn.readExact(4), as: UTF8.self)
+                    let length = Int((try await conn.readExact(4)).readUInt32LE(at: 0))
+                    let path = try await conn.readExact(length)
+                    guard tag == "LST2", path == Data("/storage/emulated/0/before".utf8) else { return }
+                    try await conn.send(Self.makeStatV2(size: 10))
+                } else {
+                    guard command.contains("mkdir --") || command.contains("mv -nT --") else { return }
+                    var exit = Data([3])
+                    exit.appendUInt32LE(1)
+                    exit.append(command.contains("exists") ? 21 : 0)
+                    try await conn.send(exit)
+                }
+            }
+        }
+        defer { server.stop() }
+        let endpoint = try ADBServerEndpoint(port: server.port)
+        let service = ADBFileService(endpoint: endpoint)
+        let id = ADBFileSessionID(endpoint: endpoint, serverGeneration: 1, transportId: "7", serial: "demo")
+        let caps = ADBDeviceCapabilities(hasShellV2: true, hasStatV2: true, hasLsV2: true, commitMode: .mvNoClobberNoTarget)
+        await service.registerSessionForTesting(sessionId: id, physicalRoot: "/storage/emulated/0", capabilities: caps)
+        func source(ino: UInt64) -> ADBRemoteEntry {
+            ADBRemoteEntry(rawNameBytes: Data("before".utf8), displayName: "before", isLosslessUTF8: true,
+                           kind: .regular, size: 10, isSizeReliable: true, mtime: nil, ino: ino)
+        }
+        try await service.changeName(sessionId: id, directory: [], source: nil, name: "新建文件夹")
+        do {
+            try await service.changeName(sessionId: id, directory: [], source: source(ino: 99), name: "after")
+            Issue.record("Renamed a different file")
+        } catch ADBFileError.targetChanged {}
+        do {
+            try await service.changeName(sessionId: id, directory: [], source: source(ino: 100), name: "exists")
+            Issue.record("Accepted a conflicting name")
+        } catch ADBFileError.invalidFileName {}
+        try await service.changeName(sessionId: id, directory: [], source: source(ino: 100), name: "after")
+        #expect(await !service.hasActiveWork())
+    }
+
     @Test("v1 metadata download ignores >4GiB size wrap and succeeds without mismatch error")
     func v1DownloadDoesNotTriggerSizeMismatch() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -421,6 +468,14 @@ struct ADBFileServiceIntegrationTests {
             try await service.verifyPendingDelete(taskId: taskId, sessionId: other)
         }
         #expect(await service.taskSnapshot(id: taskId)?.state == .pendingConfirmation)
+        let renewed = ADBFileSessionID(endpoint: endpoint, serverGeneration: 2, transportId: "42", serial: sessionId.serial)
+        let historyCaps = ADBDeviceCapabilities(features: ["shell_v2"])
+        for device in [other, renewed] {
+            await service.registerSessionForTesting(sessionId: device, physicalRoot: "/storage/emulated/0", capabilities: historyCaps)
+        }
+        #expect(await service.taskHistory(for: other).isEmpty)
+        let recovered = await service.taskHistory(for: renewed)
+        #expect(recovered.map(\.id) == [taskId] && recovered.first?.state == .pendingConfirmation)
         let verified = try await service.verifyPendingDelete(taskId: taskId, sessionId: sessionId)
         #expect(verified[3].status == .notFound)
         #expect(verified[4].status == .notExecuted)

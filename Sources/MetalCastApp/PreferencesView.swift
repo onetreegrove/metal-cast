@@ -81,11 +81,42 @@ public struct PreferencesView: View {
                 .foregroundColor(MCTheme.textPrimary)
             MCPillBadge("仅作用于本机全局 · ⌘,", tone: .neutral)
             Spacer()
-            MCAppearanceSwitcher()
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
         .background(MCTheme.cardSubtle)
+    }
+
+    private var appearancePicker: some View {
+        HStack(spacing: 2) {
+            ForEach(AppAppearanceMode.allCases) { item in
+                let active = appearance.mode == item
+                Button(action: { appearance.mode = item }) {
+                    Text(item.title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(active ? MCTheme.textPrimary : MCTheme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(active ? MCTheme.cardSurface : Color.clear)
+                        )
+                        .shadow(color: active ? Color.black.opacity(0.08) : Color.clear, radius: 1.5, y: 0.5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("切换至\(item.title)")
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(MCTheme.controlWell)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+        )
     }
 
     private var generalTab: some View {
@@ -101,7 +132,7 @@ public struct PreferencesView: View {
                             .foregroundColor(MCTheme.textSecondary)
                     }
                     Spacer()
-                    MCAppearanceSwitcher(includeSystem: true)
+                    appearancePicker
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13)

@@ -1,9 +1,7 @@
 import MetalCastCore
 import SwiftUI
 
-/// Exact implementation of `Connect.dc.html` (10 添加与管理设备):
-/// Left: 4-tab Wireless Connection workbench (附近广播 / IP 手动连接 / 6 位无线配对 / USB 切无线)
-/// Right: Device Identity & Capabilities Inspector card
+/// Wireless connection controls and device details.
 struct DeviceConnectAndInfoSheet: View {
     enum Tab: Int, CaseIterable, Hashable {
         case nearby = 0
@@ -66,7 +64,6 @@ struct DeviceConnectAndInfoSheet: View {
                         showDot: session.isScanningWireless
                     )
                     Spacer()
-                    MCAppearanceSwitcher()
                     Button { dismiss() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11.5, weight: .semibold))

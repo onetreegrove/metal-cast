@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import MetalCastCore
 import Testing
 @testable import MetalCastApp
@@ -28,7 +28,19 @@ struct MuMuLifecycleTests {
           "-t 9 shell am get-current-user") echo 0 ;;
           "-t 9 shell getprop ro.build.version.sdk") echo 32 ;;
           "-t 9 shell pm list features") echo feature:android.software.activities_on_secondary_displays ;;
+          "-t 9 shell CLASSPATH="*"video_codec="*)
+            case "$*" in
+              *"new_display="*) echo '[server] INFO: New display: 720x1280/300 (id=12)'; end=closed10 ;;
+              *) end=closed0 ;;
+            esac
+            while [ ! -f "$end" ] && [ ! -f finish ]; do sleep 0.05; done ;;
           "-t 9 shell CLASSPATH="*) echo 'List of apps:' ;;
+          "-t 9 reverse "*) exit 0 ;;
+          "-t 9 shell am get-started-user-state 10") echo RUNNING_UNLOCKED ;;
+          "-t 9 shell am start --user 10 --display 12 "*) echo 'Starting: Intent' ;;
+          "-t 9 shell dumpsys activity activities"*)
+            echo 'Display #12 (activities from top to bottom):'
+            echo '  topResumedActivity=ActivityRecord{abc u10 com.demo.client/.Main t9}' ;;
           "-t 9 push "*|"-t 9 shell rm "*) exit 0 ;;
           "-t 9 shell cmd user list -v")
             echo '2 users:'
@@ -62,7 +74,8 @@ struct MuMuLifecycleTests {
             echo "Display #$id (activities from top to bottom):"
             if [ -f changed ]; then user=10; else user=0; fi
             echo "  topResumedActivity=ActivityRecord{abc u$user com.demo.client/.Main t8}" ;;
-          "-t 9 shell am force-stop --user 0 com.demo.client") touch transition ;;
+          "-t 9 shell am force-stop --user 0 com.demo.client") echo "$*" >> stopped; touch transition closed0 ;;
+          "-t 9 shell am force-stop --user 10 com.demo.client") echo "$*" >> stopped; touch closed10 ;;
           "-t 9 shell am start --user 0 -a "*) touch opened; echo 'Starting: Intent' ;;
           *) exit 1 ;;
         esac
@@ -72,8 +85,164 @@ struct MuMuLifecycleTests {
         let adb = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
         let session = SessionManager(defaults: defaults, appService: adb) { _ in }
         session.applyDeviceList([phone], generation: 1)
-        try await run(session, dir, defaults)
+        do {
+            try await run(session, dir, defaults)
+        } catch {
+            try? Data().write(to: dir.appendingPathComponent("finish"))
+            await session.stopAllAndAwaitCleanup()
+            throw error
+        }
+        try Data().write(to: dir.appendingPathComponent("finish"))
         await session.stopAllAndAwaitCleanup()
+    }
+
+    private func simulateStream(_ manager: SessionManager, app: AndroidApp,
+                                screen: AppProjection.Screen) async throws -> MirrorSession {
+        _ = NSApplication.shared
+        manager.startOrFocus(device: phone, projection: AppProjection(app: app, screen: screen))
+        let mirror = try #require(manager.session(for: phone, app: app))
+        await mirror.launch(presentWindow: false, powerOn: false)
+        let connection = try #require(mirror.connection, "\(manager.failures)")
+        connection.onDeviceName?("Mock", "h264", 720, 1280)
+        connection.onControlReady?()
+        mirror.receiveFirstFrame()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !mirror.isStreaming && mirror.isCurrent && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(mirror.isStreaming, "\(mirror.statusMessage) \(manager.failures)")
+        return mirror
+    }
+
+    @Test("An explicit close targets only the virtual copy. The original survives until its own window closes",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func closeCopyAndOriginal() async throws {
+        try await withDevice { manager, dir, _ in
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let original = try await simulateStream(manager, app: main, screen: .muMuNative)
+            let clone = try await simulateStream(manager, app: copy, screen: .muMuVirtual)
+            manager.appOptions.closePolicy = .ask
+            manager.requestAppWindowStop(on: phone, single: clone) { request in
+                #expect(!request.batch && request.policy == .ask)
+                return .cancel
+            }
+            #expect(clone.isCurrent && original.isCurrent)
+            manager.appOptions.closePolicy = .mirrorOnly
+            manager.requestAppWindowStop(on: phone, single: clone, confirmAppClose: true) { request in
+                #expect(request.confirmAppClose)
+                return .stopApp
+            }
+            await clone.cleanupTask?.value
+            #expect(manager.failures.isEmpty && original.isCurrent && clone.connection == nil)
+            let log = dir.appendingPathComponent("stopped")
+            let first = try String(contentsOf: log, encoding: .utf8)
+            #expect(first == "-t 9 shell am force-stop --user 10 com.demo.client\n")
+            manager.appOptions.closePolicy = .stopApp
+            let controller = try #require(original.mirrorWindowController)
+            controller.window?.performClose(nil)
+            await original.cleanupTask?.value
+            let both = try String(contentsOf: log, encoding: .utf8)
+            #expect(both == first + "-t 9 shell am force-stop --user 0 com.demo.client\n")
+            #expect(manager.sessions.isEmpty && manager.failures.isEmpty)
+        }
+    }
+
+    @Test("Stop All confirms once and targets the two running users even if another device is selected",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func closeBatch() async throws {
+        try await withDevice { manager, dir, _ in
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let original = try await simulateStream(manager, app: main, screen: .muMuNative)
+            let clone = try await simulateStream(manager, app: copy, screen: .muMuVirtual)
+            manager.appOptions.closePolicy = .stopApp
+            let peer = ADBDevice(serial: "other", state: .device, transportId: "10")
+            manager.applyDeviceList([phone, peer], generation: 1)
+            manager.selectedDevice = peer
+            #expect(manager.appOptions.closePolicy == .mirrorOnly)
+            var prompts = 0
+            manager.requestAppWindowStop(on: phone) { request in
+                prompts += 1
+                #expect(request.batch && request.policy == .stopApp && request.windows.count == 2)
+                return .stopApp
+            }
+            await original.cleanupTask?.value
+            await clone.cleanupTask?.value
+            #expect(prompts == 1 && manager.sessions.isEmpty && manager.failures.isEmpty)
+            let log = try String(contentsOf: dir.appendingPathComponent("stopped"), encoding: .utf8)
+            #expect(log.split(separator: "\n").sorted() == ["-t 9 shell am force-stop --user 0 com.demo.client",
+                                                           "-t 9 shell am force-stop --user 10 com.demo.client"])
+        }
+    }
+
+    @Test("A selection to stop mirroring only, a mode switch and shutdown all leave the app running",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"),
+          arguments: ["ask", "switch", "quit", "disconnect", "mirrorOnly", "override"])
+    func preserveApp(reason: String) async throws {
+        try await withDevice { manager, dir, _ in
+            let window = try await simulateStream(manager, app: main, screen: .muMuNative)
+            manager.appOptions.closePolicy = .stopApp
+            switch reason {
+            case "ask":
+                manager.appOptions.closePolicy = .ask
+                manager.requestAppWindowStop(on: phone, single: window) { _ in .mirrorOnly }
+            case "switch":
+                manager.switchDeviceToFullScreen(phone)
+            case "quit":
+                await manager.stopAllAndAwaitCleanup(timeout: 0)
+            case "disconnect":
+                manager.applyDeviceList([], generation: 2)
+            case "override":
+                window.stop()
+            default:
+                manager.appOptions.closePolicy = .mirrorOnly
+                window.requestUserStop()
+            }
+            #expect(!window.isClosingApp && !window.isCurrent)
+            try Data().write(to: dir.appendingPathComponent("finish"))
+            await window.cleanupTask?.value
+            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
+    }
+
+    @Test("A failed identity check still releases the stream and reports the skipped close",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func failedAppClose() async throws {
+        try await withDevice { manager, dir, _ in
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let window = try await simulateStream(manager, app: copy, screen: .muMuVirtual)
+            manager.appOptions.closePolicy = .stopApp
+            try Data().write(to: dir.appendingPathComponent("replaced"))
+            window.requestUserStop()
+            try Data().write(to: dir.appendingPathComponent("finish"))
+            await window.cleanupTask?.value
+            #expect(manager.sessions.isEmpty && window.connection == nil)
+            #expect(manager.failures[phone.id]?.contains("无法确认原来的 MuMu 分身") == true)
+            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
+    }
+
+    @Test("Replaced MuMu copies and reassigned displays are never force-stopped")
+    func protectReassignedInstances() async throws {
+        try await withDevice { manager, dir, _ in
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let identity = try #require(list.muMuInstallations[copy.id])
+            try Data().write(to: dir.appendingPathComponent("replaced"))
+            await #expect(throws: ADBError.self) {
+                try await manager.appService.stopProjectedInstance(copy, on: phone, display: 12,
+                                                                  muMuNative: false, installation: identity)
+            }
+            try Data().write(to: dir.appendingPathComponent("opened"))
+            try Data().write(to: dir.appendingPathComponent("changed"))
+            await #expect(throws: MuMuDisplayMismatch.self) {
+                try await manager.appService.stopProjectedInstance(main, on: phone, display: 11,
+                                                                  muMuNative: true, installation: nil)
+            }
+            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
     }
 
     @Test("Stop All cancels a pending restart while its peer remains on the same device")

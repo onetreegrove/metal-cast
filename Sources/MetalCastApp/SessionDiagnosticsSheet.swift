@@ -209,6 +209,12 @@ struct SessionDiagnosticsSheet: View {
                     )
                 }
 
+                if let notice = mirror.codecNotice {
+                    Label(notice, systemImage: "info.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MCTheme.accent)
+                }
+
                 MCCard(padding: 0) {
                     VStack(spacing: 0) {
                         ForEach(Array(stages.enumerated()), id: \.element.id) { index, stage in

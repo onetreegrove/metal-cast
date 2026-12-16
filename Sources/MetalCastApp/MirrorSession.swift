@@ -131,7 +131,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     var title: String { (appTitle.map { $0 + " · " } ?? "") + device.mirrorTitle }
     let generation: UInt64?
-    let options: MirrorLaunchOptions
+    private(set) var options: MirrorLaunchOptions
     let initiallyMuted: Bool
     private weak var owner: SessionManager?
     private var liveOptions: MirrorLaunchOptions
@@ -158,7 +158,10 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var displayLog = VirtualDisplayLog()
     private(set) var displayID: Int?
     private var instanceTask: Task<Void, Never>?
-    private var encodingFailure: String?
+    private var startupLog = ServerStartupLog()
+    let retryReason: VideoEncoderFailure?
+    private(set) var codecNotice: String?
+    private let adb: ADBManager
     private var audioStatus = "关闭"
     private var launchTask: Task<Void, Never>?
     private(set) var cleanupTask: Task<Void, Never>?
@@ -166,6 +169,9 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var telemetryTask: Task<Void, Never>?
     private let displayLease: DisplayInputLease?
     private var displayWatch: Task<Void, Never>?
+    private let installationAtLaunch: MuMuInstallation?
+    private var appStopTask: Task<Void, Error>?
+    var isClosingApp: Bool { appStopTask != nil }
     private var activeProcess: Process?
     private(set) var currentSocketName: String?
     private var didAttemptPush = false
@@ -200,13 +206,18 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
-         projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager) {
+         projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager,
+         retryReason: VideoEncoderFailure? = nil) {
+        self.adb = owner.appService
+        self.installationAtLaunch = projection.flatMap { owner.cachedCatalog(for: device)?.muMuInstallations[$0.app.id] }
+        self.retryReason = retryReason
         self.device = device
         self.generation = generation
         self.projection = projection
         self.displayLease = projection?.screen == .muMuNative ? DisplayInputLease() : nil
         self.options = projection == nil ? options : options.forAppDisplay()
         self.liveOptions = self.options
+        self.liveTelemetry = LiveStreamTelemetry(codecName: VideoEncoders.name(self.options.selectedCodec))
         self.initiallyMuted = initiallyMuted
         self.isAudioMuted = initiallyMuted
         self.playbackVolume = options.audioVolume
@@ -373,13 +384,69 @@ final class MirrorSession: ObservableObject, Identifiable {
         mirrorWindowController?.toolbarDidToggleAutoClicker()
     }
 
+    /// Resolve the codec before constructing the parser, decoder or scrcpy arguments.
+    /// Preferences and one-shot video dimensions remain untouched.
+    func prepareVideoCodec() async -> Bool {
+        guard isCurrent, let owner else { return false }
+        if let retryReason {
+            codecNotice = retryReason.fallbackNotice
+        } else {
+            statusMessage = "正在检测设备视频编码器…"
+            let encoders = await owner.detectVideoEncoders(for: device)
+            guard isCurrent, !Task.isCancelled else { return false }
+            if let encoders {
+                guard let resolved = encoders.resolved(options.selectedCodec) else {
+                    stop(failure: VideoEncoders.noCompatibleCodec)
+                    return false
+                }
+                codecNotice = encoders.notice(for: options.selectedCodec)
+                options.selectedCodec = resolved
+            }
+        }
+        liveOptions.selectedCodec = options.selectedCodec
+        liveTelemetry = LiveStreamTelemetry(codecName: VideoEncoders.name(options.selectedCodec))
+        statusMessage = codecNotice ?? "正在初始化投屏服务…"
+        return true
+    }
+
+    func receiveServerLog(_ fragment: String) {
+        guard isCurrent else { return }
+        if !hasReceivedFirstFrame || (projection != nil && !appLaunchSent) {
+            startupLog.append(fragment)
+        }
+        if let app = projection?.app, !appLaunchSent, startupLog.appLaunchFailed {
+            stop(failure: "无法在虚拟屏启动「\(app.name)」，请刷新应用列表后重试")
+            return
+        }
+        if projection != nil, displayID == nil, let id = displayLog.feed(fragment) {
+            displayID = id
+            finishStartupIfReady()
+        }
+    }
+
+    func receiveFirstFrame() {
+        guard isCurrent, !hasReceivedFirstFrame else { return }
+        hasReceivedFirstFrame = true
+        // Discard any warnings from configurations scrcpy has already recovered from.
+        if projection == nil || appLaunchSent { startupLog = ServerStartupLog() }
+        finishStartupIfReady()
+    }
+
+    func serverFailed(_ detail: String) {
+        guard isCurrent else { return }
+        let failure = hasReceivedFirstFrame ? nil : startupLog.videoFailure
+        if let failure, owner?.retryWithH264(self, reason: failure) == true { return }
+        let prefix = hasReceivedFirstFrame ? "" : (retryReason?.fallbackNotice ?? "")
+        stop(failure: prefix + (failure?.message(codec: options.selectedCodec) ?? detail))
+    }
+
     func launch(presentWindow: Bool = true, powerOn: Bool = true) async {
         self.presentWindow = presentWindow
         guard isCurrent, let clipboard = owner?.clipboard else { return }
         let launchControl = !options.readOnlyMode
         let launchClipboard = options.clipboardAllowed
         audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
-        liveTelemetry = LiveStreamTelemetry(codecName: options.selectedCodec == "h265" ? "H.265" : "H.264")
+        guard await prepareVideoCodec() else { return }
         let telemetryAccumulator = self.telemetryAccumulator
 
         do {
@@ -391,8 +458,8 @@ final class MirrorSession: ObservableObject, Identifiable {
 
             let serverRemotePath = ADBManager.mirrorServerPath(id: id)
             didAttemptPush = true
-            try await ADBManager.shared.pushServer(serial: device.serial, transportId: device.transportId,
-                                                   localPath: serverLocalPath, remotePath: serverRemotePath)
+            try await adb.pushServer(serial: device.serial, transportId: device.transportId,
+                                     localPath: serverLocalPath, remotePath: serverRemotePath)
             guard isCurrent else { return }
 
             let scid = UInt32.random(in: 0x10000000...0x7FFFFFFF)
@@ -442,7 +509,12 @@ final class MirrorSession: ObservableObject, Identifiable {
                 print("🛑 [Session] 收到设备连接中断通知")
                 Task { @MainActor in
                     guard let self, self.isCurrent else { return }
-                    self.stop(failure: "连接已中断")
+                    // Android can close the socket just before adb delivers the fatal log.
+                    // Give the ordered process-exit callback a chance to report that reason.
+                    if !self.hasReceivedFirstFrame {
+                        try? await Task.sleep(for: .milliseconds(350))
+                    }
+                    self.serverFailed("连接已中断")
                 }
             }
 
@@ -488,9 +560,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             decoder.onFrameDecoded = { [weak self] latencyMs in
                 guard telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs) else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.isCurrent else { return }
-                    self.hasReceivedFirstFrame = true
-                    self.finishStartupIfReady()
+                    self?.receiveFirstFrame()
                 }
             }
 
@@ -541,8 +611,8 @@ final class MirrorSession: ObservableObject, Identifiable {
             guard isCurrent else { return }
             // Record the socket before awaiting adb. Even a cancelled process can leave a mapping.
             currentSocketName = socketName
-            try await ADBManager.shared.reverse(serial: device.serial, transportId: device.transportId,
-                                                remoteSocket: socketName, localPort: port)
+            try await adb.reverse(serial: device.serial, transportId: device.transportId,
+                                  remoteSocket: socketName, localPort: port)
             guard isCurrent else { return }
             if let projection, projection.screen == .muMuNative {
                 guard let service = owner?.appService else { return }
@@ -566,15 +636,15 @@ final class MirrorSession: ObservableObject, Identifiable {
                 try? await Task.sleep(for: timeout)
                 guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
                 if self.projection?.screen == .muMuNative {
-                    self.stop(failure: "等待 MuMu 独立屏画面或控制通道超时，请降低分辨率或改用虚拟屏")
+                    self.serverFailed("等待 MuMu 独立屏画面或控制通道超时，请降低分辨率或改用虚拟屏")
                 } else if let app = self.projection?.app {
-                    self.stop(failure: "未能在虚拟屏打开「\(app.name)」，请检查副屏支持或降低分辨率后重试")
+                    self.serverFailed("未能在虚拟屏打开「\(app.name)」，请检查副屏支持或降低分辨率后重试")
                 } else {
-                    self.stop(failure: self.hasReceivedFirstFrame ? "控制通道连接超时" : "等待视频首帧超时")
+                    self.serverFailed(self.hasReceivedFirstFrame ? "控制通道连接超时" : "等待视频首帧超时")
                 }
             }
 
-            let proc = try await ADBManager.shared.executeServer(
+            let proc = try await adb.executeServer(
                 serial: device.serial,
                 transportId: device.transportId,
                 serverRemotePath: serverRemotePath,
@@ -598,36 +668,16 @@ final class MirrorSession: ObservableObject, Identifiable {
                 captureOrientation: options.captureOrientation.serverArg,
                 scid: scid,
                 onExit: { [weak self] code in
-                    Task { @MainActor [weak self] in
+                    DispatchQueue.main.async { [weak self] in
                         guard let self, self.isCurrent else { return }
                         let reason = self.isStreaming ? "投屏服务已退出" : "投屏服务启动失败"
-                        self.stop(failure: "\(reason)（退出码 \(code)）")
+                        self.serverFailed("\(reason)（退出码 \(code)）")
                     }
                 },
                 onLog: { [weak self] log in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isCurrent, self.projection != nil, self.displayID == nil,
-                              let id = self.displayLog.feed(log) else { return }
-                        self.displayID = id
-                        self.finishStartupIfReady()
-                    }
+                    DispatchQueue.main.async { [weak self] in self?.receiveServerLog(log) }
                     let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !clean.isEmpty {
-                        print("📱 [Server Log] \(clean)")
-                    }
-                    if clean.contains("ERROR:") && (clean.contains("MediaCodec") || clean.contains("encoder")) {
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isCurrent, self.projection != nil else { return }
-                            self.encodingFailure = "设备编码器资源不足或不可用，请降低分辨率或停止其他投屏"
-                        }
-                    }
-                    if clean.contains("No known display id to start app") ||
-                        clean.contains("No app found for package") || clean.contains("Cannot create launch intent") {
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isCurrent, let app = self.projection?.app else { return }
-                            self.stop(failure: "无法在虚拟屏启动「\(app.name)」，请刷新应用列表后重试")
-                        }
-                    }
+                    if !clean.isEmpty { print("📱 [Server Log] \(clean)") }
                 }
             )
 
@@ -755,9 +805,55 @@ final class MirrorSession: ObservableObject, Identifiable {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    var userStopTitle: String {
+        if restartPending { return "取消重启" }
+        if phase == .starting { return "取消连接" }
+        if phase == .stopping { return "停止中" }
+        guard projection != nil, let owner else { return "停止投屏" }
+        switch owner.appOptions(for: device).closePolicy {
+        case .mirrorOnly: return "仅停止投屏"
+        case .stopApp: return "停止投屏并关闭应用"
+        case .ask: return "停止投屏…"
+        }
+    }
+
+    /// Only explicit, interactive closes may request a force-stop. Internal stops
+    /// (transport changes, retries, switching modes, shutdown) never consult preferences.
+    func requestUserStop(confirmAppClose: Bool = false) {
+        guard let owner, canStop else { return }
+        guard projection != nil, isStreaming else {
+            if !confirmAppClose { stop() }
+            return
+        }
+        owner.requestAppWindowStop(on: device, single: self, confirmAppClose: confirmAppClose)
+    }
+
     func stop(failure: String? = nil) {
+        appStopTask?.cancel()
+        beginStop(failure: failure, closeApp: false)
+    }
+
+    func stopAfterUserChoice(closeApp: Bool) {
+        guard canStop else { return }
+        beginStop(failure: nil, closeApp: closeApp && isStreaming && isCurrent && projection != nil)
+    }
+
+    private func beginStop(failure: String?, closeApp: Bool) {
         owner?.cancelRestart(self)
         guard phase != .stopping else { return }
+        if closeApp, let projection {
+            let busy = instanceTask != nil
+            appStopTask = Task { [self] in
+                try Task.checkCancellation()
+                guard !busy, let displayID, let owner, owner.isBound(self), owner.canManageApps(on: device),
+                      !owner.packageOperations.contains(device.id) else {
+                    throw ADBError.commandFailed("应用正在操作中或设备连接已变化")
+                }
+                try await adb.stopProjectedInstance(projection.app, on: device, display: displayID,
+                                                    muMuNative: projection.screen == .muMuNative,
+                                                    installation: installationAtLaunch)
+            }
+        }
         phase = .stopping
         hasControlChannel = false
         let launch = launchTask
@@ -778,10 +874,9 @@ final class MirrorSession: ObservableObject, Identifiable {
         if let window = controller?.window, window.isVisible || window.isMiniaturized {
             controller?.close()
         }
-        connection?.stop()
-        connection = nil
-        currentDecoder?.invalidateAsync()
-        currentDecoder = nil
+        // The remote display must still exist while checking its owner. The Mac
+        // window and input are already detached, and the session still owns its slot.
+        if appStopTask == nil { closeStream() }
         let process = activeProcess
         if projection == nil, let process, process.isRunning { process.terminate() }
         activeProcess = nil
@@ -790,6 +885,24 @@ final class MirrorSession: ObservableObject, Identifiable {
         cleanupTask = Task { [self] in
             await launch?.value
             await instance?.value
+            var finalFailure = failure
+            if let task = appStopTask {
+                let timeout = Task {
+                    try? await Task.sleep(for: .seconds(8))
+                    if !Task.isCancelled { task.cancel() }
+                }
+                do {
+                    try await task.value
+                } catch {
+                    if owner?.isBound(self) == true {
+                        let detail = task.isCancelled ? "操作超时或已取消" : error.localizedDescription
+                        finalFailure = "投屏已停止，未能确认应用已关闭。\(detail)"
+                    }
+                }
+                timeout.cancel()
+                appStopTask = nil
+                closeStream()
+            }
             // Closing the control socket asks scrcpy to release this virtual display.
             // A killed host adb process may exit before Android finishes that release.
             if projection != nil, let process, process.isRunning {
@@ -802,8 +915,8 @@ final class MirrorSession: ObservableObject, Identifiable {
             if let socket = currentSocketName {
                 if owner?.isBound(self) == true {
                     do {
-                        try await ADBManager.shared.removeReverse(serial: device.serial, transportId: device.transportId,
-                                                                 remoteSocket: socket)
+                        try await adb.removeReverse(serial: device.serial, transportId: device.transportId,
+                                                    remoteSocket: socket)
                     } catch {
                         print("[Mirror] 清理 \(socket) 失败: \(error.localizedDescription)")
                     }
@@ -812,11 +925,18 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
             if didAttemptPush, owner?.isBound(self) == true {
-                do { try await ADBManager.shared.removeMirrorServer(from: device, id: id) }
+                do { try await adb.removeMirrorServer(from: device, id: id) }
                 catch { print("[Mirror] 清理服务文件失败: \(error.localizedDescription)") }
             }
-            owner?.didFinish(self, failure: failure == nil ? nil : (encodingFailure ?? failure))
+            owner?.didFinish(self, failure: finalFailure)
             cleanupTask = nil
         }
+    }
+
+    private func closeStream() {
+        connection?.stop()
+        connection = nil
+        currentDecoder?.invalidateAsync()
+        currentDecoder = nil
     }
 }

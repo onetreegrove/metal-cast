@@ -28,19 +28,23 @@ struct AppProjectionTests {
     @Test("Applications default to user apps and combine the type filter with localized search")
     func search() {
         let all = [app, system]
-        #expect(AppCategory.apps.filter(all, active: [], recent: []) == [app])
-        #expect(AppCategory.apps.filter(all, active: [], recent: [], query: "设置").isEmpty)
-        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .all) == all)
-        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .all, query: " EXAMPLE. ") == [app])
-        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .system) == [system])
-        #expect(AppCategory.apps.filter(all, active: [], recent: [], type: .system, query: "设置") == [system])
+        #expect(AppList.rows(all, active: [], recent: []) == [app])
+        #expect(AppList.rows(all, active: [], recent: [], query: "设置").isEmpty)
+        #expect(AppList.rows(all, active: [], recent: [], type: .all) == all)
+        #expect(AppList.rows(all, active: [], recent: [], type: .all, query: " EXAMPLE. ") == [app])
+        #expect(AppList.rows(all, active: [], recent: [], type: .system) == [system])
+        #expect(AppList.rows(all, active: [], recent: [], type: .system, query: "设置") == [system])
     }
 
-    @Test("Casting and recent lists always include both user and system apps")
-    func castingAndRecent() {
-        let all = [app, system]
-        #expect(AppCategory.casting.filter(all, active: [system.id], recent: []) == [system])
-        #expect(AppCategory.recent.filter(all, active: [], recent: [system.id, "missing", app.id], type: .system) == [system, app])
+    @Test("Active, recent and remaining apps are ordered within the selected filter")
+    func castingAndRecent() throws {
+        let other = try #require(AndroidApp(packageName: "com.demo.other", name: "Other", isSystem: false))
+        let all = [app, system, other]
+        let recent = [other.id, "missing", other.id, system.id]
+        #expect(AppList.rows(all, active: [system.id], recent: recent, type: .all) == [system, other, app])
+        #expect(AppList.rows(all, active: [system.id, other.id], recent: recent, type: .all) == [other, system, app])
+        #expect(AppList.rows(all, active: [system.id], recent: recent) == [other, app])
+        #expect(AppList.rows(all, active: [], recent: [], type: .all) == all)
     }
 
     @Test("Only local input is routed. An explicit paste grant never enables automatic sync")
@@ -73,8 +77,8 @@ struct AppProjectionTests {
                                           isSystem: false, space: .work(user: 12, parent: 0)))
         #expect(AppTypeFilter.user.filter([app, copy]) == [app, copy])
         #expect(AppTypeFilter.copies.filter([app, copy]) == [copy])
-        #expect(AppCategory.casting.filter([app, copy], active: [copy.id], recent: []) == [copy])
-        #expect(AppCategory.recent.filter([app, copy], active: [], recent: [copy.id, app.id]) == [copy, app])
+        #expect(AppList.rows([app, copy], active: [copy.id], recent: [app.id]) == [copy, app])
+        #expect(AppList.rows([app, copy], active: [], recent: [copy.id, app.id]) == [copy, app])
         manager.setCopyAlias("备用", for: copy, on: phone)
         #expect(manager.copyAlias(for: copy, on: phone) == "备用")
         #expect(manager.copyAlias(for: app, on: phone) == nil)

@@ -51,7 +51,7 @@ struct MetalCastApp: App {
 private struct MenuBarMenuView: View {
     @ObservedObject private var session = SessionManager.shared
     @ObservedObject private var appCoordinator = AppManagerWindowCoordinator.shared
-    @ObservedObject private var fileCoordinator = FileManagerWindowCoordinator.shared
+    @ObservedObject private var fileCoordinator = FilePanelCoordinator.shared
     let onOpenDashboard: () -> Void
 
     var body: some View {
@@ -72,12 +72,11 @@ private struct MenuBarMenuView: View {
             }
         }
 
-        if !fileCoordinator.openWindowDescriptors.isEmpty {
+        let fileDevices = session.devices.filter { $0.state == .device && $0.transportId?.isEmpty == false }
+        if !fileDevices.isEmpty {
             Divider()
-            ForEach(fileCoordinator.openWindowDescriptors, id: \.key) { item in
-                Button("文件管理：\(item.title)") {
-                    fileCoordinator.focusWindow(forKey: item.key)
-                }
+            ForEach(fileDevices) { device in
+                Button("文件管理 · \(device.mirrorTitle)") { fileCoordinator.openOrFocus(device: device) }
             }
         }
 
@@ -97,7 +96,7 @@ private struct MirrorMenu: View {
             if mirror.autoClickActive {
                 Button("停止连点或录制") { mirror.stopAutoClick() }
             }
-            Button(mirror.restartPending ? "取消重启" : mirror.phase == .starting ? "取消连接" : "停止投屏") { mirror.stop() }
+            Button(mirror.userStopTitle) { mirror.requestUserStop() }
                 .disabled(!mirror.canStop)
         }
     }
@@ -121,7 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         AppAppearanceManager.shared.applyCurrentAppearance()
         applyDevelopmentAppIconIfNeeded()
-        _ = FileManagerWindowCoordinator.shared
+        _ = FilePanelCoordinator.shared
 
         for name in [
             NSWindow.didBecomeKeyNotification,
@@ -161,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func registerDashboardOpener(_ handler: @escaping @MainActor () -> Void) {
         openDashboardHandler = handler
+        FilePanelCoordinator.shared.showDashboard = { [weak self] in self?.openDashboard() }
     }
 
     @MainActor
@@ -220,7 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func isUserWindow(_ window: NSWindow) -> Bool {
-        if window is MirrorWindow || window.windowController is FileManagerWindowController || window.windowController is AppManagerWindowController {
+        if window is MirrorWindow || window.windowController is AppManagerWindowController {
             return true
         }
         if window is NSPanel || window.sheetParent != nil || !window.canBecomeMain || window.level != .normal {
@@ -248,7 +248,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return NSApp.windows.first { window in
             isUserWindow(window)
                 && !(window is MirrorWindow)
-                && !(window.windowController is FileManagerWindowController)
                 && window.title == "MetalCast 控制中心"
         }
     }
@@ -288,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.runModal()
             return .terminateCancel
         }
-        if !FileManagerWindowCoordinator.shared.hasActiveWork {
+        if !FilePanelCoordinator.shared.hasActiveWork {
             if !SessionManager.shared.sessions.isEmpty {
                 isCompletingTermination = true
                 Task { @MainActor in

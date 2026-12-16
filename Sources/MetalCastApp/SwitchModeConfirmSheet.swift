@@ -50,37 +50,34 @@ struct SwitchModeConfirmSheet: View {
                 }
 
                 MCCard(padding: 0) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(activeAppSessions.enumerated()), id: \.element.id) { index, mirror in
-                            if index > 0 {
-                                Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-                            }
-                            let isMuMuNative = mirror.projection?.screen == .muMuNative
-                            let app = mirror.projection?.app
-                            HStack(spacing: 12) {
-                                Text(String(app?.name.split(separator: ".").last?.prefix(1) ?? "应").uppercased())
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
-                                    .background(MCTheme.accentButton, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(mirror.appTitle ?? app?.title ?? "应用窗口")
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(MCTheme.textPrimary)
-                                    Text("用户 \(app?.space.user ?? 0) · \(isMuMuNative ? "关窗后仍在模拟器内保活" : "关窗将释放虚拟屏任务")")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(MCTheme.textSecondary)
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(Array(activeAppSessions.enumerated()), id: \.element.id) { index, mirror in
+                                if index > 0 {
+                                    Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
                                 }
+                                let isMuMuNative = mirror.projection?.screen == .muMuNative
+                                let app = mirror.projection?.app
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(mirror.appTitle ?? app?.title ?? "应用窗口")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(MCTheme.textPrimary)
+                                        Text("用户 \(app?.space.user ?? 0) · \(isMuMuNative ? "关窗后仍在模拟器内保活" : "关窗将释放虚拟屏任务")")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(MCTheme.textSecondary)
+                                    }
 
-                                Spacer(minLength: 8)
+                                    Spacer(minLength: 8)
 
-                                MCPillBadge(isMuMuNative ? "MuMu 独立屏" : "scrcpy 虚拟屏", tone: isMuMuNative ? .accent : .warning)
+                                    MCPillBadge(isMuMuNative ? "MuMu 独立屏" : "scrcpy 虚拟屏", tone: isMuMuNative ? .accent : .warning)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
                         }
                     }
+                    .frame(height: CGFloat(min(activeAppSessions.count, 4)) * 60)
                 }
 
                 HStack(spacing: 8) {
@@ -116,7 +113,8 @@ struct SwitchModeConfirmSheet: View {
                     dismiss()
                 }
                 .buttonStyle(MCButtonStyle(.destructive))
-                .disabled(activeAppSessions.isEmpty)
+                .disabled(activeAppSessions.isEmpty || activeAppSessions.contains { !$0.isCurrent } ||
+                          session.packageOperations.contains(device.id))
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 13)

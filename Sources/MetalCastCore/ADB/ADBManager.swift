@@ -53,19 +53,22 @@ public actor ADBManager {
     }
 
     /// Reject missing, empty and incomplete packages before touching an existing device service.
-    public func pushServer(serial: String, transportId: String? = nil, localPath: String, remotePath: String) async throws {
+    public func pushServer(serial: String, transportId: String? = nil, localPath: String, remotePath: String,
+                           timeout: TimeInterval? = nil) async throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: localPath), options: .mappedIfSafe)
         guard data.starts(with: [0x50, 0x4b, 0x03, 0x04]),
               data.range(of: Data("classes.dex".utf8)) != nil,
               data.suffix(65_557).range(of: Data([0x50, 0x4b, 0x05, 0x06])) != nil else {
             throw ADBError.pushFailed("scrcpy-server 资源为空或不完整，请检查安装包")
         }
-        try await push(serial: serial, transportId: transportId, localPath: localPath, remotePath: remotePath)
+        try await push(serial: serial, transportId: transportId, localPath: localPath, remotePath: remotePath, timeout: timeout)
     }
 
     /// Pushes a local file to the remote Android device
-    public func push(serial: String, transportId: String? = nil, localPath: String, remotePath: String) async throws {
-        let result = try await runner.run(args: Self.target(serial, transportId) + ["push", localPath, remotePath])
+    public func push(serial: String, transportId: String? = nil, localPath: String, remotePath: String,
+                     timeout: TimeInterval? = nil) async throws {
+        let result = try await runner.run(args: Self.target(serial, transportId) + ["push", localPath, remotePath],
+                                          timeout: timeout)
         guard result.exitCode == 0 else {
             throw ADBError.pushFailed(result.stderr)
         }
@@ -84,27 +87,44 @@ public actor ADBManager {
             throw ADBError.commandFailed("无法读取 Android 版本，请检查设备连接")
         }
         guard api >= 29 else { throw ADBError.commandFailed("应用投屏需要 Android 10 或更高版本") }
+        let result = try await listServerInfo(on: device, serverPath: serverPath, option: "list_apps=true",
+                                              timeout: 45, timeoutMessage: "读取应用列表超时，请检查设备并重试")
+        guard result.exitCode == 0, result.stdout.contains("List of apps:") else {
+            throw ADBError.commandFailed("无法读取可启动的应用，请检查设备授权后重试")
+        }
+        return AndroidApp.parseList(result.stdout)
+    }
+
+    public func listVideoEncoders(on device: ADBDevice, serverPath: String) async throws -> VideoEncoders {
+        let result = try await listServerInfo(on: device, serverPath: serverPath, option: "list_encoders=true",
+                                              timeout: 5, timeoutMessage: "查询视频编码器超时")
+        guard result.exitCode == 0, let encoders = VideoEncoders(listing: result.stdout) else {
+            throw ADBError.commandFailed("无法读取设备的视频编码器列表")
+        }
+        return encoders
+    }
+
+    private func listServerInfo(on device: ADBDevice, serverPath: String, option: String,
+                                timeout: TimeInterval, timeoutMessage: String) async throws
+        -> (exitCode: Int32, stdout: String, stderr: String) {
         let id = UUID()
         let path = Self.mirrorServerPath(id: id)
-        let apps: [AndroidApp]
+        let result: (exitCode: Int32, stdout: String, stderr: String)
         do {
             try await pushServer(serial: device.serial, transportId: device.transportId,
-                                 localPath: serverPath, remotePath: path)
-            let result = try await runCommand(
-                args: target + ["shell", "CLASSPATH=\(path)", "app_process", "/",
-                                "com.genymobile.scrcpy.Server", Self.scrcpyVersion, "list_apps=true"],
-                timeout: 45, timeoutMessage: "读取应用列表超时，请检查设备并重试")
-            guard result.exitCode == 0, result.stdout.contains("List of apps:") else {
-                throw ADBError.commandFailed("无法读取可启动的应用，请检查设备授权后重试")
-            }
-            apps = AndroidApp.parseList(result.stdout)
+                                 localPath: serverPath, remotePath: path, timeout: timeout)
+            try Task.checkCancellation()
+            result = try await runCommand(
+                args: Self.target(device.serial, device.transportId) + ["shell", "CLASSPATH=\(path)", "app_process", "/",
+                                "com.genymobile.scrcpy.Server", Self.scrcpyVersion, option],
+                timeout: timeout, timeoutMessage: timeoutMessage)
         } catch {
-            // Closing the manager window may already have cancelled its task.
             await Task.detached { try? await self.removeMirrorServer(from: device, id: id) }.value
             throw error
         }
-        try? await removeMirrorServer(from: device, id: id)
-        return apps
+        // Cleanup must also run if the caller was cancelled just after the query returned.
+        await Task.detached { try? await self.removeMirrorServer(from: device, id: id) }.value
+        return result
     }
 
     /// scrcpy normally unlinks its classpath on startup. Cover interrupted launches as well.

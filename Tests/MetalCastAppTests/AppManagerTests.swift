@@ -67,8 +67,16 @@ struct AppManagerTests {
         let hidden = try #require(catalog.apps.first { !$0.canLaunch })
         let requestID = UUID()
         model.pasteGrant = requestID
+        manager.startOrFocus(device: a)
+        let full = try #require(manager.session(for: a))
         model.launch(hidden, requestID: requestID)
-        model.launch(notes, requestID: requestID)
+        let rejected = model.launch(notes, requestID: requestID, confirmSwitch: { _ in false })
+        #expect(!rejected && full.isCurrent && model.pasteGrant == requestID)
+        let accepted = model.launch(notes, requestID: requestID, confirmSwitch: { $0 === full })
+        #expect(accepted && model.pasteGrant == nil && manager.hasPendingRestart(full))
+        #expect(manager.session(for: a, app: notes) == nil && manager.session(for: b)?.isCurrent == true)
+        await full.cleanupTask?.value
+        #expect(manager.session(for: a) == nil)
         model.launch(settings, requestID: requestID)
         let target = try #require(manager.session(for: a, app: notes))
         let sibling = try #require(manager.session(for: a, app: settings))

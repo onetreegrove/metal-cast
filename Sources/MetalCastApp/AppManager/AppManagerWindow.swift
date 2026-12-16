@@ -177,16 +177,18 @@ final class AppManagerModel: ObservableObject {
         }
     }
 
+    @discardableResult
     func launch(
         _ app: AndroidApp,
         oneShotQuality: AppMirrorOptions? = nil,
         screenOverride: AppProjection.Screen? = nil,
         requestID: UUID? = nil,
-        allowPasteOverride: Bool? = nil
-    ) {
+        allowPasteOverride: Bool? = nil,
+        confirmSwitch: ((MirrorSession) -> Bool)? = nil
+    ) -> Bool {
         guard canChange, let catalog,
               let selected = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
-              !catalog.isUnavailable(selected), selected.canLaunch, session.canChooseApp(on: device) else { return }
+              !catalog.isUnavailable(selected), selected.canLaunch, session.canRequestApp(on: device) else { return false }
         let ownsGrant = requestID != nil && requestID == pasteGrant
         let grantPaste = allowPasteOverride ?? ownsGrant
         var projection = AppProjection(
@@ -197,8 +199,24 @@ final class AppManagerModel: ObservableObject {
         if catalog.profile == .muMu {
             projection.screen = screenOverride ?? (useMuMuScreen ? .muMuNative : .muMuVirtual)
         }
-        session.startOrFocus(device: device, projection: projection)
-        if ownsGrant { pasteGrant = nil }
+        let accepted = session.requestAppProjection(projection, on: device) { full in
+            let confirmed: Bool
+            if let confirmSwitch {
+                confirmed = confirmSwitch(full)
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "切换为应用投屏？"
+                alert.informativeText = "将停止「\(device.mirrorTitle)」的整机投屏和连点、录制，打开「\(app.title)」的独立窗口。其他设备和文件传输不受影响。"
+                alert.addButton(withTitle: "停止整机并投屏")
+                alert.addButton(withTitle: "取消")
+                confirmed = alert.runModal() == .alertFirstButtonReturn
+            }
+            return confirmed && canChange && self.catalog?.user == catalog.user &&
+                self.catalog?.apps.contains(selected) == true && self.catalog?.isUnavailable(selected) == false &&
+                (!ownsGrant || pasteGrant == requestID)
+        }
+        if accepted && ownsGrant { pasteGrant = nil }
+        return accepted
     }
 
     func chooseAPK() {

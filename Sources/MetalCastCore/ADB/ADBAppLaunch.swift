@@ -146,16 +146,49 @@ extension ADBManager {
         return launcher
     }
 
+    private func forceStop(_ app: AndroidApp, on device: ADBDevice) async throws {
+        try Task.checkCancellation()
+        let result = try await appCommand(device, ["shell", "am", "force-stop", "--user",
+                                                    String(app.space.user), app.packageName])
+        guard !result.contains("Error"), !result.contains("Exception") else {
+            throw ADBError.commandFailed("未能停止指定用户下的应用")
+        }
+    }
+
+    /// Verify the live display before the caller releases it. Closing must never
+    /// use prepareLauncher(), which may start a stopped MuMu user.
+    public func stopProjectedInstance(_ app: AndroidApp, on device: ADBDevice, display: Int,
+                                      muMuNative: Bool, installation: MuMuInstallation?) async throws {
+        guard display > 0, app.canLaunch, try await appCommand(device, ["get-serialno"]) == device.serial else {
+            throw ADBError.commandFailed("无法确认目标设备或应用")
+        }
+        try await validateSpace(app.space, device: device)
+        guard try await isInstalled(app, on: device, in: app.space.user, matchVersion: app.versionCode != nil) else {
+            throw ADBError.commandFailed("应用已更新或移除")
+        }
+        if case .muMu(let user) = app.space, let installation, installation != .unknown {
+            let copies = try await muMuDataIdentities(app.packageName, device: device)
+            guard let current = copies[user], current != .unknown, !current.replaces(installation) else {
+                throw ADBError.commandFailed("无法确认原来的 MuMu 分身")
+            }
+        }
+        if muMuNative {
+            try await verifyMuMuDisplay(display, app: app, on: device)
+        } else {
+            let summary = try await appCommand(device, ["shell", Self.activitySummary], timeout: 4)
+            guard try await matchesInstance(summary, app: app, display: display, device: device) else {
+                throw ADBError.commandFailed("虚拟屏上的应用已变化")
+            }
+        }
+        try await verifyAppUser(device, expected: app.space.parent)
+        try await forceStop(app, on: device)
+    }
+
     func startLauncher(_ launcher: AppLauncher, app: AndroidApp, device: ADBDevice, display: Int?, restart: Bool) async throws {
         let user = String(app.space.user)
         try await verifyAppUser(device, expected: app.space.parent)
         try Task.checkCancellation()
-        if restart {
-            let stop = try await appCommand(device, ["shell", "am", "force-stop", "--user", user, app.packageName])
-            guard !stop.contains("Error"), !stop.contains("Exception") else {
-                throw ADBError.commandFailed("未能停止指定用户下的应用")
-            }
-        }
+        if restart { try await forceStop(app, on: device) }
         try Task.checkCancellation()
         // Quote the validated component to preserve '$' in nested activity names.
         if restart { try await verifyAppUser(device, expected: app.space.parent) }

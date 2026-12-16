@@ -37,6 +37,7 @@ public actor ADBFileService: ADBFileServicing {
     }
 
     private struct ManagedTask {
+        let createdAt = ContinuousClock.now
         var snapshot: ADBFileTaskSnapshot
         let payload: TaskPayload
         var runningTask: Task<Void, Never>?
@@ -61,6 +62,7 @@ public actor ADBFileService: ADBFileServicing {
     private var tasks: [UUID: ManagedTask] = [:]
     private var deviceQueues: [String: [UUID]] = [:] // deviceQueueKey -> FIFO queued/running taskIds
     private var activeDeviceHeadTasks: [String: UUID] = [:]
+    private var editingDirectories: Set<String> = []
     private var activeGlobalTransferTasks: Set<UUID> = []
 
     private var eventContinuations: [UUID: AsyncStream<ADBFileTaskEvent>.Continuation] = [:]
@@ -362,6 +364,66 @@ public actor ADBFileService: ADBFileServicing {
             capabilities: bound.capabilities,
             requestId: requestId
         )
+    }
+
+    /// Serialize short edits with this transport's transfer queue, including across suspension points.
+    public func changeName(sessionId: ADBFileSessionID, directory: [Data], source: ADBRemoteEntry?, name: String) async throws {
+        guard let bound = sessions[sessionId] else { throw ADBFileError.sessionInvalidated }
+        let command = try ADBShellClient.nameChangeScript(root: bound.physicalRoot, directory: directory,
+                                                         source: source, name: name)
+        let key = deviceQueueKey(sessionId)
+        guard activeDeviceHeadTasks[key] == nil, deviceQueues[key]?.isEmpty != false,
+              editingDirectories.insert(key).inserted else {
+            throw ADBFileError.operationUnconfirmed("请等待此设备的文件任务完成后再操作")
+        }
+        defer {
+            editingDirectories.remove(key)
+            pumpDeviceQueue(for: key)
+        }
+        if let source {
+            let parent = try ADBPathUtils.buildRemotePath(physicalRoot: bound.physicalRoot, components: directory)
+            if source.kind == .directory {
+                let folder = try ADBPathUtils.buildRemotePath(physicalRoot: bound.physicalRoot,
+                                                             components: directory + [source.rawNameBytes])
+                let entries = await ledgerStore.entries()
+                guard !entries.contains(where: {
+                    $0.serial == sessionId.serial && $0.endpoint == sessionId.endpoint &&
+                        ($0.targetParentPhysicalPath == folder || $0.targetParentPhysicalPath.hasPrefix(folder + "/"))
+                }) else {
+                    throw ADBFileError.operationUnconfirmed("请先在「传输记录」中处理该目录的清理账本")
+                }
+                guard sessions[sessionId] != nil else { throw ADBFileError.sessionInvalidated }
+            }
+            guard try await ensureCommitModeProbed(bound: bound, parentPhysicalPath: parent) == .mvNoClobberNoTarget else {
+                throw ADBFileError.unsupportedDevice("设备缺少 mv -nT，无法安全重命名")
+            }
+            let path = try ADBPathUtils.buildSyncPathBytes(physicalRoot: bound.physicalRoot,
+                                                         components: directory + [source.rawNameBytes])
+            let stat = ADBSocketConnection(endpoint: sessionId.endpoint)
+            defer { stat.close() }
+            try await stat.connect()
+            try await stat.openDeviceService(transportId: sessionId.transportId, service: "sync:", stage: "sync")
+            _ = try await ADBTransferPlanner.verifyRemoteEntryIdentity(
+                connection: stat, syncClient: syncClient, remotePathBytes: path,
+                expected: source, useV2: bound.capabilities.hasStatV2
+            )
+            try? await syncClient.sendQuit(connection: stat)
+        }
+
+        let connection = ADBSocketConnection(endpoint: sessionId.endpoint)
+        defer { connection.close() }
+        try await connection.connect()
+        try Task.checkCancellation()
+        guard sessions[sessionId] != nil else { throw ADBFileError.sessionInvalidated }
+        let result = try await shellClient.execute(connection: connection, transportId: sessionId.transportId, command: command)
+        switch result.exitCode {
+        case 0: return
+        case 20: throw ADBFileError.pathChanged("请重新打开当前目录")
+        case 21: throw ADBFileError.invalidFileName("已存在同名项目，请更换名称")
+        case 22: throw ADBFileError.targetChanged("原项目类型已改变或已不存在")
+        case 23: throw ADBFileError.permissionDenied("操作失败，请检查目录权限和名称")
+        default: throw ADBFileError.operationUnconfirmed("请刷新目录检查结果")
+        }
     }
 
     // MARK: - Enqueue Upload / Download / Delete
@@ -787,9 +849,19 @@ public actor ADBFileService: ADBFileServicing {
     }
 
     public func hasActiveWork() -> Bool {
-        tasks.values.contains {
+        !editingDirectories.isEmpty || tasks.values.contains {
             [.queued, .transferring, .committing].contains($0.snapshot.state)
         }
+    }
+
+    /// A new panel may recover old records to verify a pending result. Never replay operations.
+    public func taskHistory(for sessionId: ADBFileSessionID) -> [ADBFileTaskSnapshot] {
+        guard sessions[sessionId] != nil else { return [] }
+        return tasks.values.filter {
+            let owner = $0.snapshot.sessionId
+            return owner == sessionId || (owner.endpoint == sessionId.endpoint && owner.serial == sessionId.serial &&
+                (owner.serverGeneration != sessionId.serverGeneration || sessions[owner] == nil))
+        }.sorted { $0.createdAt > $1.createdAt }.map(\.snapshot)
     }
 
     public func taskSnapshot(id: UUID) -> ADBFileTaskSnapshot? {
@@ -815,7 +887,7 @@ public actor ADBFileService: ADBFileServicing {
         }
 
         // Wait up to budget for in-flight active head / committing / cleanup tasks to settle.
-        while Date() < deadline && (!activeDeviceHeadTasks.isEmpty || tasks.values.contains(where: { $0.snapshot.state == .committing || $0.snapshot.state == .transferring })) {
+        while Date() < deadline && (!editingDirectories.isEmpty || !activeDeviceHeadTasks.isEmpty || tasks.values.contains(where: { $0.snapshot.state == .committing || $0.snapshot.state == .transferring })) {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
@@ -834,7 +906,7 @@ public actor ADBFileService: ADBFileServicing {
     }
 
     private func pumpDeviceQueue(for qKey: String) {
-        guard activeDeviceHeadTasks[qKey] == nil else { return }
+        guard activeDeviceHeadTasks[qKey] == nil, !editingDirectories.contains(qKey) else { return }
         guard let queue = deviceQueues[qKey], let headTaskId = queue.first else { return }
         guard let managed = tasks[headTaskId], managed.snapshot.state == .queued else {
             deviceQueues[qKey]?.removeFirst()

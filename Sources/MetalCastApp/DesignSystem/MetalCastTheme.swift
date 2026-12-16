@@ -146,65 +146,6 @@ public final class AppAppearanceManager: ObservableObject {
     }
 }
 
-/// Compact Light / Dark / System switcher for sidebar headers and preferences.
-public struct MCAppearanceSwitcher: View {
-    @ObservedObject private var appearance = AppAppearanceManager.shared
-    private let includeSystem: Bool
-
-    public init(includeSystem: Bool = false) {
-        self.includeSystem = includeSystem
-    }
-
-    private var modes: [AppAppearanceMode] {
-        includeSystem ? [.system, .light, .dark] : [.light, .dark]
-    }
-
-    public var body: some View {
-        HStack(spacing: 2) {
-            ForEach(modes) { item in
-                let active = isModeActive(item)
-                Button(action: { appearance.mode = item }) {
-                    Text(includeSystem ? item.title : item.shortTitle)
-                        .font(.system(size: includeSystem ? 11.5 : 11, weight: .semibold))
-                        .foregroundColor(active ? MCTheme.textPrimary : MCTheme.textSecondary)
-                        .padding(.horizontal, includeSystem ? 10 : 7)
-                        .padding(.vertical, includeSystem ? 5 : 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(active ? MCTheme.cardSurface : Color.clear)
-                        )
-                        .shadow(color: active ? Color.black.opacity(0.08) : Color.clear, radius: 1.5, y: 0.5)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("切换至\(item.title)")
-            }
-        }
-        .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(MCTheme.controlWell)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-        )
-    }
-
-    private func isModeActive(_ item: AppAppearanceMode) -> Bool {
-        if includeSystem {
-            return appearance.mode == item
-        }
-        switch appearance.mode {
-        case .light: return item == .light
-        case .dark: return item == .dark
-        case .system:
-            let effectiveDark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return effectiveDark ? (item == .dark) : (item == .light)
-        }
-    }
-}
-
 /// Obsidian Titanium dual-frame brand mark matching Resources/AppIcon.
 public struct MCBrandMark: View {
     private let size: CGFloat

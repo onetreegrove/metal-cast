@@ -105,6 +105,22 @@ struct ADBProcessRunnerTests {
         #expect(code == 17)
     }
 
+    @Test("spawn delivers trailing diagnostics before the exit callback even without a newline")
+    func trailingDiagnostics() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let adb = try makeMockExecutable(in: dir, scriptBody: "printf 'encoder failed' >&2; exit 1")
+        let runner = ADBProcessRunner(customAdbPath: adb.path)
+        let (stream, continuation) = AsyncStream<String>.makeStream()
+        let process = try runner.spawn(args: ["shell"], onExit: { _ in
+            continuation.finish()
+        }, onOutput: { continuation.yield($0) })
+        process.waitUntilExit()
+        var text = ""
+        for await chunk in stream { text += chunk }
+        #expect(text == "encoder failed")
+    }
+
     @Test("Concurrent cancellation terminates child processes promptly")
     func concurrentCancellation() async throws {
         let dir = try makeTempDir()

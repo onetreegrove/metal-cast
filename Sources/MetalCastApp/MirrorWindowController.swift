@@ -231,7 +231,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 self?.mtkView.showFeedback("当前设备连接缺少 transport_id，暂无法打开文件管理")
                 return
             }
-            FileManagerWindowCoordinator.shared.openOrFocus(device: device)
+            FilePanelCoordinator.shared.openOrFocus(device: device)
         }
         toolbarView.delegate = self
         toolbarView.setAudioEnabled(self.isAudioEnabled)
@@ -322,6 +322,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if self.projection != nil {
                 let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if flags == .command, key == "w", NSApp.modalWindow == nil {
+                    window.performClose(nil)
+                    return nil
+                }
                 if flags == .command && !["v", "b", "t"].contains(key) { return event }
                 if flags == [.command, .shift] && key != "s" { return event }
             }
@@ -713,6 +717,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             NotificationCenter.default.removeObserver(obs)
             appResignObserver = nil
         }
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let mirror, mirror.projection != nil, !isTornDown else { return true }
+        // Decide before AppKit destroys the window, so Cancel preserves the stream.
+        // The session closes the window itself after detaching the delegate callbacks.
+        mirror.requestUserStop()
+        return false
     }
 
     public func windowWillClose(_ notification: Notification) {

@@ -423,22 +423,35 @@ public final class ADBProcessRunner: @unchecked Sendable {
         process.standardOutput = outPipe
         process.standardError = outPipe
 
+        // A short-lived encoder can exit before the last readability callback. Drain its
+        // diagnostics and report termination in order, without waiting for an inherited fd.
         let handle = outPipe.fileHandleForReading
-        handle.readabilityHandler = { h in
-            let data = h.availableData
-            if data.isEmpty {
-                h.readabilityHandler = nil
-                return
-            }
-            if let str = String(data: data, encoding: .utf8) {
-                onOutput?(str)
+        Self.configureNonBlocking(handle)
+        let queue = sharedIOQueue
+        let source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: queue)
+        @Sendable func drain() {
+            let box = BufferBox(maxBytes: nil)
+            let eof = Self.drainNonBlocking(handle, into: box)
+            let bytes = box.extract()
+            if !bytes.isEmpty { onOutput?(String(decoding: bytes, as: UTF8.self)) }
+            if eof { source.cancel() }
+        }
+        source.setEventHandler { drain() }
+        source.setCancelHandler { _ = outPipe }
+        process.terminationHandler = { terminated in
+            queue.async {
+                drain()
+                source.cancel()
+                onExit?(terminated.terminationStatus)
             }
         }
-
-        if let onExit {
-            process.terminationHandler = { process in onExit(process.terminationStatus) }
+        source.resume()
+        do {
+            try process.run()
+        } catch {
+            source.cancel()
+            throw error
         }
-        try process.run()
         return process
     }
 

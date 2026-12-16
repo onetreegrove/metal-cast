@@ -456,7 +456,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
                 }
             }
             if !files.isEmpty, canContinue() {
-                await FileManagerWindowCoordinator.shared.uploadDroppedFiles(files, to: device, canContinue: canContinue)
+                await FilePanelCoordinator.shared.uploadDroppedFiles(files, to: device, canContinue: canContinue)
             }
         }
         return true

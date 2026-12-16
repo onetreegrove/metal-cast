@@ -25,6 +25,73 @@ struct WorkspaceRegressionTests {
         await manager.stopAllAndAwaitCleanup()
     }
 
+    @Test("Close policy defaults safely for old app settings, persists by device and resets with app options")
+    func appWindowClosePreference() async throws {
+        try await withManager { manager, store in
+            let legacy = #"{"selectedResolution":1080,"selectedFps":60,"selectedBitrate":16000000,"selectedCodec":"h264","preferMuMuNativeDisplay":false}"#
+            let loaded = try JSONDecoder().decode(AppMirrorOptions.self, from: Data(legacy.utf8))
+            #expect(loaded.closePolicy == .mirrorOnly && !loaded.preferMuMuNativeDisplay)
+            manager.selectedDevice = a
+            manager.appOptions = loaded
+            manager.appOptions.closePolicy = .stopApp
+            manager.appOptions.applyPreset(.smooth)
+            manager.selectedDevice = b
+            #expect(manager.appOptions.closePolicy == .mirrorOnly)
+            manager.appOptions.closePolicy = .ask
+            #expect(store.loadAppOptions(for: a).closePolicy == .stopApp)
+            #expect(store.loadAppOptions(for: b).closePolicy == .ask)
+            #expect(store.loadAppOptions(for: nil).closePolicy == .mirrorOnly)
+            manager.updateAppOptions(nil, for: b)
+            #expect(manager.appOptions.closePolicy == .mirrorOnly)
+            manager.selectedDevice = a
+            #expect(manager.appOptions.closePolicy == .stopApp && !manager.appOptions.preferMuMuNativeDisplay)
+        }
+    }
+
+    @Test("Cancelling a launch or an outgoing restart never prompts or requests an application stop")
+    func appCloseWhileStarting() async throws {
+        try await withManager { manager, _ in
+            manager.selectedDevice = a
+            manager.appOptions.closePolicy = .ask
+            manager.startOrFocus(device: a, projection: AppProjection(app: app))
+            let connecting = try #require(manager.session(for: a, app: app))
+            connecting.requestUserStop()
+            #expect(!connecting.isClosingApp)
+            await connecting.cleanupTask?.value
+            manager.appOptions.closePolicy = .stopApp
+            manager.startOrFocus(device: a, projection: AppProjection(app: app))
+            let outgoing = try #require(manager.session(for: a, app: app))
+            manager.reconnectSingleSession(outgoing)
+            #expect(outgoing.restartPending)
+            outgoing.requestUserStop()
+            await outgoing.cleanupTask?.value
+            #expect(manager.sessions.isEmpty && manager.failures.isEmpty)
+        }
+    }
+
+    @Test("Stop all requires confirmation and cannot close a window created during confirmation")
+    func appCloseBatchRace() async throws {
+        try await withManager { manager, _ in
+            manager.startOrFocus(device: a, projection: AppProjection(app: app))
+            manager.startOrFocus(device: b, projection: AppProjection(app: app))
+            let first = try #require(manager.session(for: a, app: app))
+            let peer = try #require(manager.session(for: b, app: app))
+            manager.requestAppWindowStop(on: a) { request in
+                #expect(request.batch && request.windows.count == 1)
+                return .cancel
+            }
+            #expect(first.isCurrent && peer.isCurrent)
+            let newApp = try #require(AndroidApp(packageName: "com.demo.extra", name: "Extra", isSystem: false))
+            manager.requestAppWindowStop(on: a) { _ in
+                manager.startOrFocus(device: a, projection: AppProjection(app: newApp))
+                return .stopApp
+            }
+            #expect(first.isCurrent && manager.sessions.count == 3)
+            manager.requestAppWindowStop(on: a) { _ in .mirrorOnly }
+            #expect(!first.isCurrent && peer.isCurrent)
+        }
+    }
+
     @Test("A stale settings pane cannot edit another device or the global defaults")
     func staleTarget() async throws {
         try await withManager { manager, store in
@@ -198,9 +265,87 @@ struct WorkspaceRegressionTests {
         }
     }
 
+    @Test("A single full-screen preset leaves defaults intact and stopping cancels pending app launches")
+    func temporaryFullPreset() async throws {
+        try await withManager { manager, store in
+            manager.options.applyPreset(.smooth)
+            let original = store.load(for: a)
+            manager.startOrFocus(device: a, fullPreset: .multiWindow)
+            let mirror = try #require(manager.session(for: a))
+            var expected = original
+            expected.applyPreset(.multiWindow)
+            #expect(mirror.options == expected && original != expected)
+            #expect(manager.options == original && store.load(for: a) == original)
+            #expect(manager.canRequestApp(on: a) && !manager.canChooseApp(on: a))
+            let requested = manager.requestAppProjection(AppProjection(app: app), on: a) { _ in true }
+            #expect(requested && manager.hasPendingRestart(mirror))
+            manager.stopSessions(for: a)
+            await mirror.cleanupTask?.value
+            #expect(manager.sessions(for: a).isEmpty)
+        }
+    }
+
+    @Test("Stopping all windows during multi-app cleanup cancels the requested switch to full-screen")
+    func cancelSwitchDuringCleanup() async throws {
+        try await withManager { manager, _ in
+            let second = try #require(AndroidApp(packageName: "com.example.books", name: "Books", isSystem: false))
+            manager.startOrFocus(device: a, projection: AppProjection(app: app))
+            manager.startOrFocus(device: a, projection: AppProjection(app: second))
+            manager.startOrFocus(device: b)
+            let windows = manager.sessions(for: a)
+            #expect(windows.count == 2)
+            manager.switchDeviceToFullScreen(a)
+            #expect(manager.isSwitchingToFull(a) && !manager.canRequestApp(on: a))
+            manager.stopSessions(for: a)
+            for window in windows { await window.cleanupTask?.value }
+            #expect(!manager.isSwitchingToFull(a) && manager.sessions(for: a).isEmpty)
+            #expect(manager.session(for: b)?.isCurrent == true)
+        }
+    }
+
+    @Test("A stale confirmation must not launch the app on a reconnected device")
+    func staleFullSession() async throws {
+        try await withManager { manager, _ in
+            manager.startOrFocus(device: a)
+            let accepted = manager.requestAppProjection(AppProjection(app: app), on: a) { full in
+                manager.applyDeviceList([a, b], generation: 2)
+                return true
+            }
+            #expect(!accepted)
+            await manager.session(for: a)?.cleanupTask?.value
+            #expect(manager.mode(for: a) == .idle)
+        }
+    }
+
+    @Test("File shortcuts target one device and preserve each panel's state without sharing reused transports")
+    func filePanelRouting() {
+        let coordinator = FilePanelCoordinator()
+        var opened = 0
+        coordinator.showDashboard = { opened += 1 }
+        let first = coordinator.model(for: a)
+        first.currentComponents = [Data("Documents".utf8)]
+        first.filterQuery = "invoice"
+        first.isDrawerOpen = true
+        coordinator.openOrFocus(device: b)
+        #expect(opened == 1 && coordinator.takeRequest()?.id == b.id)
+        #expect(coordinator.takeRequest() == nil)
+        #expect(coordinator.model(for: b).currentComponents.isEmpty)
+        coordinator.openOrFocus(device: a)
+        let restored = coordinator.model(for: a)
+        #expect(restored === first && restored.isDrawerOpen && restored.filterQuery == "invoice")
+        #expect(coordinator.takeRequest()?.id == a.id)
+        let missing = ADBDevice(serial: "C", state: .device)
+        coordinator.openOrFocus(device: missing)
+        #expect(opened == 2 && coordinator.takeRequest() == nil)
+        let reused = ADBDevice(serial: "C", state: .device, transportId: "1")
+        #expect(coordinator.model(for: reused) !== first)
+        coordinator.discardDisconnectedDevices([b, reused])
+        #expect(coordinator.model(for: a) !== first)
+    }
+
     @Test("Shift, Select All and delete confirmation cannot include filtered-out files")
     func fileSelection() throws {
-        let model = FileManagerViewModel(device: a, bindingKey: a.id)
+        let model = FileManagerViewModel(device: a)
         model.rawEntries = ["1.PNG", "2.txt", "3.png", "4.png"].map {
             ADBRemoteEntry(rawNameBytes: Data($0.utf8), displayName: $0, isLosslessUTF8: true,
                            kind: .regular, size: 1, isSizeReliable: true, mtime: nil, isRestricted: $0 == "4.png")

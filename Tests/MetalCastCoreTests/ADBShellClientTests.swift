@@ -19,6 +19,33 @@ struct ADBShellClientTests {
         return (id, payload)
     }
 
+    @Test("Folder creation and rename reject restricted, ambiguous and reserved names before opening a socket")
+    func validateNameChanges() throws {
+        let root = "/storage/emulated/0"
+        func makeEntry(_ name: String, _ kind: ADBRemoteEntryKind) -> ADBRemoteEntry {
+            ADBRemoteEntry(rawNameBytes: Data(name.utf8), displayName: name, isLosslessUTF8: true,
+                           kind: kind, size: nil, isSizeReliable: false, mtime: nil)
+        }
+        func change(_ name: String, in parent: String? = nil, source: ADBRemoteEntry? = nil) throws -> String {
+            try ADBShellClient.nameChangeScript(root: root, directory: parent.map { [Data($0.utf8)] } ?? [],
+                                               source: source, name: name)
+        }
+        for name in ["", ".", "..", "a/b", "a\nb", ".metalcast-tmp-123", String(repeating: "字", count: 86)] {
+            #expect(throws: ADBFileError.self) { try change(name) }
+        }
+        #expect(throws: ADBFileError.self) { try change("DaTa", in: "Android") }
+        #expect(throws: ADBFileError.self) { try change("new", in: "Android", source: makeEntry("obb", .directory)) }
+        #expect(throws: ADBFileError.self) { try change("new", source: makeEntry("Android", .directory)) }
+        #expect(throws: ADBFileError.self) { try change("new", source: makeEntry("link", .symlink)) }
+        let quoted = "Tom's $(date)"
+        let folder = try change(quoted, in: "My Downloads")
+        let escaped = try ADBPathUtils.escapeShellSingleQuoted(quoted)
+        #expect(folder.contains("dst=" + escaped) && folder.contains("mkdir -- \"$dst\""))
+        let rename = try change("old (2)", source: makeEntry(quoted, .regular))
+        #expect(rename.contains("src=" + escaped) && rename.contains("mv -nT --"))
+        #expect(rename.contains("[ ! -L \"$dst\" ]") && rename.contains("[ ! -e \"$src\" ]"))
+    }
+
     @Test("Shell v2 inline command parses stdout/stderr/exit and rejects missing exit frame")
     func inlineExecutionAndMissingExitFrame() async throws {
         let server = try await MockADBTCPServer { conn in

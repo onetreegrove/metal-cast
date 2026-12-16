@@ -17,14 +17,6 @@ public enum AppAppearanceMode: String, CaseIterable, Codable, Sendable, Identifi
         }
     }
 
-    public var shortTitle: String {
-        switch self {
-        case .system: return "自动"
-        case .light: return "亮"
-        case .dark: return "暗"
-        }
-    }
-
     public var nsAppearance: NSAppearance? {
         switch self {
         case .system: return nil
@@ -51,13 +43,18 @@ public enum MirrorQualityPreset: String, CaseIterable, Codable, Sendable, Identi
         }
     }
 
-    public var summary: String {
-        switch self {
-        case .multiWindow: return "最长边 720 px · 30 fps · 8 Mbps · H.264"
-        case .balanced: return "最长边 1080 px · 60 fps · 16 Mbps · H.264"
-        case .smooth: return "原生原画 · 120 fps · 32 Mbps · H.265"
-        case .custom: return "自定义编码与分辨率参数"
+    public var summary: String { summary(for: nil) }
+
+    func summary(for encoders: VideoEncoders?) -> String {
+        guard let params = parameters else { return "自定义编码与分辨率参数" }
+        let size = params.resolution == 0 ? "原生原画" : "最长边 \(params.resolution) px"
+        let codec: String
+        if let encoders {
+            codec = encoders.resolved(params.codec).map(VideoEncoders.name) ?? "无兼容编码器"
+        } else {
+            codec = VideoEncoders.name(params.codec)
         }
+        return "\(size) · \(params.fps) fps · \(params.bitrate / 1_000_000) Mbps · \(codec)"
     }
 
     public static func matching(resolution: UInt16, fps: UInt16, bitrate: UInt32, codec: String) -> Self {
@@ -161,6 +158,18 @@ struct AppProjection: Equatable, Sendable {
     }
 }
 
+enum AppWindowClosePolicy: String, Codable, CaseIterable, Sendable {
+    case mirrorOnly, stopApp, ask
+
+    var title: String {
+        switch self {
+        case .mirrorOnly: return "仅停止投屏"
+        case .stopApp: return "同时关闭应用"
+        case .ask: return "每次询问"
+        }
+    }
+}
+
 /// Separate per-device & global-default configuration for Application Mirroring windows.
 /// Kept completely isolated from full-device `MirrorLaunchOptions` so changing app quality
 /// never mutates full-device settings or audio/privacy permissions.
@@ -170,6 +179,13 @@ struct AppMirrorOptions: Codable, Equatable, Sendable {
     var selectedBitrate: UInt32 = 8_000_000
     var selectedCodec = "h264"
     var preferMuMuNativeDisplay = true
+
+    // Keep existing v1 preferences decodable, including custom quality and display source.
+    var savedClosePolicy: AppWindowClosePolicy?
+    var closePolicy: AppWindowClosePolicy {
+        get { savedClosePolicy ?? .mirrorOnly }
+        set { savedClosePolicy = newValue == .mirrorOnly ? nil : newValue }
+    }
 
     var qualityPreset: MirrorQualityPreset {
         MirrorQualityPreset.matching(
@@ -192,7 +208,7 @@ struct AppMirrorOptions: Codable, Equatable, Sendable {
         let res = selectedResolution == 0 ? "原生原画" : "\(selectedResolution)P"
         let fps = selectedFps == 0 ? "自适应帧率" : "\(selectedFps) fps"
         let mbps = "\(selectedBitrate / 1_000_000) Mbps"
-        return "\(res) · \(fps) · \(mbps) · \(selectedCodec.uppercased())"
+        return "\(res) · \(fps) · \(mbps) · \(VideoEncoders.name(selectedCodec))"
     }
 }
 
@@ -242,7 +258,7 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
         let res = selectedResolution == 0 ? "原生原画" : "最长边 \(selectedResolution) px"
         let fps = selectedFps == 0 ? "自适应帧率" : "\(selectedFps) fps"
         let mbps = "\(selectedBitrate / 1_000_000) Mbps"
-        return "\(res) · \(fps) · \(mbps) · \(selectedCodec.uppercased())"
+        return "\(res) · \(fps) · \(mbps) · \(VideoEncoders.name(selectedCodec))"
     }
 
     func applyingAppOptions(_ appOptions: AppMirrorOptions) -> Self {

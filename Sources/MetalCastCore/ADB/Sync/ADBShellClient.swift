@@ -527,6 +527,43 @@ public struct ADBShellClient: Sendable {
         }
     }
 
+    /// A nil source creates one directory. A rename must never replace a file or move it inside a directory.
+    static func nameChangeScript(root: String, directory: [Data], source: ADBRemoteEntry?, name: String) throws -> String {
+        let target = Data(name.utf8)
+        try ADBPathUtils.validateUploadFileName(name)
+        _ = try ADBPathUtils.buildSyncPathBytes(physicalRoot: root, components: directory + [target])
+        let components = directory + [target] + (source.map { [$0.rawNameBytes] } ?? [])
+        guard !components.contains(where: { String(decoding: $0, as: UTF8.self).lowercased().hasPrefix(".metalcast-") }) else {
+            throw ADBFileError.invalidFileName("保留的传输临时路径")
+        }
+        let parent = try ADBPathUtils.buildRemotePath(physicalRoot: root, components: directory)
+        let destination = try ADBPathUtils.escapeShellSingleQuoted(name)
+        let guardScript = """
+        cd -P -- \(try ADBPathUtils.escapeShellSingleQuoted(parent)) 2>/dev/null || exit 20
+        p=$(pwd -P && echo x) || exit 20
+        [ "$p" = \(try ADBPathUtils.escapeShellSingleQuoted(parent + "\nx")) ] || exit 20
+        dst=\(destination)
+        [ ! -e "$dst" ] && [ ! -L "$dst" ] || exit 21
+        """
+        guard let source else {
+            return guardScript + "\nmkdir -- \"$dst\" || exit 23"
+        }
+        let old = try ADBPathUtils.validateComponent(source.rawNameBytes)
+        _ = try ADBPathUtils.buildSyncPathBytes(physicalRoot: root, components: directory + [source.rawNameBytes])
+        guard source.isLosslessUTF8, !source.isRestricted, source.kind == .regular || source.kind == .directory,
+              !(directory.isEmpty && old.lowercased() == "android"), source.rawNameBytes != target else {
+            throw ADBFileError.invalidFileName("无法重命名此项目，请检查原名称和新名称")
+        }
+        let typeCheck = source.kind == .directory ? "-d" : "-f"
+        return """
+        \(guardScript)
+        src=\(try ADBPathUtils.escapeShellSingleQuoted(old))
+        [ ! -L "$src" ] && [ \(typeCheck) "$src" ] || exit 22
+        mv -nT -- "$src" "$dst" || exit 23
+        [ ! -e "$src" ] && [ ! -L "$src" ] && [ ! -L "$dst" ] && [ \(typeCheck) "$dst" ] || exit 24
+        """
+    }
+
     // MARK: - Helpers
 
     private func sendFrame(

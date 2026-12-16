@@ -200,15 +200,7 @@ struct DeviceSettingsView: View {
                                 )
                             }
 
-                            labeledSegment("Android 视频编码（Mac 使用 VideoToolbox 解码）") {
-                                MCSegmentedControl(
-                                    options: [
-                                        .init("H.264（高兼容）", value: "h264"),
-                                        .init("H.265（省带宽）", value: "h265")
-                                    ],
-                                    selection: isAppConfig ? app.selectedCodec : full.selectedCodec
-                                )
-                            }
+                            videoEncoding(isAppConfig ? app.selectedCodec : full.selectedCodec)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -245,8 +237,55 @@ struct DeviceSettingsView: View {
         }
     }
 
+    private func videoEncoding(_ requested: Binding<String>) -> some View {
+        let available = session.videoEncoders[device.id]
+        return labeledSegment("Android 视频编码（Mac 使用 VideoToolbox 解码）") {
+            if let available, !available.h264 || !available.h265 {
+                if let codec = available.resolved(requested.wrappedValue) {
+                    HStack {
+                        MCPillBadge(VideoEncoders.name(codec), tone: .accent)
+                        Text("此设备的所有画质预设都使用该编码。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MCTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text(VideoEncoders.noCompatibleCodec)
+                        .font(.system(size: 12)).foregroundStyle(MCTheme.warning)
+                }
+            } else {
+                MCSegmentedControl(
+                    options: [
+                        .init("H.264（高兼容）", value: "h264"),
+                        .init("H.265（省带宽）", value: "h265")
+                    ],
+                    selection: requested
+                )
+                if requested.wrappedValue == "h265" {
+                    Text("首帧前若 H.265 编码失败，将用 H.264 重试一次。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MCTheme.textSecondary)
+                }
+            }
+        }
+    }
+
     private var appIsolationBoundariesCard: some View {
         VStack(alignment: .leading, spacing: 11) {
+            Text("关闭应用投屏窗口时")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(MCTheme.textPrimary)
+            MCSegmentedControl(
+                options: AppWindowClosePolicy.allCases.map { .init($0.title, value: $0) },
+                selection: app.closePolicy
+            )
+            Text("对本设备当前和新开的窗口生效。关闭应用会强制停止对应用户下的应用，其他屏幕上的同一应用也会退出，未保存的内容可能丢失。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(session.appOptions.closePolicy == .stopApp ? MCTheme.warning : MCTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
             HStack {
                 Text("应用窗口安全与输入边界")
                     .font(.system(size: 14, weight: .bold))
@@ -259,7 +298,7 @@ struct DeviceSettingsView: View {
                 Text("• 应用投屏不转发音频、不自动同步剪贴板、不接管物理屏电源与整机键鼠映射。")
                 Text("• 中文输入法与 ⌘V 粘贴需要单次授权，关闭或重连窗口即自动失效。")
                 Text("• 窗口几何与停靠栏布局按「设备 + Android 用户 ID + 包名」分别记忆。")
-                Text("• 关闭单个应用窗口只释放该窗口任务，不影响其他设备或同设备的其他应用窗口。")
+                Text("• 断线、重连、切换整机投屏或退出 MetalCast 时，不会强制停止应用。")
             }
             .font(.system(size: 12))
             .foregroundColor(MCTheme.textSecondary)
@@ -277,7 +316,7 @@ struct DeviceSettingsView: View {
                 openApps()
             } label: {
                 HStack {
-                    Text("前往「应用与分身」启动或设置单次选项")
+                    Text("前往「应用管理」启动或设置单次选项")
                     Spacer()
                     Image(systemName: "arrow.right")
                 }
