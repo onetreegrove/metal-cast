@@ -492,12 +492,26 @@ public actor ADBManager {
         }
     }
 
-    /// Installs an APK silently
-    public func installApk(serial: String, transportId: String? = nil, apkPath: String) async throws {
-        let result = try await runner.run(args: Self.target(serial, transportId) + ["install", "-r", apkPath])
-        guard result.exitCode == 0 && result.stdout.contains("Success") else {
-            throw ADBError.commandFailed(result.stderr.isEmpty ? result.stdout : result.stderr)
+    /// Bind even serial-only callers to a concrete transport before choosing a user.
+    func installDevice(serial: String, transportId: String?) async throws -> ADBDevice {
+        if let transportId, !transportId.isEmpty {
+            return ADBDevice(serial: serial, state: .device, transportId: transportId)
         }
+        let matches = try await getDevices().filter { $0.serial == serial && $0.state == .device }
+        guard matches.count == 1, let match = matches.first else { throw ADBError.commandFailed("无法确认安装设备") }
+        return match
+    }
+
+    public func activeAppUser(on device: ADBDevice) async throws -> Int {
+        let target = try await installDevice(serial: device.serial, transportId: device.transportId)
+        return try await currentAppUser(target)
+    }
+
+    public func installApk(serial: String, transportId: String? = nil, apkPath: String, user: Int? = nil) async throws {
+        let device = try await installDevice(serial: serial, transportId: transportId)
+        let target: Int
+        if let user { target = user } else { target = try await currentAppUser(device) }
+        try await changePackage(.install(URL(fileURLWithPath: apkPath)), on: device, user: target)
     }
 
     /// Builds the argument vector passed to `adb` for launching `scrcpy-server`.
@@ -652,6 +666,7 @@ public actor ADBManager {
 }
 
 public enum ADBError: LocalizedError, Sendable {
+    case appUserChanged
     case commandFailed(String)
     case pushFailed(String)
     case reverseFailed(String)
@@ -659,6 +674,7 @@ public enum ADBError: LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .appUserChanged: return "Android 用户已切换，已取消操作并请求刷新应用列表"
         case .commandFailed(let msg): return "ADB 命令执行失败: \(msg)"
         case .pushFailed(let msg): return "ADB 推送文件失败: \(msg)"
         case .reverseFailed(let msg): return "ADB 反向代理失败: \(msg)"

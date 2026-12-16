@@ -1,0 +1,164 @@
+import Foundation
+
+/// Display IDs come from the log pipe of this session's own scrcpy process.
+/// Never guess from the newest display on a device with concurrent launches.
+public struct VirtualDisplayLog: Sendable {
+    private var pending = ""
+    public init() {}
+
+    public mutating func feed(_ text: String) -> Int? {
+        pending += text
+        defer { pending = String(pending.suffix(512)) }
+        guard let header = pending.range(of: #"\[server\] INFO: New display: [^\r\n]*?\(id=[1-9][0-9]*\)"#, options: .regularExpression),
+              let id = Int(pending[header].dropLast().split(separator: "=").last ?? ""), id > 0 else { return nil }
+        pending.removeSubrange(..<header.upperBound)
+        return id
+    }
+}
+
+/// PackageManager's normal launch order, including TV-only apps. The inventory
+/// and the component passed to am start must agree, even for secondary users.
+struct AppLauncher {
+    static let categories = ["INFO", "LAUNCHER", "LEANBACK_LAUNCHER"]
+    let package: String
+    let component: String
+    let category: String
+
+    static func intent(_ category: String) -> [String] {
+        ["-a", "android.intent.action.MAIN", "-c", "android.intent.category." + category]
+    }
+
+    init?(_ line: Substring, category: String) {
+        let value = line.trimmingCharacters(in: .whitespaces)
+        guard value.range(of: #"\A[A-Za-z][A-Za-z0-9_.]+/\.?[A-Za-z_$][A-Za-z0-9_$.]*\z"#,
+                          options: .regularExpression) != nil, let slash = value.firstIndex(of: "/") else { return nil }
+        self.package = String(value[..<slash])
+        self.component = value
+        self.category = category
+    }
+}
+
+private struct ActivityRecord {
+    let user: String
+    let package: String
+    let activity: String
+    let task: String
+
+    init?(_ line: Substring) {
+        guard let start = line.range(of: "ActivityRecord{") else { return nil }
+        let fields = line[start.upperBound...].prefix { $0 != "}" }.split(whereSeparator: \.isWhitespace)
+        guard fields.count >= 4, let slash = fields[2].firstIndex(of: "/"),
+              fields[3].first == "t", Int(fields[3].dropFirst()) != nil else { return nil }
+        user = String(fields[1])
+        package = String(fields[2][..<slash])
+        activity = String(fields[2][fields[2].index(after: slash)...])
+        task = String(fields[3])
+    }
+
+    var isPermissionDialog: Bool {
+        let controllers = ["com.android.permissioncontroller", "com.google.android.permissioncontroller",
+                           "com.android.packageinstaller", "com.google.android.packageinstaller"]
+        return controllers.contains(package) &&
+            (activity == ".permission.ui.GrantPermissionsActivity" ||
+             controllers.contains { activity == $0 + ".permission.ui.GrantPermissionsActivity" })
+    }
+}
+
+extension ADBManager {
+    func launchers(user: Int, on device: ADBDevice, package: String? = nil) async throws -> [String: AppLauncher] {
+        var result = [String: AppLauncher]()
+        for category in AppLauncher.categories {
+            let args = ["shell", "cmd", "package", "query-activities", "--components", "--user", String(user)]
+                + AppLauncher.intent(category) + (package.map { ["-p", $0] } ?? [])
+            let output = try await appCommand(device, args)
+            for line in output.split(whereSeparator: \.isNewline) {
+                guard let entry = AppLauncher(line, category: category),
+                      package == nil || entry.package == package else { continue }
+                if package != nil { return [entry.package: entry] }
+                if result[entry.package] == nil { result[entry.package] = entry }
+            }
+        }
+        return result
+    }
+
+    enum DisplayMatch: Equatable {
+        case target, permissionController(String), missing
+    }
+
+    static func displayMatch(_ output: String, app: AndroidApp, display: Int) -> DisplayMatch {
+        guard display > 0 else { return .missing }
+        var inDisplay = false
+        var top: ActivityRecord?
+        var targetTasks = Set<String>()
+        let user = "u\(app.space.user)"
+        for line in output.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("Display #") {
+                if inDisplay { break }
+                inDisplay = Int(line.dropFirst("Display #".count).prefix(while: \.isNumber)) == display
+            } else if inDisplay, let record = ActivityRecord(line) {
+                if line.contains("topResumedActivity=") {
+                    top = record
+                } else if line.contains("mResumedActivity:") {
+                    if top == nil { top = record }
+                } else if line.contains("Hist "), record.user == user, record.package == app.packageName {
+                    targetTasks.insert(record.task)
+                }
+            }
+        }
+        guard let top, top.user == user else { return .missing }
+        if top.package == app.packageName { return .target }
+        if top.isPermissionDialog && targetTasks.contains(top.task) { return .permissionController(top.package) }
+        return .missing
+    }
+
+    /// Always address the user's own display, including personal user zero.
+    public func launchInstance(_ app: AndroidApp, on device: ADBDevice, display: Int, restart: Bool) async throws {
+        guard display > 0, app.canLaunch, try await appCommand(device, ["get-serialno"]) == device.serial else {
+            throw ADBError.commandFailed("无法确认应用投屏的目标设备或虚拟屏")
+        }
+        let user = String(app.space.user)
+        try await validateSpace(app.space, device: device)
+        guard try await isInstalled(app, on: device, in: app.space.user, matchVersion: false) else {
+            throw ADBError.commandFailed("应用实例不可用，请刷新应用列表")
+        }
+        guard let launcher = try await launchers(user: app.space.user, on: device, package: app.packageName)[app.packageName]
+        else { throw ADBError.commandFailed("找不到指定用户的应用启动入口") }
+        try await verifyAppUser(device, expected: app.space.parent)
+        try Task.checkCancellation()
+        if restart {
+            let stop = try await appCommand(device, ["shell", "am", "force-stop", "--user", user, app.packageName])
+            guard !stop.contains("Error"), !stop.contains("Exception") else {
+                throw ADBError.commandFailed("未能停止指定用户下的应用")
+            }
+        }
+        try Task.checkCancellation()
+        // Quote the validated component to preserve '$' in nested activity names.
+        if restart { try await verifyAppUser(device, expected: app.space.parent) }
+        try await startActivity(device, args: ["--user", user, "--display", String(display)]
+            + AppLauncher.intent(launcher.category) + ["-f", "0x10200000", "-n", "'\(launcher.component)'"])
+        let deadline = ContinuousClock.now + .seconds(6)
+        repeat {
+            try Task.checkCancellation()
+            let summary = try await appCommand(device, ["shell",
+                "dumpsys activity activities | grep -E '^Display #|topResumedActivity=|mResumedActivity:|Hist +#[0-9]+: ActivityRecord'"], timeout: 6)
+            switch Self.displayMatch(summary, app: app, display: display) {
+            case .target:
+                try await verifyAppUser(device, expected: app.space.parent)
+                return
+            case .permissionController(let package):
+                // Never approve a dialog. Only expose it if Android owns the
+                // controller and the target app is underneath it in the same task.
+                let systems = try await packages(on: device, user: app.space.user, system: true, filter: package)
+                if systems.split(whereSeparator: \.isNewline).contains(where: {
+                    $0.split(whereSeparator: \.isWhitespace).first == "package:\(package)"
+                }) {
+                    try await verifyAppUser(device, expected: app.space.parent)
+                    return
+                }
+            case .missing: break
+            }
+            try await Task.sleep(for: .milliseconds(350))
+        } while ContinuousClock.now < deadline
+        throw ADBError.commandFailed("未在指定虚拟屏确认「\(app.title)」的用户和包名，已停止该窗口")
+    }
+}

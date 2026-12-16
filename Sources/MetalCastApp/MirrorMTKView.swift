@@ -334,6 +334,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     }
 
     func pasteText(_ text: String) {
+        guard !isReadOnly, mirror?.canControl != false else { return }
         guard inputController.projection?.allowClipboardPaste != false else {
             showFeedback("本次应用投屏未允许剪贴板输入，请使用虚拟屏键盘")
             return
@@ -416,14 +417,31 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return !self.isReadOnly && self.mirror === mirror && mirror.canControl
         }
         Task { @MainActor [weak self] in
+            var installUser: Int?
+            if !packages.isEmpty {
+                do {
+                    let user = try await ADBManager.shared.activeAppUser(on: device)
+                    guard canContinue(), AppManagerModel.confirmInstall(packages, on: device, user: user) else { return }
+                    installUser = user
+                } catch {
+                    self?.showFeedback(error.localizedDescription)
+                    return
+                }
+            }
             for package in packages {
+                guard let installUser else { return }
                 guard canContinue() else { return }
                 self?.showFeedback("正在安装 \(package.lastPathComponent)")
                 do {
-                    try await SessionManager.shared.installDroppedAPK(package, on: device)
+                    try await SessionManager.shared.installDroppedAPK(package, on: device, user: installUser)
                     self?.showFeedback("已安装 \(package.lastPathComponent)")
-                    AppManagerWindowCoordinator.shared.refreshAfterInstall(on: device)
+                    AppManagerWindowCoordinator.shared.refreshCatalog(on: device)
                 } catch {
+                    if case ADBError.appUserChanged = error {
+                        SessionManager.shared.appUserChanged(on: device)
+                        self?.showFeedback(error.localizedDescription)
+                        return
+                    }
                     self?.showFeedback("安装失败 · \(error.localizedDescription)")
                 }
             }

@@ -3,18 +3,46 @@ import Foundation
 public enum AppPackageChange: Sendable {
     case install(URL)
     case uninstall(AndroidApp)
+    case setUpProfile(URL)
+    case updateHelper(URL, target: AppSpace, version: Int)
+    case createCopy(AndroidApp, target: AppSpace)
 }
 
 public struct AndroidAppCatalog: Sendable {
     public let user: Int
     public let apps: [AndroidApp]
     public let launchWarning: String?
+    public let profile: MetalCastProfile
+    public let helperVersion: Int?
 
-    /// Package Manager supplies the inventory and the uninstall boundary. scrcpy supplies labels
-    /// and launchability only. A package without a launcher must still be manageable.
+    init(user: Int, apps: [AndroidApp], launchWarning: String?, profile: MetalCastProfile, helperVersion: Int? = nil) {
+        self.user = user
+        self.apps = apps
+        self.launchWarning = launchWarning
+        self.profile = profile
+        self.helperVersion = helperVersion
+    }
+
+    public func isUnavailable(_ app: AndroidApp) -> Bool {
+        if case .unavailable(let space, _) = profile { return app.space == space }
+        return false
+    }
+
+    public func showingPausedCopies(from previous: Self?) -> Self {
+        guard case .unavailable(let space, _) = profile, let previous, previous.user == user else { return self }
+        let paused = previous.apps.filter { $0.space == space }
+        return Self(user: user, apps: apps + paused, launchWarning: launchWarning, profile: profile)
+    }
+
+    public func copyExists(for app: AndroidApp) -> Bool {
+        apps.contains { $0.packageName == app.packageName && $0.space.badge != nil }
+    }
+
+    /// Keep non-launchable packages visible for management. scrcpy provides
+    /// labels only. Launchability is resolved per Android user.
     static func merge(user: Int, thirdParty: String, system: String, launchers: [AndroidApp],
-                      warning: String? = nil) -> Self {
-        let labels = Dictionary(launchers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                      warning: String? = nil, space: AppSpace? = nil, launchable: Set<String>? = nil) -> Self {
+        let labels = Dictionary(launchers.map { ($0.packageName, $0) }, uniquingKeysWith: { a, _ in a })
         var entries: [String: AndroidApp] = [:]
         for (text, isSystem) in [(thirdParty, false), (system, true)] {
             for line in text.split(whereSeparator: \.isNewline) where line.hasPrefix("package:") {
@@ -25,7 +53,8 @@ public struct AndroidAppCatalog: Sendable {
                 let version = parts.first { $0.hasPrefix("versionCode:") }.map { String($0.dropFirst(12)) }
                 entries[id] = AndroidApp(packageName: id, name: launcher?.name ?? id,
                                          isSystem: isSystem || launcher?.isSystem == true,
-                                         canLaunch: launcher != nil, versionCode: version)
+                                         canLaunch: launchable?.contains(id) ?? (launcher != nil),
+                                         versionCode: version, space: space ?? .personal(user))
             }
         }
         let sorted = entries.values.sorted {
@@ -33,33 +62,76 @@ public struct AndroidAppCatalog: Sendable {
             if $0.name == $1.name { return $0.id < $1.id }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-        return Self(user: user, apps: sorted, launchWarning: warning)
+        return Self(user: user, apps: sorted, launchWarning: warning, profile: .needsSetup)
     }
 }
 
 extension ADBManager {
-    private func appCommand(_ device: ADBDevice, _ args: [String], timeout: TimeInterval = 15,
-                            expectSuccess: Bool = false) async throws -> String {
+    func appCommand(_ device: ADBDevice, _ args: [String], timeout: TimeInterval = 15,
+                    expectSuccess: Bool = false) async throws -> String {
         guard let id = device.transportId, !id.isEmpty else {
             throw ADBError.commandFailed("缺少设备连接编号，请重新连接设备")
         }
         let result = try await runCommand(args: ["-t", id] + args, timeout: timeout,
                                           timeoutMessage: "应用操作超时，请在手机上确认结果后刷新")
         let output = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = [result.stderr, output].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        // Android's am start can report a failure on stderr with exit status 0.
+        // Match diagnostic lines, never a substring of a component or a benign Warning.
+        let errorLine = reason.split(whereSeparator: \.isNewline).first { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            return line.hasPrefix("Error:") || line.hasPrefix("Error type ") || line.hasPrefix("Exception occurred")
+                || line.hasPrefix("Security exception:") || line.hasPrefix("java.lang.") && line.contains("Exception")
+                || line.hasPrefix("Failure [")
+        }
+        if let errorLine {
+            let detail = errorLine.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+                ? "APK 签名不匹配，请使用同一签名的安装包。请保留工作资料。" : String(errorLine.prefix(500))
+            throw ADBError.commandFailed(detail)
+        }
         guard result.exitCode == 0, !expectSuccess || output.split(whereSeparator: \.isNewline).contains("Success") else {
-            let reason = [result.stderr, output].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             throw ADBError.commandFailed(reason.isEmpty ? "设备未确认操作成功，请刷新列表" : String(reason.prefix(500)))
         }
         return output
     }
 
-    private func currentAppUser(_ device: ADBDevice) async throws -> Int {
+    @discardableResult
+    func startActivity(_ device: ADBDevice, args: [String]) async throws -> String? {
+        try Task.checkCancellation()
+        let output = try await appCommand(device, ["shell", "am", "start"] + args)
+        guard output.contains("Starting:"), !output.contains("Status: timeout") else {
+            throw ADBError.commandFailed("系统未确认应用启动，请在手机上检查")
+        }
+        let activity = output.split(whereSeparator: \.isNewline).first { $0.hasPrefix("Activity: ") }
+        return activity.map { String($0.dropFirst("Activity: ".count)) }
+    }
+
+    private func openProfileHelper(_ device: ADBDevice, user: Int) async throws {
+        let target = ["-W", "--user", String(user)]
+        let component = ["-n", MetalCastProfile.helperPackage + "/.MainActivity"]
+        var activity = try await startActivity(device, args: target + component)
+        if activity?.hasPrefix("com.android.managedprovisioning/") == true {
+            // Updating the APK can leave Android's old setup dialog at the top
+            // of the task. Open the helper separately without dismissing it.
+            try await verifyAppUser(device, expected: user)
+            activity = try await startActivity(device, args: target + ["-f", "0x18000000"] + component)
+        }
+        if let activity, !activity.hasPrefix(MetalCastProfile.helperPackage + "/") {
+            throw ADBError.commandFailed("辅助程序未能显示，请在手机上打开 MetalCast Helper")
+        }
+    }
+
+    func verifyAppUser(_ device: ADBDevice, expected: Int) async throws {
+        guard try await currentAppUser(device) == expected else { throw ADBError.appUserChanged }
+    }
+
+    func currentAppUser(_ device: ADBDevice) async throws -> Int {
         let output = try await appCommand(device, ["shell", "am", "get-current-user"])
         guard let user = Int(output), user >= 0 else { throw ADBError.commandFailed("无法确认当前 Android 用户") }
         return user
     }
 
-    private func packages(on device: ADBDevice, user: Int, system: Bool, filter: String? = nil) async throws -> String {
+    func packages(on device: ADBDevice, user: Int, system: Bool, filter: String? = nil) async throws -> String {
         var args = ["shell", "pm", "list", "packages", system ? "-s" : "-3", "--show-versioncode", "--user", String(user)]
         if let filter { args.append(filter) }
         let output = try await appCommand(device, args)
@@ -73,11 +145,13 @@ extension ADBManager {
         let user = try await currentAppUser(device)
         async let thirdParty = packages(on: device, user: user, system: false)
         async let system = packages(on: device, user: user, system: true)
-        var launchers: [AndroidApp] = []
+        var labels: [AndroidApp] = []
+        var launchable = Set<String>()
         var warning: String?
         if let serverPath {
             do {
-                launchers = try await listMirrorApps(on: device, serverPath: serverPath)
+                labels = try await listMirrorApps(on: device, serverPath: serverPath)
+                launchable = Set(try await launchers(user: user, on: device).keys)
             } catch {
                 try Task.checkCancellation()
                 warning = error.localizedDescription
@@ -86,37 +160,73 @@ extension ADBManager {
             warning = "未找到 scrcpy-server，暂时只能管理应用"
         }
         let inventory = try await (thirdParty, system)
-        guard try await currentAppUser(device) == user else {
-            throw ADBError.commandFailed("Android 用户已切换，请刷新列表")
+        let main = AndroidAppCatalog.merge(user: user, thirdParty: inventory.0, system: inventory.1,
+                                           launchers: labels, warning: warning, launchable: launchable)
+        let result = try await addingCopies(to: main, device: device)
+        try await verifyAppUser(device, expected: user)
+        return result
+    }
+
+    public func validateRemoval(_ app: AndroidApp, on device: ADBDevice, user: Int) async throws {
+        guard app.canRemove, app.space.parent == user,
+              try await appCommand(device, ["get-serialno"]) == device.serial else {
+            throw ADBError.commandFailed("目标设备、应用或用户不可移除")
         }
-        return AndroidAppCatalog.merge(user: user, thirdParty: inventory.0, system: inventory.1,
-                                       launchers: launchers, warning: warning)
+        try await validateSpace(app.space, device: device)
+        guard try await isInstalled(app, on: device, in: app.space.user, matchVersion: true) else {
+            throw ADBError.commandFailed("应用已变更或不可卸载，请刷新列表")
+        }
     }
 
     public func changePackage(_ change: AppPackageChange, on device: ADBDevice, user: Int) async throws {
         // Never retarget a destructive action to a new transport or Android profile.
-        guard try await appCommand(device, ["get-serialno"]) == device.serial,
-              try await currentAppUser(device) == user else {
-            throw ADBError.commandFailed("目标设备或 Android 用户已变化，请重新打开应用管理")
+        if case .uninstall(let app) = change {
+            try await validateRemoval(app, on: device, user: user)
+        } else {
+            guard try await appCommand(device, ["get-serialno"]) == device.serial else {
+                throw ADBError.commandFailed("目标设备已变化，请重新打开应用管理")
+            }
+            try await verifyAppUser(device, expected: user)
         }
         let args: [String]
         switch change {
-        case .install(let url):
+        case .setUpProfile(let url), .install(let url), .updateHelper(let url, _, _):
             guard url.isFileURL, url.pathExtension.lowercased() == "apk",
                   try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
                 throw ADBError.commandFailed("请选择本地 APK 文件")
             }
-            args = ["install", "-r", "--user", String(user), url.path]
-        case .uninstall(let app):
-            guard !app.isSystem else { throw ADBError.commandFailed("不能卸载系统应用") }
-            // pm's filter is a substring. Require an exact, still third-party package match.
-            let rows = try await packages(on: device, user: user, system: false, filter: app.id)
-            let fresh = AndroidAppCatalog.merge(user: user, thirdParty: rows, system: "", launchers: [])
-            guard fresh.apps.contains(where: { $0.id == app.id && $0.versionCode == app.versionCode }) else {
-                throw ADBError.commandFailed("应用已变更或不可卸载，请刷新列表")
+            if case .setUpProfile = change {
+                let state = try await profileInventory(device, parent: user)
+                guard state.work == .needsSetup else { throw ADBError.commandFailed("工作资料状态已变化，请刷新") }
             }
-            args = ["shell", "pm", "uninstall", "--user", String(user), app.id]
+            var installUser = user
+            if case .updateHelper(_, let space, let version) = change {
+                guard case .work = space, space.parent == user else { throw ADBError.commandFailed("工作资料已变化") }
+                try await validateSpace(space, device: device)
+                let installed = try await helperVersion(on: device, user: space.user)
+                guard let installed, version > installed else {
+                    throw ADBError.commandFailed("无法确认需要更新辅助程序，请刷新应用列表")
+                }
+                installUser = space.user
+            }
+            args = ["install", "-r", "--user", String(installUser), url.path]
+        case .createCopy(let app, let target):
+            try await createCopy(app, target: target, parent: user, on: device)
+            return
+        case .uninstall(let app):
+            args = ["shell", "pm", "uninstall", "--user", String(app.space.user), app.packageName]
         }
+        try await verifyAppUser(device, expected: user)
+        try Task.checkCancellation()
         _ = try await appCommand(device, args, timeout: 180, expectSuccess: true)
+        if case .setUpProfile = change {
+            try await verifyAppUser(device, expected: user)
+            try await openProfileHelper(device, user: user)
+        } else if case .updateHelper(_, let space, let version) = change {
+            try await validateSpace(space, device: device)
+            guard try await helperVersion(on: device, user: space.user) == version else {
+                throw ADBError.commandFailed("未能确认辅助程序更新，请刷新查看版本")
+            }
+        }
     }
 }

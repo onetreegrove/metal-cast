@@ -1,5 +1,31 @@
 import Foundation
 
+public enum AppSpace: Equatable, Sendable {
+    case personal(Int)
+    case work(user: Int, parent: Int)
+    case native(user: Int, parent: Int)
+
+    public var user: Int {
+        switch self {
+        case .personal(let id), .work(let id, _), .native(let id, _): return id
+        }
+    }
+
+    public var parent: Int {
+        switch self {
+        case .personal(let id), .work(_, let id), .native(_, let id): return id
+        }
+    }
+
+    public var badge: String? {
+        switch self {
+        case .personal: return nil
+        case .work: return "分身"
+        case .native: return "系统分身"
+        }
+    }
+}
+
 /// A package installed for one Android user, optionally with a launcher entry.
 public struct AndroidApp: Identifiable, Equatable, Sendable {
     public let packageName: String
@@ -7,9 +33,20 @@ public struct AndroidApp: Identifiable, Equatable, Sendable {
     public let isSystem: Bool
     public let canLaunch: Bool
     public let versionCode: String?
-    public var id: String { packageName }
+    public let space: AppSpace
+    /// Retain legacy recent entries and window positions for user zero only.
+    public var id: String { space.user == 0 ? packageName : "u\(space.user):\(packageName)" }
+    public var title: String { space.badge.map { "\(name) · \($0)" } ?? name }
+    public var isHelper: Bool { packageName == MetalCastProfile.helperPackage }
+    public var canRemove: Bool {
+        if case .native = space { return false }
+        return !isSystem && !isHelper
+    }
 
-    public init?(packageName: String, name: String, isSystem: Bool, canLaunch: Bool = true, versionCode: String? = nil) {
+    public init?(packageName: String, name: String, isSystem: Bool, canLaunch: Bool = true,
+                 versionCode: String? = nil, space: AppSpace = .personal(0)) {
+        guard space.parent >= 0, space.user >= 0,
+              space.badge == nil || (space.user > 0 && space.user != space.parent) else { return nil }
         // START_APP has a one-byte length and interprets "+" and "?" as commands.
         guard packageName.utf8.count <= Int(UInt8.max),
               (isSystem && !canLaunch && packageName == "android") ||
@@ -20,6 +57,7 @@ public struct AndroidApp: Identifiable, Equatable, Sendable {
         self.isSystem = isSystem
         self.canLaunch = canLaunch
         self.versionCode = versionCode
+        self.space = space
     }
 
     public static func parseList(_ output: String) -> [AndroidApp] {

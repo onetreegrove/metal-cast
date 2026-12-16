@@ -4,10 +4,12 @@ import MetalCastCore
 /// Reserve the target synchronously, including during startup and asynchronous cleanup.
 struct MirrorSessionKey: Hashable {
     let deviceID: ADBDevice.ID
+    let userID: Int?
     let packageName: String?
 
     init(_ device: ADBDevice, app: AndroidApp? = nil) {
         deviceID = device.id
+        userID = app?.space.user
         packageName = app?.packageName
     }
 }
@@ -52,7 +54,7 @@ public final class SessionManager: ObservableObject {
     }
     private var loadingOptions = false
     private let preferences: MirrorPreferenceStore
-    private let appService: ADBManager
+    let appService: ADBManager
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
     private(set) var generation: UInt64?
@@ -136,6 +138,25 @@ public final class SessionManager: ObservableObject {
         preferences.defaults.stringArray(forKey: "MetalCast.RecentApps." + device.serial) ?? []
     }
 
+    func profileReady(on device: ADBDevice, parent: Int) async throws -> Bool {
+        guard canManageApps(on: device) else { return false }
+        return try await appService.profileReady(on: device, parent: parent)
+    }
+
+    func copyAlias(for app: AndroidApp, on device: ADBDevice) -> String? {
+        preferences.defaults.string(forKey: "MetalCast.CopyAlias.\(device.serial).\(app.id)")
+    }
+
+    func setCopyAlias(_ alias: String?, for app: AndroidApp, on device: ADBDevice) {
+        guard app.space.badge != nil else { return }
+        preferences.defaults.set(alias, forKey: "MetalCast.CopyAlias.\(device.serial).\(app.id)")
+        if let mirror = session(for: device, app: app) {
+            mirror.mirrorWindowController?.updateDeviceName(mirror.title)
+            mirror.objectWillChange.send()
+        }
+        objectWillChange.send()
+    }
+
     func canManageApps(on device: ADBDevice) -> Bool {
         !terminating && isOnline(device) && device.transportId?.isEmpty == false &&
             switchingSerial != (wirelessAliases[device.serial] ?? device.serial)
@@ -149,15 +170,33 @@ public final class SessionManager: ObservableObject {
     /// The window is bound to its device even if another device is selected on the dashboard.
     func catalog(for device: ADBDevice, refresh: Bool) async throws -> AndroidAppCatalog {
         guard canManageApps(on: device) else { throw ADBError.commandFailed("设备已断开或正在切换连接") }
-        if !refresh, let list = appLists[device.id] { return list }
         let originalGeneration = generation
+        if !refresh, let cached = appLists[device.id], try await appService.activeAppUser(on: device) == cached.user,
+           generation == originalGeneration, canManageApps(on: device), !packageOperations.contains(device.id),
+           let current = appLists[device.id], current.user == cached.user { return current }
         let list = try await appService.appCatalog(on: device, serverPath: MirrorSession.resolveServerPath())
         try Task.checkCancellation()
         guard originalGeneration == generation, canManageApps(on: device) else {
             throw ADBError.commandFailed("设备连接已变化，请重新打开应用管理")
         }
-        appLists[device.id] = list
-        return list
+        let updated = list.showingPausedCopies(from: appLists[device.id])
+        appLists[device.id] = updated
+        for mirror in sessions(for: device) {
+            guard let app = mirror.projection?.app else { continue }
+            if app.space.parent != list.user || updated.isUnavailable(app)
+                || (app.space.badge != nil && !updated.apps.contains { $0.space == app.space && $0.id == app.id }) {
+                mirror.stop(failure: "应用所属的 Android 用户或分身状态已变化，请刷新后重新投屏")
+            }
+        }
+        return updated
+    }
+
+    func appUserChanged(on device: ADBDevice) {
+        appLists[device.id] = nil
+        for mirror in sessions(for: device) where mirror.projection != nil {
+            mirror.stop(failure: ADBError.appUserChanged.localizedDescription)
+        }
+        if self === SessionManager.shared { AppManagerWindowCoordinator.shared.refreshCatalog(on: device) }
     }
 
     private func beginPackageOperation(on device: ADBDevice) throws {
@@ -173,11 +212,10 @@ public final class SessionManager: ObservableObject {
         packageOperations.remove(device.id)
     }
 
-    /// Keep the original whole-device drag-and-drop install behavior, including serial fallback.
-    func installDroppedAPK(_ file: URL, on device: ADBDevice) async throws {
+    func installDroppedAPK(_ file: URL, on device: ADBDevice, user: Int) async throws {
         try beginPackageOperation(on: device)
         defer { finishPackageOperation(on: device) }
-        try await appService.installApk(serial: device.serial, transportId: device.transportId, apkPath: file.path)
+        try await appService.installApk(serial: device.serial, transportId: device.transportId, apkPath: file.path, user: user)
     }
 
     func changePackage(_ change: AppPackageChange, on device: ADBDevice, user: Int) async throws {
@@ -186,8 +224,13 @@ public final class SessionManager: ObservableObject {
         defer { finishPackageOperation(on: device) }
         let originalGeneration = generation
         if case .uninstall(let app) = change {
-            guard !app.isSystem else { throw ADBError.commandFailed("不能卸载系统应用") }
+            guard app.canRemove, app.space.parent == user else { throw ADBError.commandFailed("此应用不可移除") }
             if let target = session(for: device, app: app) {
+                // A stale list must not close a live window. The service rechecks
+                // the same identity after asynchronous display cleanup.
+                try await appService.validateRemoval(app, on: device, user: user)
+                try Task.checkCancellation()
+                guard target.isCurrent else { throw ADBError.commandFailed("投屏状态已变化，请刷新应用列表") }
                 target.stop()
                 await target.cleanupTask?.value
             }
@@ -198,6 +241,7 @@ public final class SessionManager: ObservableObject {
         }
         try await appService.changePackage(change, on: device, user: user)
         if case .uninstall(let app) = change {
+            setCopyAlias(nil, for: app, on: device)
             let recent = recentAppIDs(for: device).filter { $0 != app.id }
             preferences.defaults.set(recent, forKey: "MetalCast.RecentApps." + device.serial)
         }
@@ -216,7 +260,7 @@ public final class SessionManager: ObservableObject {
             failures[device.id] = "设备连接已变化或正在处理应用，请稍后重试"
             return
         }
-        // Only different applications on the same bound transport may share a phone.
+        // Different packages or user spaces on the same transport may share a phone.
         if let other = sessions.values.first(where: {
             (wirelessAliases[$0.device.serial] ?? $0.device.serial) == physicalKey &&
                 ($0.device.id != device.id || projection == nil || $0.projection == nil)
@@ -300,9 +344,12 @@ public final class SessionManager: ObservableObject {
         guard sessions[mirror.key] === mirror else { return }
         if focusedID == mirror.id { focusedID = nil }
         sessions.removeValue(forKey: mirror.key)
-        if mirror.projection != nil && failure != nil { appLists[mirror.device.id] = nil }
+        if let app = mirror.projection?.app, failure != nil, let list = appLists[mirror.device.id],
+           list.user == app.space.parent, !list.isUnavailable(app) {
+            appLists[mirror.device.id] = nil
+        }
         if let failure {
-            failures[mirror.device.id] = (mirror.projection.map { "\($0.app.name) · " } ?? "") + failure
+            failures[mirror.device.id] = (mirror.appTitle.map { "\($0) · " } ?? "") + failure
         }
         updateClipboardOwner()
     }

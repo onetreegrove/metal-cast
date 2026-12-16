@@ -116,7 +116,12 @@ final class MirrorSession: ObservableObject, Identifiable {
     let device: ADBDevice
     let projection: AppProjection?
     var key: MirrorSessionKey { MirrorSessionKey(device, app: projection?.app) }
-    var title: String { (projection.map { $0.app.name + " · " } ?? "") + device.mirrorTitle }
+    var appTitle: String? {
+        guard let app = projection?.app else { return nil }
+        guard let badge = app.space.badge, let alias = owner?.copyAlias(for: app, on: device) else { return app.title }
+        return "\(alias) · \(badge)"
+    }
+    var title: String { (appTitle.map { $0 + " · " } ?? "") + device.mirrorTitle }
     let generation: UInt64?
     let options: MirrorLaunchOptions
     let initiallyMuted: Bool
@@ -131,6 +136,9 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var receivedFrame = false
     private var startup = AppStartGate()
     private var appLaunchSent = false
+    private var displayLog = VirtualDisplayLog()
+    private(set) var displayID: Int?
+    private var instanceTask: Task<Void, Never>?
     private var encodingFailure: String?
     private var audioStatus = "关闭"
     private var launchTask: Task<Void, Never>?
@@ -148,7 +156,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     var isStreaming: Bool { phase == .streaming }
     var isCurrent: Bool { phase != .stopping && owner?.isBound(self) == true }
-    var canControl: Bool { isStreaming && isCurrent && !options.readOnlyMode }
+    var canControl: Bool { isStreaming && isCurrent && !options.readOnlyMode && instanceTask == nil }
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
          projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager) {
@@ -176,18 +184,54 @@ final class MirrorSession: ObservableObject, Identifiable {
         if restart {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "重启「\(app.name)」？"
-            alert.informativeText = "\(device.mirrorTitle) · \(app.id)\n将强制停止该应用并在原窗口启动。手机上同一应用的任务也会中断，未保存的内容可能丢失。"
+            alert.messageText = "重启「\(appTitle ?? app.title)」？"
+            alert.informativeText = "\(device.mirrorTitle) · 用户 \(app.space.user) · \(app.packageName)\n将强制停止此用户下的应用并在原窗口启动，未保存的内容可能丢失。"
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "重启应用")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
-        guard canControl, owner?.packageOperations.contains(device.id) == false, let connection else { return }
-        connection.sendControlMessage(.startApp(app, forceStop: restart)) { [weak self] sent in
-            Task { @MainActor [weak self] in
-                guard let self, self.isCurrent else { return }
-                let result = restart ? "已发送重启指令" : "已发送打开指令"
-                self.mirrorWindowController?.mtkView.showFeedback(sent ? result : "应用指令发送失败")
+        openConfirmedInstance(restart: restart)
+    }
+
+    func openConfirmedInstance(restart: Bool) {
+        guard canControl, owner?.packageOperations.contains(device.id) == false, let app = projection?.app else { return }
+        guard let displayID else {
+            mirrorWindowController?.mtkView.showFeedback("未确认虚拟屏编号，请重新投屏")
+            return
+        }
+        launchInstance(app, display: displayID, restart: restart)
+    }
+
+    private func launchInstance(_ app: AndroidApp, display: Int, restart: Bool) {
+        guard instanceTask == nil else { return }
+        if isStreaming {
+            mirrorWindowController?.mtkView.endManualInput()
+            mirrorWindowController?.mtkView.isReadOnly = true
+            mirrorWindowController?.mtkView.showFeedback(restart ? "正在重启应用…" : "正在打开应用…")
+        }
+        instanceTask = Task { [weak self] in
+            guard let self, self.isCurrent else { return }
+            defer {
+                self.instanceTask = nil
+                if self.isCurrent { self.mirrorWindowController?.mtkView.isReadOnly = self.options.readOnlyMode }
+            }
+            do {
+                guard let service = self.owner?.appService else { return }
+                try await service.launchInstance(app, on: self.device, display: display, restart: restart)
+                guard self.isCurrent else { return }
+                if self.isStreaming {
+                    self.mirrorWindowController?.mtkView.showFeedback(restart ? "应用已重启" : "应用已打开")
+                } else {
+                    self.appLaunchSent = true
+                    self.finishStartupIfReady()
+                }
+            } catch {
+                guard self.isCurrent else { return }
+                if case ADBError.appUserChanged = error {
+                    self.owner?.appUserChanged(on: self.device)
+                } else {
+                    self.stop(failure: error.localizedDescription)
+                }
             }
         }
     }
@@ -452,6 +496,12 @@ final class MirrorSession: ObservableObject, Identifiable {
                     }
                 },
                 onLog: { [weak self] log in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isCurrent, self.projection != nil, self.displayID == nil,
+                              let id = self.displayLog.feed(log) else { return }
+                        self.displayID = id
+                        self.finishStartupIfReady()
+                    }
                     let clean = log.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !clean.isEmpty {
                         print("📱 [Server Log] \(clean)")
@@ -510,19 +560,9 @@ final class MirrorSession: ObservableObject, Identifiable {
     private func finishStartupIfReady() {
         guard isCurrent, !isStreaming, activeProcess?.isRunning == true else { return }
         if let app = projection?.app, !appLaunchSent {
-            guard let connection, startup.claim() else { return }
-            statusMessage = "正在虚拟屏启动「\(app.name)」…"
-            connection.sendControlMessage(.startApp(app)) { [weak self] sent in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isCurrent else { return }
-                    guard sent else {
-                        self.stop(failure: "发送应用启动指令失败")
-                        return
-                    }
-                    self.appLaunchSent = true
-                    self.finishStartupIfReady()
-                }
-            }
+            guard let displayID, connection != nil, startup.claim() else { return }
+            statusMessage = "正在虚拟屏启动「\(appTitle ?? app.title)」…"
+            launchInstance(app, display: displayID, restart: false)
             return
         }
         guard receivedFrame, options.readOnlyMode || startup.hasControl else { return }
@@ -576,6 +616,8 @@ final class MirrorSession: ObservableObject, Identifiable {
         let launch = launchTask
         launchTask = nil
         launch?.cancel()
+        let instance = instanceTask
+        instance?.cancel()
         startupTimeout?.cancel()
         telemetryTask?.cancel()
 
@@ -598,6 +640,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         // Keep the device slot until startup has unwound, including any late process handle.
         cleanupTask = Task { [self] in
             await launch?.value
+            await instance?.value
             // Closing the control socket asks scrcpy to release this virtual display.
             // A killed host adb process may exit before Android finishes that release.
             if projection != nil, let process, process.isRunning {

@@ -40,7 +40,7 @@ final class MirrorWindowControls: NSView {
     }
 
     private let shouldSuppress: () -> Bool
-    private let titleText: String
+    private var titleText: String { titleLabel.stringValue }
     private let deviceKey: String
 
     private let capsuleHost = CapsuleHostView()
@@ -74,7 +74,6 @@ final class MirrorWindowControls: NSView {
     private var collapseAnimationGeneration: UInt64 = 0
 
     init(window: NSWindow, title: String = "", deviceKey: String, shouldSuppress: @escaping () -> Bool = { false }) {
-        self.titleText = title
         self.deviceKey = deviceKey
         self.shouldSuppress = shouldSuppress
 
@@ -106,6 +105,10 @@ final class MirrorWindowControls: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func updateTitle(_ title: String) {
+        titleLabel.stringValue = title
+    }
 
     // MARK: - Setup
 

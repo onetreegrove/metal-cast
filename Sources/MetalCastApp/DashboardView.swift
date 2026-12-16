@@ -548,7 +548,7 @@ public struct DashboardView: View {
         var body: some View {
             let stats = mirror.liveTelemetry
             HStack(spacing: 9) {
-                Text(mirror.projection?.app.name ?? "").lineLimit(1).fontWeight(.medium)
+                Text(mirror.appTitle ?? "").lineLimit(1).fontWeight(.medium)
                 if mirror.projection?.allowClipboardPaste == true {
                     Image(systemName: "doc.on.clipboard").help("已允许中文输入和手动粘贴")
                 }

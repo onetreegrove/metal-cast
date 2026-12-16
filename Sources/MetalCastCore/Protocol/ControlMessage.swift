@@ -127,6 +127,7 @@ public enum ControlMessage: Sendable {
             data.append(11) // TYPE_ROTATE_DEVICE
 
         case .startApp(let app, let forceStop):
+            guard app.space.user == 0 else { return Data() }
             let name = (forceStop ? "+" : "") + app.packageName
             guard let length = UInt8(exactly: name.utf8.count) else { return Data() }
             data.append(16) // TYPE_START_APP

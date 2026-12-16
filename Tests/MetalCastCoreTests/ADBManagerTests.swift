@@ -138,7 +138,11 @@ struct ADBManagerTests {
         let exe = try makeMockExecutable(in: dir, scriptBody: """
         shift 2
         echo "$*" >> "\(log.path)"
-        echo Success
+        case "$*" in
+          "-t 42 get-serialno") echo SERIAL ;;
+          "-t 42 shell am get-current-user") echo 7 ;;
+          *) echo Success ;;
+        esac
         """)
         let manager = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
         let device = ADBDevice(serial: "SERIAL", state: .device, transportId: "42")
@@ -151,12 +155,14 @@ struct ADBManagerTests {
         let args = ADBManager.buildServerArgs(serial: device.serial, transportId: "42", serverRemotePath: remote, powerOn: false)
         #expect(args.starts(with: ["-t", "42", "shell", "CLASSPATH=" + remote]))
         #expect(args.contains("power_on=false"))
-        try await manager.installApk(serial: device.serial, transportId: "42", apkPath: "app.apk")
+        let apk = dir.appendingPathComponent("app.apk")
+        try Data().write(to: apk)
+        try await manager.installApk(serial: device.serial, transportId: "42", apkPath: apk.path)
         try await manager.setLockedDeviceRotation(serial: device.serial, transportId: "42", rotation: 1)
         try await manager.removeReverse(serial: device.serial, transportId: "42", remoteSocket: "scrcpy_1234")
         try await manager.removeMirrorServer(from: device, id: id)
         let commands = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
-        #expect(commands.count == 6)
+        #expect(commands.filter { $0.contains(" install ") } == ["-t 42 install -r --user 7 \(apk.path)"])
         #expect(commands.allSatisfy { $0.hasPrefix("-t 42 ") })
         #expect(commands.contains("-t 42 reverse --remove localabstract:scrcpy_1234"))
         #expect(commands.last == "-t 42 shell rm -f \(remote)")

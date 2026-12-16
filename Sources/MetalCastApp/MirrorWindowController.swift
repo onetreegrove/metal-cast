@@ -16,7 +16,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private let projection: AppProjection?
     public let serial: String
     private let geometryKey: String
-    public let deviceName: String
+    public private(set) var deviceName: String
     public let isReadOnly: Bool
     public private(set) var isAudioEnabled: Bool
     var rendererReady: Bool { renderer != nil }
@@ -425,6 +425,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             applyWindowFrame(frame, animate: true)
         }
         saveWindowGeometry()
+    }
+
+    func updateDeviceName(_ name: String) {
+        deviceName = name
+        window?.title = "\(name) - MetalCast"
+        windowControls.updateTitle(name)
+        windowControls.toolTip = "\(name) · \(serial)"
     }
 
     func bind(to session: MirrorSession) {

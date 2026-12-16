@@ -20,10 +20,11 @@ struct ADBAppServiceTests {
             package:android.settings versionCode:34
             """, launchers: [launch, protected])
         #expect(catalog.user == 7 && catalog.apps.count == 6)
-        let chat = try #require(catalog.apps.first { $0.id == launch.id })
+        let chat = try #require(catalog.apps.first { $0.packageName == launch.packageName })
+        #expect(chat.id == "u7:com.example.chat" && chat.space == .personal(7))
         #expect(chat.canLaunch && chat.name == launch.name && !chat.isSystem && chat.versionCode == "10")
-        let background = try #require(catalog.apps.first { $0.id == "com.example.background" })
-        #expect(!background.canLaunch && background.name == background.id)
+        let background = try #require(catalog.apps.first { $0.packageName == "com.example.background" })
+        #expect(!background.canLaunch && background.name == background.packageName)
         #expect(catalog.apps.filter(\.isSystem).count == 4)
     }
 
@@ -72,10 +73,10 @@ struct ADBAppServiceTests {
         try Data().write(to: apk)
         try Data().write(to: invalid)
         try await service.changePackage(.install(apk), on: device, user: 7)
-        let valid = try #require(AndroidApp(packageName: "com.demo.client", name: "", isSystem: false, versionCode: "11"))
+        let valid = try #require(AndroidApp(packageName: "com.demo.client", name: "", isSystem: false, versionCode: "11", space: .personal(7)))
         try await service.changePackage(.uninstall(valid), on: device, user: 7)
         for (name, system, version) in [("com.demo", false, "11"), ("com.demo.client", true, "11"), ("com.demo.client", false, "10")] {
-            let app = try #require(AndroidApp(packageName: name, name: "", isSystem: system, versionCode: version))
+            let app = try #require(AndroidApp(packageName: name, name: "", isSystem: system, versionCode: version, space: .personal(7)))
             await #expect(throws: ADBError.self) {
                 try await service.changePackage(.uninstall(app), on: device, user: 7)
             }

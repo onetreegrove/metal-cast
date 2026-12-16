@@ -3,11 +3,12 @@ import MetalCastCore
 import SwiftUI
 
 enum AppTypeFilter: String, CaseIterable {
-    case user = "用户应用", system = "系统应用", all = "全部应用"
+    case user = "用户应用", copies = "应用分身", system = "系统应用", all = "全部应用"
 
     func filter(_ apps: [AndroidApp]) -> [AndroidApp] {
         switch self {
         case .user: return apps.filter { !$0.isSystem }
+        case .copies: return apps.filter { $0.space.badge != nil }
         case .system: return apps.filter(\.isSystem)
         case .all: return apps
         }
@@ -35,7 +36,7 @@ enum AppCategory: String, CaseIterable {
         }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return matches }
-        return matches.filter { $0.name.localizedCaseInsensitiveContains(term) || $0.id.localizedCaseInsensitiveContains(term) }
+        return matches.filter { $0.title.localizedCaseInsensitiveContains(term) || $0.packageName.localizedCaseInsensitiveContains(term) }
     }
 }
 
@@ -48,7 +49,13 @@ struct AppManagerView: View {
     @State private var dropping = false
 
     private var device: ADBDevice { model.device }
-    private var apps: [AndroidApp] { model.catalog?.apps ?? [] }
+    private var apps: [AndroidApp] {
+        (model.catalog?.apps ?? []).map { app in
+            guard app.space.badge != nil, let alias = session.copyAlias(for: app, on: device) else { return app }
+            return AndroidApp(packageName: app.packageName, name: alias, isSystem: app.isSystem,
+                              canLaunch: app.canLaunch, versionCode: app.versionCode, space: app.space) ?? app
+        }
+    }
     private var active: Set<String> { Set(session.sessions(for: device).compactMap { $0.projection?.app.id }) }
     private var recent: [String] { session.recentAppIDs(for: device) }
 
@@ -64,7 +71,7 @@ struct AppManagerView: View {
                     notices
                     contents(rows)
                     Divider()
-                    Toggle("下次打开应用时允许中文输入和 ⌘V 粘贴（会覆盖手机剪贴板）", isOn: $model.allowPaste)
+                    Toggle("下个窗口允许中文输入和 ⌘V（会覆盖手机剪贴板，可能跨空间共享）", isOn: $model.allowPaste)
                         .toggleStyle(.checkbox).font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 18).padding(.vertical, 11)
@@ -98,7 +105,7 @@ struct AppManagerView: View {
             return true
         } isTargeted: { dropping = $0 && model.canChange }
         .onChange(of: model.isConnected) { connected in
-            if !connected { model.cancelLoading() }
+            if !connected { model.close() }
         }
     }
 
@@ -122,6 +129,21 @@ struct AppManagerView: View {
                 }.buttonStyle(.plain)
             }
             Spacer()
+            Button { model.configureProfile() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "square.on.square").foregroundStyle(MCTheme.accent)
+                    Text("分身管理")
+                    Spacer()
+                    if let version = model.catalog?.helperVersion, let helper = BundledHelper.current, helper.version > version {
+                        MCPillBadge("可更新", tone: .success).fixedSize()
+                    } else if case .ready = model.catalog?.profile {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(MCTheme.success)
+                    } else {
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(MCTheme.textSecondary)
+                    }
+                }.padding(.horizontal, 10).frame(height: 34).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(!model.canChange)
+            Divider()
             Label("拖入 APK 安装", systemImage: "square.and.arrow.down")
                 .font(.caption).foregroundStyle(MCTheme.textSecondary).padding(8)
         }
@@ -167,9 +189,14 @@ struct AppManagerView: View {
                     Text(model.loading ? "\(model.message) 正在读取应用…" : model.message).lineLimit(3)
                         .textSelection(.enabled)
                     Spacer()
+                    if case .ready = model.catalog?.profile, let app = model.pendingCopy {
+                        Button("继续创建「\(app.name)」分身") { model.configureProfile(for: app) }
+                            .buttonStyle(MCButtonStyle(.primary, compact: true)).disabled(!model.canChange)
+                    }
                 }.font(.callout).foregroundStyle(model.hasError ? MCTheme.warning : MCTheme.textSecondary)
                     .padding(.horizontal, 16).padding(.vertical, 8)
             }
+            if case .unavailable(_, let reason) = model.catalog?.profile { note(reason) }
             if session.packageOperations.contains(device.id) && !model.mutatingPackage {
                 note("整机投屏窗口正在安装应用，完成后会自动刷新。")
             } else if let warning = model.catalog?.launchWarning {
@@ -204,7 +231,8 @@ struct AppManagerView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { app in
                         let mirror = session.session(for: device, app: app)
-                        AppManagerRow(app: app, model: model, mirror: mirror, phase: mirror?.phase, canStart: canStart)
+                        AppManagerRow(app: app, model: model, mirror: mirror, phase: mirror?.phase, canStart: canStart,
+                                      unavailable: model.catalog?.isUnavailable(app) == true)
                         Divider().padding(.leading, 62)
                     }
                 }
@@ -226,6 +254,7 @@ private struct AppManagerRow: View {
     let mirror: MirrorSession?
     let phase: MirrorSession.Phase?
     let canStart: Bool
+    let unavailable: Bool
     @State private var hovering = false
 
     var body: some View {
@@ -236,9 +265,12 @@ private struct AppManagerRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(app.name).font(.body.weight(.medium)).truncationMode(.middle)
+                    if let badge = app.space.badge {
+                        MCPillBadge(badge, tone: .success).fixedSize()
+                    }
                     if app.isSystem { MCPillBadge("系统", tone: .neutral).fixedSize() }
                 }
-                Text(app.name != app.id ? app.id : app.canLaunch ? "可投屏" :
+                Text(app.name != app.packageName ? app.packageName : app.canLaunch ? "可投屏" :
                     model.catalog?.launchWarning != nil ? "无法读取启动入口" : "无启动入口")
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(MCTheme.textSecondary)
                     .truncationMode(.middle)
@@ -255,6 +287,8 @@ private struct AppManagerRow: View {
                 Button { mirror.stop() } label: { Image(systemName: "stop.fill") }
                     .buttonStyle(MCButtonStyle(.ghost, iconOnly: true)).disabled(phase == .stopping)
                     .help("停止此应用投屏")
+            } else if unavailable {
+                Text("工作资料不可用").font(.callout).foregroundStyle(MCTheme.warning)
             } else {
                 Button("投屏") { model.launch(app) }
                     .buttonStyle(MCButtonStyle(.secondary, compact: true)).fixedSize()
@@ -268,7 +302,7 @@ private struct AppManagerRow: View {
         .background(hovering ? MCTheme.hoverFill : Color.clear)
         .contentShape(Rectangle()).onHover { hovering = $0 }
         .contextMenu { actions }
-        .help("\(app.name) · \(app.id)")
+        .help("\(app.title) · 用户 \(app.space.user) · \(app.packageName)")
     }
 
     @ViewBuilder
@@ -278,15 +312,26 @@ private struct AppManagerRow: View {
             Button("重启应用…") { mirror.openProjectedApp(restart: true) }
                 .disabled(!mirror.canControl || model.busy)
             Button("停止投屏") { mirror.stop() }.disabled(mirror.phase == .stopping)
-        } else if app.canLaunch {
+        } else if app.canLaunch && !unavailable {
             Button("开始投屏") { model.launch(app) }.disabled(!canStart)
+        }
+        if app.space.badge != nil {
+            Button("修改分身别名…") { model.renameCopy(app) }.disabled(!model.canChange)
+        } else if !app.isSystem && !app.isHelper && app.canLaunch {
+            let exists = model.catalog?.copyExists(for: app) == true
+            Button(exists ? "已创建分身" : "创建分身…") { model.configureProfile(for: app) }
+                .disabled(exists || !model.canChange)
         }
         Button("复制包名") {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(app.id, forType: .string)
+            NSPasteboard.general.setString(app.packageName, forType: .string)
         }
         Divider()
-        Button(app.isSystem ? "系统应用不可卸载" : "卸载应用…", role: .destructive) { model.uninstall(app) }
-            .disabled(app.isSystem || !model.canChange)
+        if app.canRemove {
+            Button(app.space.badge == nil ? "卸载应用…" : "删除分身…", role: .destructive) { model.uninstall(app) }
+                .disabled(!model.canChange || unavailable)
+        } else {
+            Button(app.isSystem ? "系统应用不可卸载" : "请在手机设置中管理") {}.disabled(true)
+        }
     }
 }

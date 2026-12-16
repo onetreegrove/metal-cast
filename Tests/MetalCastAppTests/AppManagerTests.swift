@@ -20,13 +20,19 @@ struct AppManagerTests {
         shift 2
         case "$*" in
           "-t 42 get-serialno") echo SERIAL ;;
-          "-t 42 shell am get-current-user") echo 0 ;;
+          "-t 42 shell am get-current-user")
+            if [ -e "\(dir.path)/changed-user" ]; then echo 11; else echo 0; fi ;;
+          "-t 42 shell pm list packages "*"--user 11") echo 'package:com.other.client versionCode:4' ;;
+          "-t 42 shell cmd package query-activities --components --user 11 "*) echo 'com.other.client/.Other' ;;
           "-t 42 shell getprop ro.build.version.sdk") echo 34 ;;
           "-t 42 push "*|"-t 42 shell rm "*) exit 0 ;;
           "-t 42 shell CLASSPATH="*"list_apps=true")
             echo '[server] INFO: List of apps:'
             printf ' - %-30s %s\\n' 'Notes' 'com.demo.notes'
             printf ' * %-30s %s\\n' 'Settings' 'com.android.settings' ;;
+          "-t 42 shell cmd package query-activities --components --user 0 "*)
+            echo 'com.demo.notes/.Main'
+            echo 'com.android.settings/.Settings' ;;
           "-t 42 shell pm list packages -s --show-versioncode --user 0")
             echo 'package:com.android.settings versionCode:34'
             echo 'package:com.android.provider versionCode:33' ;;
@@ -34,7 +40,7 @@ struct AppManagerTests {
             if [ ! -e "\(dir.path)/uninstalled" ]; then echo 'package:com.demo.notes versionCode:11'; fi ;;
           "-t 42 shell pm uninstall --user 0 com.demo.notes")
             touch "\(dir.path)/uninstalled" && echo Success ;;
-          "-t 42 install -r "*"sample.apk")
+          "-t 42 install -r --user 0 "*"sample.apk")
             sleep 0.25
             echo Success ;;
           *) exit 1 ;;
@@ -69,7 +75,8 @@ struct AppManagerTests {
         // Simulate a legacy drop still in flight. The app manager must refuse the
         // competing uninstall before it even starts to tear down the target.
         let file = dir.appendingPathComponent("sample.apk")
-        let install = Task { try await manager.installDroppedAPK(file, on: a) }
+        try Data().write(to: file)
+        let install = Task { try await manager.installDroppedAPK(file, on: a, user: catalog.user) }
         let startDeadline = ContinuousClock.now + .seconds(2)
         while manager.packageOperations.isEmpty && ContinuousClock.now < startDeadline { await Task.yield() }
         try #require(!model.canChange && manager.packageOperations == [a.id])
@@ -81,12 +88,29 @@ struct AppManagerTests {
         }
         try await install.value
         #expect(model.canChange)
+        let outdated = try #require(AndroidApp(packageName: notes.packageName, name: notes.name,
+                                               isSystem: false, versionCode: "10"))
+        do {
+            try await manager.changePackage(.uninstall(outdated), on: a, user: catalog.user)
+            Issue.record("Stale uninstall was accepted")
+        } catch is ADBError {
+            #expect(target.isCurrent)
+        }
         try await manager.changePackage(.uninstall(notes), on: a, user: catalog.user)
         #expect(!target.isCurrent && sibling.isCurrent && manager.session(for: b)?.isCurrent == true)
         #expect(manager.recentAppIDs(for: a) == [settings.id])
         #expect(manager.packageOperations.isEmpty)
         let updated = try await manager.catalog(for: a, refresh: false)
         #expect(!updated.apps.contains { $0.id == notes.id })
+        try Data().write(to: dir.appendingPathComponent("changed-user"))
+        model.allowPaste = true
+        model.refresh(force: false)
+        let end = ContinuousClock.now + .seconds(5)
+        while model.loading && ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.catalog?.user == 11 && !model.allowPaste)
+        #expect(!sibling.isCurrent && manager.session(for: b)?.isCurrent == true)
+        model.launch(settings)
+        #expect(manager.session(for: a, app: settings)?.isCurrent != true)
         await manager.stopAllAndAwaitCleanup()
     }
 }

@@ -61,6 +61,42 @@ struct AppProjectionTests {
         #expect(!projection.permits(.getClipboard))
     }
 
+    @Test("Two users of one package have separate identities, aliases, windows and recent entries")
+    func samePackage() async throws {
+        let suite = "MetalCast.Tests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { _ in }
+        let phone = ADBDevice(serial: "PHONE", state: .device, transportId: "42")
+        manager.applyDeviceList([phone], generation: 1)
+        let copy = try #require(AndroidApp(packageName: app.packageName, name: app.name,
+                                          isSystem: false, space: .work(user: 12, parent: 0)))
+        #expect(AppTypeFilter.user.filter([app, copy]) == [app, copy])
+        #expect(AppTypeFilter.copies.filter([app, copy]) == [copy])
+        #expect(AppCategory.casting.filter([app, copy], active: [copy.id], recent: []) == [copy])
+        #expect(AppCategory.recent.filter([app, copy], active: [], recent: [copy.id, app.id]) == [copy, app])
+        manager.setCopyAlias("备用", for: copy, on: phone)
+        #expect(manager.copyAlias(for: copy, on: phone) == "备用")
+        #expect(manager.copyAlias(for: app, on: phone) == nil)
+        for target in [app, copy, copy] {
+            manager.startOrFocus(device: phone, projection: AppProjection(app: target))
+        }
+        let original = try #require(manager.session(for: phone, app: app))
+        let sibling = try #require(manager.session(for: phone, app: copy))
+        #expect(original.key != sibling.key && original.title != sibling.title)
+        #expect(sibling.title.contains("备用") && !original.title.contains("备用"))
+        manager.setCopyAlias("新的别名", for: copy, on: phone)
+        #expect(sibling.title.contains("新的别名"))
+        manager.setCopyAlias(nil, for: copy, on: phone)
+        #expect(sibling.title.hasPrefix(copy.title))
+        #expect(manager.sessions.count == 2)
+        sibling.stop()
+        await sibling.cleanupTask?.value
+        manager.startOrFocus(device: phone)
+        #expect(manager.session(for: phone) == nil && original.isCurrent)
+        await manager.stopAllAndAwaitCleanup()
+    }
+
     @Test("App overrides do not mutate full-device or peer settings")
     func sessions() async throws {
         let suite = "MetalCast.Tests.\(UUID())"
