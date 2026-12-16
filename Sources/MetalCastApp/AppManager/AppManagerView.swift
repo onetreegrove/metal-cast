@@ -71,6 +71,13 @@ struct AppManagerView: View {
                     notices
                     contents(rows)
                     Divider()
+                    if model.catalog?.profile == .muMu {
+                        Toggle("使用 MuMu 独立屏", isOn: $model.useMuMuScreen)
+                            .toggleStyle(.checkbox).font(.callout)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18).padding(.top, 10)
+                            .help("需要 MuMu 后台保活。停止投屏时应用继续运行。取消勾选可改用虚拟屏。")
+                    }
                     Toggle("下个窗口允许中文输入和 ⌘V（会覆盖手机剪贴板，可能跨空间共享）", isOn: $model.allowPaste)
                         .toggleStyle(.checkbox).font(.callout)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -132,7 +139,7 @@ struct AppManagerView: View {
             Button { model.configureProfile() } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "square.on.square").foregroundStyle(MCTheme.accent)
-                    Text("分身管理")
+                    Text(model.catalog?.profile == .muMu ? "MuMu 分身管理" : "分身管理")
                     Spacer()
                     if let version = model.catalog?.helperVersion, let helper = BundledHelper.current, helper.version > version {
                         MCPillBadge("可更新", tone: .success).fixedSize()
@@ -318,7 +325,7 @@ private struct AppManagerRow: View {
         if app.space.badge != nil {
             Button("修改分身别名…") { model.renameCopy(app) }.disabled(!model.canChange)
         } else if !app.isSystem && !app.isHelper && app.canLaunch {
-            let exists = model.catalog?.copyExists(for: app) == true
+            let exists = model.catalog?.profile != .muMu && model.catalog?.copyExists(for: app) == true
             Button(exists ? "已创建分身" : "创建分身…") { model.configureProfile(for: app) }
                 .disabled(exists || !model.canChange)
         }
@@ -330,6 +337,8 @@ private struct AppManagerRow: View {
         if app.canRemove {
             Button(app.space.badge == nil ? "卸载应用…" : "删除分身…", role: .destructive) { model.uninstall(app) }
                 .disabled(!model.canChange || unavailable)
+        } else if case .muMu = app.space {
+            Button("在 MuMu 中管理分身…") { model.configureProfile(for: app) }.disabled(!model.canChange)
         } else {
             Button(app.isSystem ? "系统应用不可卸载" : "请在手机设置中管理") {}.disabled(true)
         }

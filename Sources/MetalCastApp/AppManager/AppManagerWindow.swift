@@ -113,6 +113,7 @@ final class AppManagerModel: ObservableObject {
     @Published private(set) var message = ""
     @Published private(set) var hasError = false
     @Published var allowPaste = false
+    @Published var useMuMuScreen = true
 
     init(device: ADBDevice, session: SessionManager) {
         self.device = device
@@ -181,7 +182,11 @@ final class AppManagerModel: ObservableObject {
         guard canChange, let catalog,
               let selected = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
               !catalog.isUnavailable(selected), selected.canLaunch, session.canChooseApp(on: device) else { return }
-        session.startOrFocus(device: device, projection: AppProjection(app: selected, allowClipboardPaste: allowPaste))
+        var projection = AppProjection(app: selected, allowClipboardPaste: allowPaste)
+        if catalog.profile == .muMu {
+            projection.screen = useMuMuScreen ? .muMuNative : .muMuVirtual
+        }
+        session.startOrFocus(device: device, projection: projection)
         allowPaste = false
     }
 
@@ -238,6 +243,27 @@ final class AppManagerModel: ObservableObject {
         let alert = NSAlert()
         let target = "\(device.mirrorTitle) · \(device.serial) · 用户 \(catalog.user)"
         switch catalog.profile {
+        case .muMu:
+            alert.messageText = "打开 MuMu 应用分身"
+            let selection = app.map { "选择「\($0.name)」" } ?? "选择应用"
+            alert.informativeText = "\(target)\n\n请在 MuMu 的分身工具里\(selection)，创建或删除分身。完成后回到这里按 ⌘R 刷新，分别点击原应用和分身旁的「投屏」。"
+            alert.addButton(withTitle: "取消")
+            if session.canChooseApp(on: device), let manager = catalog.muMuCloner {
+                alert.addButton(withTitle: "在 Mac 上操作")
+                alert.addButton(withTitle: "仅在模拟器打开")
+                let choice = alert.runModal()
+                guard canChange else { return }
+                if choice == .alertSecondButtonReturn {
+                    launch(manager)
+                    return
+                }
+                guard choice == .alertThirdButtonReturn else { return }
+            } else {
+                alert.addButton(withTitle: "在 MuMu 中打开")
+                guard alert.runModal() == .alertSecondButtonReturn, canChange else { return }
+            }
+            submit(.openMuMuCloner, user: catalog.user, progress: "正在打开 MuMu 应用分身…",
+                   success: "在 MuMu 中完成操作后，请按 ⌘R 刷新应用列表。")
         case .needsSetup:
             guard let helper = BundledHelper.current else {
                 hasError = true

@@ -4,16 +4,18 @@ public enum AppSpace: Equatable, Sendable {
     case personal(Int)
     case work(user: Int, parent: Int)
     case native(user: Int, parent: Int)
+    case muMu(user: Int)
 
     public var user: Int {
         switch self {
-        case .personal(let id), .work(let id, _), .native(let id, _): return id
+        case .personal(let id), .work(let id, _), .native(let id, _), .muMu(let id): return id
         }
     }
 
     public var parent: Int {
         switch self {
         case .personal(let id), .work(_, let id), .native(_, let id): return id
+        case .muMu: return 0
         }
     }
 
@@ -22,6 +24,7 @@ public enum AppSpace: Equatable, Sendable {
         case .personal: return nil
         case .work: return "分身"
         case .native: return "系统分身"
+        case .muMu(let id): return "MuMu 分身 · \(id)"
         }
     }
 }
@@ -40,6 +43,7 @@ public struct AndroidApp: Identifiable, Equatable, Sendable {
     public var isHelper: Bool { packageName == MetalCastProfile.helperPackage }
     public var canRemove: Bool {
         if case .native = space { return false }
+        if case .muMu = space { return false }
         return !isSystem && !isHelper
     }
 

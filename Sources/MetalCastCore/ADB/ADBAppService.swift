@@ -4,6 +4,7 @@ public enum AppPackageChange: Sendable {
     case install(URL)
     case uninstall(AndroidApp)
     case setUpProfile(URL)
+    case openMuMuCloner
     case updateHelper(URL, target: AppSpace, version: Int)
     case createCopy(AndroidApp, target: AppSpace)
 }
@@ -21,6 +22,11 @@ public struct AndroidAppCatalog: Sendable {
         self.launchWarning = launchWarning
         self.profile = profile
         self.helperVersion = helperVersion
+    }
+
+    public var muMuCloner: AndroidApp? {
+        guard profile == .muMu else { return nil }
+        return apps.first { $0.packageName == MuMu.cloner && $0.space == .personal(0) && $0.isSystem && $0.canLaunch }
     }
 
     public func isUnavailable(_ app: AndroidApp) -> Bool {
@@ -190,6 +196,14 @@ extension ADBManager {
         }
         let args: [String]
         switch change {
+        case .openMuMuCloner:
+            guard user == 0, await hasMuMuCloner(device) else {
+                throw ADBError.commandFailed("无法确认 MuMu 的系统分身工具，请刷新应用列表")
+            }
+            try await verifyAppUser(device, expected: user)
+            try await startActivity(device, args: ["--user", "0", "--display", "0"]
+                + AppLauncher.intent("LAUNCHER") + ["-n", MuMu.cloner + "/.multi.MainActivity"])
+            return
         case .setUpProfile(let url), .install(let url), .updateHelper(let url, _, _):
             guard url.isFileURL, url.pathExtension.lowercased() == "apk",
                   try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {

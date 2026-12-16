@@ -3,6 +3,7 @@ import Foundation
 public enum MetalCastProfile: Equatable, Sendable {
     public static let helperPackage = "com.justonetree.metalcast.helper"
     case needsSetup
+    case muMu
     case ready(AppSpace)
     case unavailable(AppSpace, String)
     case blocked(String)
@@ -87,6 +88,11 @@ extension ADBManager {
 
     func profileInventory(_ device: ADBDevice, parent: Int) async throws -> ProfileInventory {
         let users = try await appCommand(device, ["shell", "cmd", "user", "list", "-v"])
+        if parent == 0, await hasMuMuCloner(device) {
+            // MuMu creates ordinary secondary users, even on builds without dpm.
+            let details = try await appCommand(device, ["shell", MuMu.userDetails])
+            return ProfileInventory(work: .muMu, native: MuMu.copies(users: users, details: details))
+        }
         let owners = try await appCommand(device, ["shell", "dpm", "list-owners"])
         var inventory = try ProfileInventory.parse(users: users, owners: owners, parent: parent)
         if inventory.work == .needsSetup {
@@ -126,6 +132,7 @@ extension ADBManager {
         guard inventory.work == .ready(space) || inventory.native.contains(space) else {
             throw ADBError.commandFailed("分身空间已变化或不可用，请刷新应用列表")
         }
+        if case .muMu = space { return }
         try await requireUnlocked(space, on: device)
     }
 
@@ -140,12 +147,19 @@ extension ADBManager {
             try Task.checkCancellation()
             inventory = ProfileInventory(work: .blocked("手机未提供可识别的用户空间信息，暂时无法管理分身。"))
         }
+        // MuMu hides its own launcher from some pm list packages builds.
+        if inventory.work == .muMu, !apps.contains(where: { $0.packageName == MuMu.cloner }),
+           let manager = AndroidApp(packageName: MuMu.cloner, name: "MuMu 应用分身", isSystem: true) {
+            apps.append(manager)
+        }
         var spaces = inventory.native
         if case .ready(let work) = inventory.work { spaces.append(work) }
         let labels = Dictionary(uniqueKeysWithValues: main.apps.map { ($0.packageName, $0.name) })
         for space in spaces {
             do {
-                try await requireUnlocked(space, on: device)
+                // PackageManager can list a stopped MuMu user. Opening the
+                // catalog must never start the user or any of their apps.
+                if inventory.work != .muMu { try await requireUnlocked(space, on: device) }
                 let packages = try await packages(on: device, user: space.user, system: false)
                 let available = try await launchers(user: space.user, on: device)
                 let knownLabels = available.keys.compactMap { id in
@@ -156,7 +170,10 @@ extension ADBManager {
                 if case .work = space {
                     helperVersion = copies.apps.first(where: \.isHelper)?.versionCode.flatMap(Int.init)
                 }
-                apps += copies.apps.filter { !$0.isHelper }
+                apps += copies.apps.filter { copy in
+                    !copy.isHelper && (inventory.work != .muMu ||
+                        (copy.canLaunch && main.apps.contains { !$0.isSystem && $0.packageName == copy.packageName }))
+                }
             } catch {
                 try Task.checkCancellation()
                 if case .work = space {
@@ -179,6 +196,9 @@ extension ADBManager {
 
     // pm filters by substring. Require an exact match before every package mutation.
     func isInstalled(_ app: AndroidApp, on device: ADBDevice, in user: Int, matchVersion: Bool) async throws -> Bool {
+        if app.isSystem && user == 0 && app.packageName == MuMu.cloner {
+            return await hasMuMuCloner(device)
+        }
         let rows = try await packages(on: device, user: user, system: app.isSystem, filter: app.packageName)
         let parsed = AndroidAppCatalog.merge(user: user, thirdParty: rows, system: "", launchers: [])
         return parsed.apps.contains { $0.packageName == app.packageName && (!matchVersion || $0.versionCode == app.versionCode) }

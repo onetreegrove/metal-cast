@@ -521,6 +521,8 @@ public actor ADBManager {
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
         appDisplay: Bool = false,
+        muMuDisplayID: Int? = nil,
+        localIME: Bool = true,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -587,14 +589,18 @@ public actor ADBManager {
             args.append("scid=\(hexScid)")
         }
 
-        if appDisplay {
+        if appDisplay, let id = muMuDisplayID, id > 0 {
+            args.append("display_id=\(id)")
+            if maxSize > 0 { args.append("max_size=\(maxSize == 720 ? 1280 : 1920)") }
+        } else if appDisplay {
             // The UI's 720P and 1080P choices set the short edge of a portrait display.
             switch maxSize {
             case 720: args.append("new_display=720x1280/300")
             case 1080: args.append("new_display=1080x1920/420")
             default: args.append("new_display=") // match physical size and density
             }
-            args += ["vd_system_decorations=false", "vd_destroy_content=true", "display_ime_policy=local"]
+            args += ["vd_system_decorations=false", "vd_destroy_content=true"]
+            if localIME { args.append("display_ime_policy=local") }
         } else if maxSize > 0 {
             args.append("max_size=\(maxSize)")
         }
@@ -615,6 +621,8 @@ public actor ADBManager {
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
         appDisplay: Bool = false,
+        muMuDisplayID: Int? = nil,
+        localIME: Bool = true,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -636,12 +644,17 @@ public actor ADBManager {
         onLog: (@Sendable (String) -> Void)? = nil
     ) throws -> Process {
         try Task.checkCancellation()
+        if let id = muMuDisplayID, !appDisplay || id <= 0 {
+            throw ADBError.commandFailed("无效的 MuMu 独立屏编号")
+        }
         let args = Self.buildServerArgs(
             serial: serial,
             transportId: transportId,
             serverRemotePath: serverRemotePath,
             version: version,
             appDisplay: appDisplay,
+            muMuDisplayID: muMuDisplayID,
+            localIME: localIME,
             maxSize: maxSize,
             bitRate: bitRate,
             maxFps: maxFps,

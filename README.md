@@ -58,6 +58,19 @@
 
 **双设备验证** 在 Android 14 的 redroid 和 OPPO PFTM20 上验证了 720P 和原生分辨率。使用 `adb devices -l` 核对两台设备的 transport ID 后，可执行 `METALCAST_APP_TRANSPORTS=ID1,ID2 swift test --filter liveAppPair`。增加环境变量 `METALCAST_APP_NATIVE=1` 可测原生档。[真机测试](Tests/MetalCastAppTests/AppProjectionSmokeTests.swift) 默认关闭，要求两台设备的系统设置均未打开。测试会创建临时虚拟屏、打开设置，确认前台任务后发送滚动和向下方向键，检查新画面、主屏任务、分路关闭及清理。测试不保存画面。
 
+### MuMu 应用投屏和分身
+
+识别到 MuMu 自带的分身工具后，应用管理会显示「MuMu 分身管理」，无需安装 Helper 或创建工作资料。以下流程在带独立副屏的 MuMu Android 12 上验证过。
+
+1. 打开「MuMu 分身管理」或原应用旁的「… → 创建分身」。选择「在 Mac 上操作」可直接投屏 MuMu 分身工具，也可仅在模拟器中打开。由你在工具中选择应用、数量并确认创建。删除也在该工具中完成。
+2. 回到应用管理，按 `⌘R` 刷新。选择「用户应用」或「应用分身」，分身标记末尾的编号是 Android 用户 ID。分别点原应用和分身旁的「投屏」。首次打开可能需要等待分身空间启动。刷新本身不会启动分身。
+3. 默认勾选「使用 MuMu 独立屏」。请在 MuMu 开启后台保活。MetalCast 会连接已有的独立屏，或让 MuMu 为应用分配屏幕。关闭投屏后应用仍由模拟器管理。重启应用时会重新连接对应的屏幕，粘贴授权需重新勾选。
+4. 如果当前 MuMu 版本没有可识别的独立屏，或画面异常，停止对应窗口，取消勾选「使用 MuMu 独立屏」后重试。此时使用上文的虚拟屏方式。两种方式都不会自动投屏主屏。
+
+独立屏按 Android 用户和包名匹配。投屏期间会定期检查，发现屏幕消失或前台应用不再匹配时停止该窗口。切换应用到检测完成之间可能短暂显示其他内容。部分游戏、受保护内容和模拟器版本可能限制画面或操作。
+
+在专用测试设备上安装 [Clone Probe](AndroidHelper/fixture) 并在 MuMu 创建一个副本后，使用 `METALCAST_MUMU_TRANSPORT=ID swift test --filter liveMuMu` 测试双窗口画面、独立点击、重启副本和单独关闭。ID 为 `adb devices -l` 中的 transport ID。加 `METALCAST_MUMU_VIRTUAL=1` 可测试虚拟屏路径。测试会操作计数器，副本和安装包由测试人员在 MuMu 中清理。
+
 ## 应用双开
 
 1. 在个人空间安装想要双开的应用。打开 Mac 的「应用管理」，在该应用右侧点「… → 创建分身」。也可从左下角「分身管理」先设置工作资料。

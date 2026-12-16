@@ -111,18 +111,22 @@ extension ADBManager {
         return .missing
     }
 
-    /// Always address the user's own display, including personal user zero.
-    public func launchInstance(_ app: AndroidApp, on device: ADBDevice, display: Int, restart: Bool) async throws {
-        guard display > 0, app.canLaunch, try await appCommand(device, ["get-serialno"]) == device.serial else {
-            throw ADBError.commandFailed("无法确认应用投屏的目标设备或虚拟屏")
+    func prepareLauncher(_ app: AndroidApp, on device: ADBDevice) async throws -> AppLauncher {
+        guard app.canLaunch, try await appCommand(device, ["get-serialno"]) == device.serial else {
+            throw ADBError.commandFailed("无法确认应用投屏的目标设备或应用")
         }
-        let user = String(app.space.user)
         try await validateSpace(app.space, device: device)
         guard try await isInstalled(app, on: device, in: app.space.user, matchVersion: false) else {
             throw ADBError.commandFailed("应用实例不可用，请刷新应用列表")
         }
         guard let launcher = try await launchers(user: app.space.user, on: device, package: app.packageName)[app.packageName]
         else { throw ADBError.commandFailed("找不到指定用户的应用启动入口") }
+        try await startMuMuCopyIfNeeded(app, on: device)
+        return launcher
+    }
+
+    func startLauncher(_ launcher: AppLauncher, app: AndroidApp, device: ADBDevice, display: Int?, restart: Bool) async throws {
+        let user = String(app.space.user)
         try await verifyAppUser(device, expected: app.space.parent)
         try Task.checkCancellation()
         if restart {
@@ -134,28 +138,39 @@ extension ADBManager {
         try Task.checkCancellation()
         // Quote the validated component to preserve '$' in nested activity names.
         if restart { try await verifyAppUser(device, expected: app.space.parent) }
-        try await startActivity(device, args: ["--user", user, "--display", String(display)]
+        let screen = display.map { ["--display", String($0)] } ?? []
+        try await startActivity(device, args: ["--user", user] + screen
             + AppLauncher.intent(launcher.category) + ["-f", "0x10200000", "-n", "'\(launcher.component)'"])
+    }
+
+    static let activitySummary =
+        "dumpsys activity activities | grep -E '^Display #|topResumedActivity=|mResumedActivity:|Hist +#[0-9]+: ActivityRecord'"
+
+    func matchesInstance(_ summary: String, app: AndroidApp, display: Int, device: ADBDevice) async throws -> Bool {
+        switch Self.displayMatch(summary, app: app, display: display) {
+        case .target: return true
+        case .permissionController(let package):
+            // Only expose an Android-owned dialog with the target app underneath it in the same task.
+            let systems = try await packages(on: device, user: app.space.user, system: true, filter: package)
+            return systems.split(whereSeparator: \.isNewline).contains {
+                $0.split(whereSeparator: \.isWhitespace).first == "package:\(package)"
+            }
+        case .missing: return false
+        }
+    }
+
+    /// Always address the user's own display, including personal user zero.
+    public func launchInstance(_ app: AndroidApp, on device: ADBDevice, display: Int, restart: Bool) async throws {
+        guard display > 0 else { throw ADBError.commandFailed("无法确认应用投屏的目标虚拟屏") }
+        let launcher = try await prepareLauncher(app, on: device)
+        try await startLauncher(launcher, app: app, device: device, display: display, restart: restart)
         let deadline = ContinuousClock.now + .seconds(6)
         repeat {
             try Task.checkCancellation()
-            let summary = try await appCommand(device, ["shell",
-                "dumpsys activity activities | grep -E '^Display #|topResumedActivity=|mResumedActivity:|Hist +#[0-9]+: ActivityRecord'"], timeout: 6)
-            switch Self.displayMatch(summary, app: app, display: display) {
-            case .target:
+            let summary = try await appCommand(device, ["shell", Self.activitySummary], timeout: 6)
+            if try await matchesInstance(summary, app: app, display: display, device: device) {
                 try await verifyAppUser(device, expected: app.space.parent)
                 return
-            case .permissionController(let package):
-                // Never approve a dialog. Only expose it if Android owns the
-                // controller and the target app is underneath it in the same task.
-                let systems = try await packages(on: device, user: app.space.user, system: true, filter: package)
-                if systems.split(whereSeparator: \.isNewline).contains(where: {
-                    $0.split(whereSeparator: \.isWhitespace).first == "package:\(package)"
-                }) {
-                    try await verifyAppUser(device, expected: app.space.parent)
-                    return
-                }
-            case .missing: break
             }
             try await Task.sleep(for: .milliseconds(350))
         } while ContinuousClock.now < deadline

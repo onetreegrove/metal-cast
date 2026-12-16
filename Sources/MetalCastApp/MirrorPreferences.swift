@@ -62,8 +62,12 @@ extension ADBDevice {
 
 /// Chosen for one launch only. Never persist a clipboard grant or silently reopen an app.
 struct AppProjection: Equatable, Sendable {
+    enum Screen: Sendable { case virtual, muMuVirtual, muMuNative }
+
     let app: AndroidApp
     var allowClipboardPaste = false
+    var screen: Screen = .virtual
+    var restartDisplay: Int?
 }
 
 /// Value snapshot. Only explicitly live settings are applied to an existing server.

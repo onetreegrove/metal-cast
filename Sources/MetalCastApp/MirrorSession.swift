@@ -145,6 +145,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private(set) var cleanupTask: Task<Void, Never>?
     private var startupTimeout: Task<Void, Never>?
     private var telemetryTask: Task<Void, Never>?
+    private var displayWatch: Task<Void, Never>?
     private var activeProcess: Process?
     private var currentSocketName: String?
     private var didAttemptPush = false
@@ -185,7 +186,8 @@ final class MirrorSession: ObservableObject, Identifiable {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "重启「\(appTitle ?? app.title)」？"
-            alert.informativeText = "\(device.mirrorTitle) · 用户 \(app.space.user) · \(app.packageName)\n将强制停止此用户下的应用并在原窗口启动，未保存的内容可能丢失。"
+            let action = projection?.screen == .muMuNative ? "重新连接 MuMu 独立屏" : "在原窗口启动"
+            alert.informativeText = "\(device.mirrorTitle) · 用户 \(app.space.user) · \(app.packageName)\n将强制停止此用户下的应用并\(action)，未保存的内容可能丢失。"
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "重启应用")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
@@ -197,6 +199,21 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard canControl, owner?.packageOperations.contains(device.id) == false, let app = projection?.app else { return }
         guard let displayID else {
             mirrorWindowController?.mtkView.showFeedback("未确认虚拟屏编号，请重新投屏")
+            return
+        }
+        if restart, var projection, projection.screen == .muMuNative, let owner {
+            // Force-stop can dispose of MuMu's display. Tear down this connection
+            // before relaunching, then resolve the new screen for the same instance.
+            projection.restartDisplay = displayID
+            projection.allowClipboardPaste = false
+            stop()
+            let cleanup = cleanupTask
+            Task { [weak owner, device, generation, projection] in
+                await cleanup?.value
+                guard let owner, owner.generation == generation, owner.canChooseApp(on: device),
+                      owner.session(for: device, app: app) == nil else { return }
+                owner.startOrFocus(device: device, projection: projection)
+            }
             return
         }
         launchInstance(app, display: displayID, restart: restart)
@@ -217,6 +234,9 @@ final class MirrorSession: ObservableObject, Identifiable {
             }
             do {
                 guard let service = self.owner?.appService else { return }
+                if self.projection?.screen == .muMuNative {
+                    try await service.verifyMuMuDisplay(display, app: app, on: self.device)
+                }
                 try await service.launchInstance(app, on: self.device, display: display, restart: restart)
                 guard self.isCurrent else { return }
                 if self.isStreaming {
@@ -455,12 +475,30 @@ final class MirrorSession: ObservableObject, Identifiable {
             try await ADBManager.shared.reverse(serial: device.serial, transportId: device.transportId,
                                                 remoteSocket: socketName, localPort: port)
             guard isCurrent else { return }
+            if let projection, projection.screen == .muMuNative {
+                guard let service = owner?.appService else { return }
+                statusMessage = "正在连接 MuMu 独立屏…"
+                let display = try await service.openMuMuDisplay(projection.app, on: device,
+                                                              restartDisplay: projection.restartDisplay)
+                guard isCurrent else { return }
+                displayID = display
+                appLaunchSent = true
+                watchMuMuDisplay(display, app: projection.app, service: service)
+            }
             connection.armChannelTimeout()
             statusMessage = "正在等待视频首帧和设备连接…"
-            startupTimeout = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(self?.projection == nil ? 12 : 30))
+            // Native MuMu sessions have already waited for unlock above. The
+            // virtual path launches its app after the server creates a display.
+            var timeout: Duration = projection == nil ? .seconds(12) : .seconds(30)
+            if projection?.screen == .muMuVirtual, case .muMu = projection?.app.space {
+                timeout = .seconds(90)
+            }
+            startupTimeout = Task { @MainActor [weak self, timeout] in
+                try? await Task.sleep(for: timeout)
                 guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
-                if let app = self.projection?.app {
+                if self.projection?.screen == .muMuNative {
+                    self.stop(failure: "等待 MuMu 独立屏画面或控制通道超时，请降低分辨率或改用虚拟屏")
+                } else if let app = self.projection?.app {
                     self.stop(failure: "未能在虚拟屏打开「\(app.name)」，请检查副屏支持或降低分辨率后重试")
                 } else {
                     self.stop(failure: self.receivedFrame ? "控制通道连接超时" : "等待视频首帧超时")
@@ -472,6 +510,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 transportId: device.transportId,
                 serverRemotePath: serverRemotePath,
                 appDisplay: projection != nil,
+                muMuDisplayID: projection?.screen == .muMuNative ? displayID : nil,
+                localIME: projection?.screen != .muMuVirtual,
                 maxSize: options.selectedResolution,
                 bitRate: options.selectedBitrate,
                 maxFps: options.selectedFps,
@@ -553,7 +593,29 @@ final class MirrorSession: ObservableObject, Identifiable {
 
         } catch {
             guard isCurrent else { return }
-            stop(failure: "启动失败: \(error.localizedDescription)")
+            if case ADBError.appUserChanged = error {
+                owner?.appUserChanged(on: device)
+            } else {
+                stop(failure: "启动失败，\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func watchMuMuDisplay(_ display: Int, app: AndroidApp, service: ADBManager) {
+        displayWatch = Task { [weak self, device] in
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(1))
+                    try await service.verifyMuMuDisplay(display, app: app, on: device)
+                }
+            } catch {
+                guard !Task.isCancelled, let self, self.isCurrent else { return }
+                if case ADBError.appUserChanged = error {
+                    owner?.appUserChanged(on: device)
+                } else {
+                    stop(failure: error.localizedDescription)
+                }
+            }
         }
     }
 
@@ -620,6 +682,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         instance?.cancel()
         startupTimeout?.cancel()
         telemetryTask?.cancel()
+        displayWatch?.cancel()
 
         audioPlayer?.stopAsync()
         audioPlayer = nil
