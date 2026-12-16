@@ -12,8 +12,8 @@ public enum AppAppearanceMode: String, CaseIterable, Codable, Sendable, Identifi
     public var title: String {
         switch self {
         case .system: return "跟随系统"
-        case .light: return "浅色 Aqua"
-        case .dark: return "暗色 DarkAqua"
+        case .light: return "浅色"
+        case .dark: return "暗色"
         }
     }
 

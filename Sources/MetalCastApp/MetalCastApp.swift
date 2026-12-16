@@ -7,6 +7,7 @@ import SwiftUI
 @main
 struct MetalCastApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @StateObject private var preferences = PreferencesNavigation()
     @Environment(\.openWindow) private var openWindow
 
     init() {
@@ -23,6 +24,7 @@ struct MetalCastApp: App {
     var body: some Scene {
         Window("MetalCast 控制中心", id: AppDelegate.dashboardWindowID) {
             DashboardView()
+                .environmentObject(preferences)
                 .onAppear {
                     appDelegate.registerDashboardOpener { [openWindow] in
                         openWindow(id: AppDelegate.dashboardWindowID)
@@ -34,8 +36,14 @@ struct MetalCastApp: App {
         .defaultSize(width: 1180, height: 740)
 
         Settings {
-            PreferencesView()
+            PreferencesView(navigation: preferences, session: .shared, appearance: .shared)
+                .onAppear {
+                    appDelegate.ensureRegularPolicy()
+                    NSApp.activate(ignoringOtherApps: true)
+                }
         }
+        .defaultSize(width: 728, height: 444)
+        .windowResizability(.contentSize)
 
         MenuBarExtra("MetalCast", systemImage: "rectangle.on.rectangle") {
             MenuBarMenuView {

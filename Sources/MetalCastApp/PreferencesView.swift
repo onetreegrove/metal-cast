@@ -12,374 +12,365 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
     public var title: String {
         switch self {
         case .general: return "通用与外观"
-        case .globalDefaults: return "全局默认投屏"
-        case .screenshots: return "截图与文件"
-        case .shortcuts: return "快捷键 (⌘/)"
+        case .globalDefaults: return "默认投屏画质"
+        case .screenshots: return "截图保存"
+        case .shortcuts: return "快捷键"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .general: return "gearshape"
+        case .globalDefaults: return "rectangle.on.rectangle"
+        case .screenshots: return "camera"
+        case .shortcuts: return "keyboard"
         }
     }
 }
 
+/// Shared by the control center and Settings, never persisted as a device preference.
+@MainActor
+final class PreferencesNavigation: ObservableObject {
+    @Published var selected: PreferencesTab
+
+    init(_ selected: PreferencesTab = .general) {
+        self.selected = selected
+    }
+}
+
+@MainActor
 public struct PreferencesView: View {
-    @ObservedObject private var session = SessionManager.shared
-    @ObservedObject private var appearance = AppAppearanceManager.shared
-    @State private var selectedTab: PreferencesTab
+    @ObservedObject private var session: SessionManager
+    @ObservedObject private var appearance: AppAppearanceManager
+    @ObservedObject private var navigation: PreferencesNavigation
+    @State private var hoveredTab: PreferencesTab?
     @State private var showingScopeSheet = false
+    @State private var shortcutQuery = ""
+    @State private var folderOpenFailed = false
 
     public init(initialTab: PreferencesTab = .general) {
-        _selectedTab = State(initialValue: initialTab)
+        self.init(navigation: PreferencesNavigation(initialTab), session: .shared, appearance: .shared)
+    }
+
+    init(navigation: PreferencesNavigation, session: SessionManager, appearance: AppAppearanceManager) {
+        self.navigation = navigation
+        self.session = session
+        self.appearance = appearance
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Divider().background(MCTheme.border)
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle().fill(MCTheme.border).frame(width: 1)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 12) {
+                    Text(navigation.selected.title)
+                        .font(.system(size: 20, weight: .bold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if navigation.selected == .shortcuts {
+                        shortcutSearch
+                    } else {
+                        Label("更改自动保存", systemImage: "checkmark.circle")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MCTheme.textSecondary)
+                    }
+                }
+                .frame(height: 30)
+                .padding(.horizontal, 26)
+                .padding(.top, 22)
+                .padding(.bottom, 14)
 
-            VStack(spacing: 16) {
-                MCSegmentedControl(
-                    options: PreferencesTab.allCases.map { .init($0.title, value: $0) },
-                    selection: $selectedTab
-                )
-
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 14) {
-                        switch selectedTab {
-                        case .general:
-                            generalTab
-                        case .globalDefaults:
-                            globalDefaultsTab
-                        case .screenshots:
-                            screenshotsTab
-                        case .shortcuts:
-                            shortcutsTab
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        switch navigation.selected {
+                        case .general: generalTab
+                        case .globalDefaults: globalDefaultsTab
+                        case .screenshots: screenshotsTab
+                        case .shortcuts: PreferencesShortcuts(query: shortcutQuery)
                         }
                     }
-                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 26)
+                    .padding(.top, 4)
+                    .padding(.bottom, navigation.selected == .shortcuts ? 10 : 22)
                 }
+                .id(navigation.selected)
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 18)
-
-            Divider().background(MCTheme.border)
-            footerBar
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(width: 640, height: 500)
-        .onAppear {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        .frame(minWidth: 680, idealWidth: 728, maxWidth: 920, minHeight: 380, idealHeight: 444, maxHeight: 680)
+        .foregroundStyle(MCTheme.textPrimary)
         .background(MCTheme.windowBackground)
-        .sheet(isPresented: $showingScopeSheet) {
-            ConfigurationScopeSheet()
+        .onChange(of: navigation.selected) { _ in shortcutQuery = "" }
+        .sheet(isPresented: $showingScopeSheet) { ConfigurationScopeSheet() }
+        .alert("无法打开截图目录", isPresented: $folderOpenFailed) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请检查文件夹是否存在，或重新选择目录。")
         }
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 10) {
-            MCBrandMark(size: 24)
-            Text("MetalCast 偏好设置")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(MCTheme.textPrimary)
-            MCPillBadge("仅作用于本机全局 · ⌘,", tone: .neutral)
-            Spacer()
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 14)
-        .background(MCTheme.cardSubtle)
-    }
-
-    private var appearancePicker: some View {
-        HStack(spacing: 2) {
-            ForEach(AppAppearanceMode.allCases) { item in
-                let active = appearance.mode == item
-                Button(action: { appearance.mode = item }) {
-                    Text(item.title)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(active ? MCTheme.textPrimary : MCTheme.textSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(active ? MCTheme.cardSurface : Color.clear)
-                        )
-                        .shadow(color: active ? Color.black.opacity(0.08) : Color.clear, radius: 1.5, y: 0.5)
-                        .contentShape(Rectangle())
+    private var sidebar: some View {
+        VStack(spacing: 4) {
+            ForEach(PreferencesTab.allCases) { tab in
+                let selected = tab == navigation.selected
+                Button {
+                    navigation.selected = tab
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 14, weight: .medium))
+                            .frame(width: 19)
+                        Text(tab.title)
+                            .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 37, alignment: .leading)
+                    .foregroundStyle(selected ? MCTheme.accent : MCTheme.textPrimary)
+                    .background(selected ? MCTheme.accentSoft : (hoveredTab == tab ? MCTheme.hoverFill : Color.clear),
+                                in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("切换至\(item.title)")
+                .onHover { inside in hoveredTab = inside ? tab : nil }
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-        }
-        .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(MCTheme.controlWell)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-        )
-    }
-
-    private var generalTab: some View {
-        MCCard(padding: 0) {
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("外观主题（浅色 / 暗色 / 跟随系统）")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Text("对齐 macOS 原生外观；投屏视频画布始终保持纯净暗场")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(MCTheme.textSecondary)
-                    }
-                    Spacer()
-                    appearancePicker
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-
-                Divider().background(MCTheme.borderSubtle)
-
-                toggleRow(
-                    title: "关闭所有窗口后转为菜单栏常驻",
-                    subtitle: "动态切换 Dock 图标显隐（.regular ↔ .accessory），随时从菜单栏拉起窗口",
-                    isOn: $session.keepMenuBarResident
-                )
-
-                Divider().background(MCTheme.borderSubtle)
-
-                toggleRow(
-                    title: "第 2 个及后续投屏窗口默认本地静音",
-                    subtitle: "避免多设备并发串音，仍可在各窗口工具栏或总览中单独解除静音",
-                    isOn: $session.autoMuteAdditionalWindows
-                )
-            }
-        }
-    }
-
-    private var globalDefaultsTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("作为尚未单独自定义的新设备默认模板，不会覆盖已按 ADB 序列号保存过的设备配置。")
-                .font(.system(size: 12))
-                .foregroundColor(MCTheme.textSecondary)
-
-            MCCard(padding: 0) {
-                VStack(spacing: 0) {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("整机投屏全局默认")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Text(session.globalDefaultFullOptions.videoShortSummary)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(MCTheme.textSecondary)
-                        }
-                        Spacer()
-                        Picker("", selection: fullDefaultPresetBinding) {
-                            Text("均衡 · 1080P / 60fps").tag(MirrorQualityPreset.balanced)
-                            Text("多窗省资源 · 720P / 30fps").tag(MirrorQualityPreset.multiWindow)
-                            Text("流畅优先 · 原生 / 120fps").tag(MirrorQualityPreset.smooth)
-                            if session.globalDefaultFullOptions.qualityPreset == .custom {
-                                Text("自定义参数").tag(MirrorQualityPreset.custom)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 196)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
-
-                    Divider().background(MCTheme.borderSubtle)
-
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("应用投屏全局默认")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MCTheme.textPrimary)
-                            Text(session.globalDefaultAppOptions.shortSummary)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(MCTheme.textSecondary)
-                        }
-                        Spacer()
-                        Picker("", selection: appDefaultPresetBinding) {
-                            Text("多窗省资源 · 720P / 30fps").tag(MirrorQualityPreset.multiWindow)
-                            Text("均衡 · 1080P / 60fps").tag(MirrorQualityPreset.balanced)
-                            Text("流畅优先 · 原生 / 120fps").tag(MirrorQualityPreset.smooth)
-                            if session.globalDefaultAppOptions.qualityPreset == .custom {
-                                Text("自定义参数").tag(MirrorQualityPreset.custom)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 196)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Image(systemName: "lock.shield")
+            Spacer()
+            Button {
+                showingScopeSheet = true
+            } label: {
+                Label("设置生效范围", systemImage: "questionmark.circle")
                     .font(.system(size: 12))
-                    .foregroundColor(MCTheme.textSecondary)
-                Text("全局模板不包含应用窗口的「中文输入与 ⌘V 粘贴授权」——该授权严格保持内存态，仅限单次启动有效。")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(MCTheme.textSecondary)
-            }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .fill(MCTheme.cardSubtle)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-            )
-        }
-    }
-
-    private var screenshotsTab: some View {
-        MCCard(padding: 0) {
-            VStack(spacing: 0) {
-                toggleRow(
-                    title: "高清截图仅写入 Mac 剪贴板",
-                    subtitle: "关闭时同时将无损 PNG 保存至下方目录（所有设备共享）",
-                    isOn: $session.screenshotCopyOnly
-                )
-
-                Divider().background(MCTheme.borderSubtle)
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("截图保存目录")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Text(session.screenshotDirectoryDisplayName)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundColor(MCTheme.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer()
-                    if session.hasValidCustomScreenshotDirectory {
-                        Button("恢复桌面") {
-                            session.screenshotDirectoryPath = ""
-                        }
-                        .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                    }
-                    Button("选择目录…") {
-                        pickScreenshotDirectory()
-                    }
-                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                    .disabled(session.screenshotCopyOnly)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-                .opacity(session.screenshotCopyOnly ? 0.55 : 1)
-            }
-        }
-    }
-
-    private var shortcutsTab: some View {
-        let items: [(String, String)] = [
-            ("返回上一级 (Back)", "⌘B / Esc"),
-            ("回到桌面 (Home)", "⌘H"),
-            ("多任务后台 (Recents)", "⌘S"),
-            ("折叠 / 展开停靠工具栏", "⌘T"),
-            ("物理息屏省电", "⌘⇧P"),
-            ("纯净高清截图", "⌘⇧S"),
-            ("旋转屏幕方向", "⌘R"),
-            ("展开手机通知栏", "⌘N"),
-            ("键鼠视角锁切换", "~"),
-            ("连点运行 / 宏录制", "⌘⇧A / ⌘⇧R"),
-            ("打开本机偏好设置", "⌘,"),
-            ("快捷键速查表", "⌘/")
-        ]
-        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 8) {
-            ForEach(items, id: \.0) { title, key in
-                HStack {
-                    Text(title)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(MCTheme.textPrimary)
-                    Spacer(minLength: 8)
-                    MCKeyCap(key)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                        .fill(MCTheme.cardSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                        .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-                )
-            }
-        }
-    }
-
-    private var footerBar: some View {
-        HStack {
-            Button(action: { showingScopeSheet = true }) {
-                HStack(spacing: 4) {
-                    Text("查看 5 级设置生效范围")
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 11, weight: .semibold))
-                }
+                    .foregroundStyle(MCTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(MCButtonStyle(.ghost, compact: true))
-
-            Spacer()
-            Text("所有更改即时保存")
-                .font(.system(size: 11.5))
-                .foregroundColor(MCTheme.textTertiary)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-        .background(MCTheme.cardSubtle)
+        .padding(.horizontal, 10)
+        .padding(.top, 19)
+        .padding(.bottom, 15)
+        .frame(width: 166)
+        .background(MCTheme.sidebarBackground)
     }
 
-    private func toggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(MCTheme.textPrimary)
-                Text(subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(MCTheme.textSecondary)
+    @ViewBuilder
+    private var generalTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("界面外观")
+            HStack(spacing: 14) {
+                ForEach(AppAppearanceMode.allCases) { item in
+                    let selected = appearance.mode == item
+                    Button {
+                        appearance.mode = item
+                    } label: {
+                        VStack(spacing: 8) {
+                            AppearancePreview(mode: item)
+                                .frame(height: 82)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .padding(3)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .strokeBorder(selected ? MCTheme.accentButton : MCTheme.border,
+                                                      lineWidth: selected ? 2 : 1)
+                                )
+                            HStack(spacing: 5) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selected ? MCTheme.accent : MCTheme.textTertiary)
+                                Text(item.title)
+                            }
+                            .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? MCTheme.accent : MCTheme.textPrimary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
             }
-            Spacer()
-            Toggle("", isOn: isOn)
+        }
+
+        VStack(alignment: .leading, spacing: 9) {
+            sectionTitle("窗口与声音")
+            MCCard(padding: 0) {
+                VStack(spacing: 0) {
+                    toggleRow("关闭所有窗口后隐藏 Dock 图标",
+                              detail: "MetalCast 会继续在菜单栏运行，可随时打开控制中心。",
+                              isOn: $session.keepMenuBarResident)
+                    Divider().padding(.leading, 16)
+                    toggleRow("新增投屏窗口默认静音",
+                              detail: "从第二个窗口开始在 Mac 上静音，可在窗口工具栏开启声音。",
+                              isOn: $session.autoMuteAdditionalWindows)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var globalDefaultsTab: some View {
+        note("下次投屏时生效。已单独配置的设备和正在投屏的窗口会保留当前画质。")
+        qualitySection("整机投屏", icon: "iphone",
+                       summary: session.globalDefaultFullOptions.videoShortSummary,
+                       selection: Binding(get: { session.globalDefaultFullOptions.qualityPreset },
+                                          set: { session.globalDefaultFullOptions.applyPreset($0) }))
+        qualitySection("应用投屏", icon: "square.stack",
+                       summary: session.globalDefaultAppOptions.shortSummary,
+                       selection: Binding(get: { session.globalDefaultAppOptions.qualityPreset },
+                                          set: { session.globalDefaultAppOptions.applyPreset($0) }))
+        note("每台设备可在「投屏设置」中单独调整。实际编码会根据设备支持的格式自动选择。")
+    }
+
+    private func qualitySection(_ title: String, icon: String, summary: String,
+                                selection: Binding<MirrorQualityPreset>) -> some View {
+        MCCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: icon).foregroundStyle(MCTheme.accent)
+                    sectionTitle(title)
+                    if selection.wrappedValue == .custom {
+                        MCPillBadge("自定义", tone: .neutral)
+                    }
+                    Spacer(minLength: 0)
+                    Text(summary)
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundStyle(MCTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                MCSegmentedControl(
+                    options: MirrorQualityPreset.allCases.compactMap { preset in
+                        guard let values = preset.parameters else { return nil }
+                        let size = values.resolution == 0 ? "原生" : "\(values.resolution)P"
+                        return .init("\(preset.title) · \(size)", value: preset)
+                    },
+                    selection: selection
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("\(title)默认画质")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var screenshotsTab: some View {
+        let directory = session.resolvedScreenshotDirectoryURL
+        let custom = session.hasValidCustomScreenshotDirectory
+        let canReset = !session.screenshotDirectoryPath.isEmpty
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("截图方式")
+                Spacer()
+                MCKeyCap("⌘⇧S")
+            }
+            MCCard(padding: 0) {
+                toggleRow("仅复制到剪贴板",
+                          detail: session.screenshotCopyOnly ? "截图后可直接粘贴，不在 Mac 上保存文件。" : "截图会复制到剪贴板，同时保存为 PNG 文件。",
+                          isOn: $session.screenshotCopyOnly)
+            }
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("保存位置")
+            MCCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 15) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 27))
+                            .foregroundStyle(MCTheme.accent)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(custom ? directory.lastPathComponent : "桌面")
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text((directory.path as NSString).abbreviatingWithTildeInPath)
+                                .font(.system(size: 12))
+                                .foregroundStyle(MCTheme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .help(directory.path)
+                        Spacer()
+                        Button("选择目录…", action: pickScreenshotDirectory)
+                            .buttonStyle(MCButtonStyle(.secondary))
+                            .fixedSize()
+                    }
+                    Divider()
+                    HStack(spacing: 12) {
+                        Button("在 Finder 中打开") {
+                            folderOpenFailed = !NSWorkspace.shared.open(directory)
+                        }
+                        .foregroundStyle(MCTheme.accent)
+                        Spacer()
+                        if canReset {
+                            Button("恢复桌面") { session.screenshotDirectoryPath = "" }
+                                .foregroundStyle(MCTheme.accent)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 12))
+                }
+            }
+            .disabled(session.screenshotCopyOnly)
+            .opacity(session.screenshotCopyOnly ? 0.55 : 1)
+            if !session.screenshotCopyOnly && canReset && !custom {
+                Label("原目录不可用，截图将保存到桌面。", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(MCTheme.warning)
+                    .help(session.screenshotDirectoryPath)
+            } else {
+                note("所有设备共用此目录，修改位置不会移动已保存的截图。")
+            }
+        }
+    }
+
+    private var shortcutSearch: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(MCTheme.textTertiary)
+            TextField("搜索操作或按键", text: $shortcutQuery)
+                .textFieldStyle(.plain)
+            if !shortcutQuery.isEmpty {
+                Button {
+                    shortcutQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(MCTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .font(.system(size: 12))
+        .frame(width: 176)
+        .mcInputField(height: 29)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13.5, weight: .semibold))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(MCTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func toggleRow(_ title: String, detail: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 13, weight: .medium))
+                note(detail)
+            }
+            Spacer(minLength: 0)
+            Toggle(title, isOn: isOn)
                 .toggleStyle(.switch)
                 .labelsHidden()
+                .accessibilityHint(detail)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-    }
-
-    private var fullDefaultPresetBinding: Binding<MirrorQualityPreset> {
-        Binding(
-            get: { session.globalDefaultFullOptions.qualityPreset },
-            set: { preset in
-                guard preset != .custom else { return }
-                var next = session.globalDefaultFullOptions
-                next.applyPreset(preset)
-                session.globalDefaultFullOptions = next
-            }
-        )
-    }
-
-    private var appDefaultPresetBinding: Binding<MirrorQualityPreset> {
-        Binding(
-            get: { session.globalDefaultAppOptions.qualityPreset },
-            set: { preset in
-                guard preset != .custom else { return }
-                var next = session.globalDefaultAppOptions
-                next.applyPreset(preset)
-                session.globalDefaultAppOptions = next
-            }
-        )
+        .padding(.vertical, 15)
     }
 
     private func pickScreenshotDirectory() {
@@ -395,89 +386,203 @@ public struct PreferencesView: View {
     }
 }
 
-public struct ConfigurationScopeSheet: View {
-    @Environment(\.dismiss) private var dismiss
+/// Keep both halves of the automatic preview independent of the current Mac appearance.
+private struct AppearancePreview: View {
+    let mode: AppAppearanceMode
 
-    private struct ScopeRow: Identifiable {
-        let id = UUID()
-        let tier: String
-        let storage: String
-        let contents: String
-        let timing: String
-        let tone: MCPillTone
-        let scope: String
+    var body: some View {
+        Canvas { context, size in
+            let bounds = CGRect(origin: .zero, size: size)
+            func draw(_ canvas: GraphicsContext, dark: Bool) {
+                let colors = dark
+                    ? [Color(red: 0.12, green: 0.14, blue: 0.35), Color.indigo, Color.blue]
+                    : [Color.cyan.opacity(0.65), Color.blue.opacity(0.85), Color.indigo]
+                canvas.fill(Path(bounds), with: .linearGradient(Gradient(colors: colors), startPoint: .zero,
+                                                                 endPoint: CGPoint(x: size.width, y: size.height)))
+                let frame = bounds.insetBy(dx: size.width * 0.125, dy: 11)
+                let surface = dark ? Color(white: 0.15) : .white
+                let ink = dark ? Color.white : Color.black
+                let window = Path(roundedRect: frame, cornerRadius: 5)
+                var shadow = canvas
+                shadow.addFilter(.shadow(color: .black.opacity(0.24), radius: 4, y: 2))
+                shadow.fill(window, with: .color(surface))
+                var clipped = canvas
+                clipped.clip(to: window)
+                let sidebarWidth = frame.width * 0.32
+                clipped.fill(Path(CGRect(origin: frame.origin, size: CGSize(width: sidebarWidth, height: frame.height))),
+                             with: .color(ink.opacity(0.06)))
+                for (index, color) in [Color.red, .orange, .green].enumerated() {
+                    let dot = CGRect(x: frame.minX + 5 + CGFloat(index) * 5, y: frame.minY + 5, width: 3, height: 3)
+                    clipped.fill(Path(ellipseIn: dot), with: .color(color))
+                }
+                for row in 0..<3 {
+                    let y = frame.minY + 16 + CGFloat(row) * 12
+                    let line = CGRect(x: frame.minX + 4, y: y, width: sidebarWidth - 8, height: 7)
+                    let detail = CGRect(x: frame.minX + sidebarWidth + 7, y: y + 1,
+                                        width: (frame.width - sidebarWidth - 14) * (row == 2 ? 0.66 : 1), height: 5)
+                    clipped.fill(Path(roundedRect: line, cornerRadius: 2), with: .color(row == 0 ? .blue : ink.opacity(0.10)))
+                    clipped.fill(Path(roundedRect: detail, cornerRadius: 2), with: .color(ink.opacity(row == 0 ? 0.28 : 0.12)))
+                }
+            }
+
+            draw(context, dark: mode == .dark)
+            if mode == .system {
+                context.clip(to: Path(bounds.divided(atDistance: size.width / 2, from: .maxXEdge).slice))
+                draw(context, dark: true)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+struct PreferenceShortcutGroup: Identifiable {
+    struct Entry: Identifiable {
+        let title: String
+        let keys: String
+        var id: String { title }
+
+        init(_ title: String, _ keys: String) {
+            self.title = title
+            self.keys = keys
+        }
     }
 
-    private let rows: [ScopeRow] = [
-        .init(tier: "1. Mac 全局偏好", storage: "UserDefaults 全局", contents: "浅/深色外观、菜单栏常驻、第 2+ 窗自动静音、截图目录、键位与宏脚本库", timing: "保存即生效", tone: .success, scope: "本台 Mac 上的全部设备"),
-        .init(tier: "2. 全局投屏默认", storage: "MirrorOptions / AppMirrorOptions.default", contents: "整机投屏与应用投屏各一份基础画质、帧率、码率与编码模板", timing: "下次启动生效", tone: .accent, scope: "尚未单独自定义的新设备"),
-        .init(tier: "3. 单设备投屏设置", storage: "device.<ADB_serial>", contents: "整机/应用两套画质与屏幕来源、音源、电源策略、只读保护、剪贴板自动同步、键鼠方案", timing: "分项即时 / 下次 / 停窗确认", tone: .warning, scope: "当前 ADB 序列号与对应模式"),
-        .init(tier: "4. 本次投屏选项", storage: "内存一次性 · 不持久化", contents: "临时画质、MuMu 独立屏或虚拟屏选择、允许 Mac 中文输入法与 ⌘V 粘贴授权", timing: "仅此一次 · 重连失效", tone: .danger, scope: "单个新开应用窗口"),
-        .init(tier: "5. 窗口工具栏与布局", storage: "geometryKey (含包名)", contents: "窗口置顶、播放音量、本地静音、物理息屏 (⌘⇧P)、右侧/底部停靠、折叠工具栏 (⌘T)", timing: "立即生效", tone: .success, scope: "当前窗口（位置按实例记忆）")
+    let title: String
+    let entries: [Entry]
+    var id: String { title }
+
+    static let all = [
+        Self(title: "控制中心", entries: [
+            .init("偏好设置", "⌘,"), .init("快捷键速查", "⌘/")
+        ]),
+        Self(title: "投屏窗口", entries: [
+            .init("返回", "⌘B / Esc"), .init("截图", "⌘⇧S"),
+            .init("收起或展开工具栏", "⌘T"), .init("粘贴文本", "⌘V")
+        ]),
+        Self(title: "仅整机投屏", entries: [
+            .init("回到桌面", "⌘H"), .init("最近任务", "⌘S"),
+            .init("旋转屏幕", "⌘R"), .init("熄灭或点亮屏幕", "⌘⇧P"),
+            .init("调整音量", "⌘↑ / ⌘↓"), .init("展开通知栏", "⌘N"),
+            .init("展开快捷设置", "⌘⇧N"), .init("收起系统面板", "⌘⇧C"),
+            .init("运行或停止连点", "⌘⇧A"), .init("开始或结束宏录制", "⌘⇧R"),
+            .init("锁定或释放视角", "~")
+        ])
     ]
 
-    public var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                MCBrandMark(size: 24)
-                Text("五级配置归属与生效范围")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(MCTheme.textPrimary)
-                MCPillBadge("配置架构规范", tone: .accent)
-                Spacer()
-                Button("完成") { dismiss() }
-                    .buttonStyle(MCButtonStyle(.primary, compact: true))
+    static func matching(_ query: String) -> [Self] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chord = text.lowercased()
+            .replacingOccurrences(of: "command", with: "⌘")
+            .replacingOccurrences(of: "cmd", with: "⌘")
+            .replacingOccurrences(of: "shift", with: "⇧")
+            .filter { !$0.isWhitespace && $0 != "+" }
+        guard !chord.isEmpty else { return all }
+        return all.compactMap { group in
+            if group.title.localizedCaseInsensitiveContains(text) { return group }
+            let matches = group.entries.filter { entry in
+                entry.title.localizedCaseInsensitiveContains(text) || entry.keys.lowercased()
+                    .components(separatedBy: " / ").contains { key in
+                        key == "esc" ? key.hasPrefix(chord) : key.contains(chord)
+                    }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(MCTheme.cardSubtle)
+            return matches.isEmpty ? nil : Self(title: group.title, entries: matches)
+        }
+    }
+}
 
-            Divider().background(MCTheme.border)
+private struct PreferencesShortcuts: View {
+    let query: String
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("启动新窗口按「本次投屏选项 → 单设备投屏设置 → 全局投屏默认」依次继承；整机与应用模式互不覆盖。")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(MCTheme.textSecondary)
-
-                    MCCard(padding: 0) {
-                        VStack(spacing: 0) {
-                            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
-                                if idx > 0 { Divider().background(MCTheme.borderSubtle) }
-                                HStack(alignment: .top, spacing: 14) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(row.tier)
-                                            .font(.system(size: 12.5, weight: .bold))
-                                            .foregroundColor(MCTheme.accent)
-                                        Text(row.storage)
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundColor(MCTheme.textTertiary)
+    var body: some View {
+        let groups = PreferenceShortcutGroup.matching(query)
+        if groups.isEmpty {
+            Label("没有匹配的快捷键", systemImage: "magnifyingglass")
+                .foregroundStyle(MCTheme.textSecondary)
+                .frame(maxWidth: .infinity, minHeight: 180)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(groups) { group in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(group.title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(MCTheme.textSecondary)
+                        MCCard(padding: 0) {
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 0) {
+                                ForEach(group.entries) { entry in
+                                    HStack(spacing: 6) {
+                                        Text(entry.title).font(.system(size: 12.5))
+                                        Spacer(minLength: 0)
+                                        MCKeyCap(entry.keys).fixedSize()
                                     }
-                                    .frame(width: 158, alignment: .leading)
-
-                                    Text(row.contents)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(MCTheme.textPrimary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                                    VStack(alignment: .trailing, spacing: 4) {
-                                        MCPillBadge(row.timing, tone: row.tone)
-                                        Text(row.scope)
-                                            .font(.system(size: 11))
-                                            .foregroundColor(MCTheme.textSecondary)
-                                    }
-                                    .frame(width: 164, alignment: .trailing)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 29)
+                                    .accessibilityElement(children: .combine)
                                 }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 11)
                             }
                         }
                     }
                 }
-                .padding(20)
+                if query.isEmpty {
+                    Text("应用投屏需要在启动时授权粘贴。游戏视角锁定键以当前键位方案为准。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MCTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
-        .frame(width: 720, height: 470)
+    }
+}
+
+public struct ConfigurationScopeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("设置生效范围")
+                .font(.system(size: 18, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+            Text("优先使用本次选择的画质，其次是设备设置，最后使用默认画质。")
+                .font(.system(size: 12.5))
+                .foregroundStyle(MCTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            MCCard(padding: 0) {
+                VStack(spacing: 0) {
+                    scope("本机偏好", "外观、菜单栏、静音偏好和截图目录由这台 Mac 上的所有设备共用。")
+                    Divider()
+                    scope("默认投屏画质", "整机投屏和应用投屏各有一份默认值。下次启动时生效，保留已单独设置的设备配置。")
+                    Divider()
+                    scope("设备设置", "在控制中心选中设备后设置。画质在下次投屏时生效，应用关闭策略也适用于已打开的窗口。")
+                    Divider()
+                    scope("本次投屏", "临时画质和屏幕来源仅用于这次启动。应用窗口的中文输入和粘贴授权在重连时失效。")
+                    Divider()
+                    scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。窗口位置和大小按设备与应用实例记忆。")
+                }
+            }
+            HStack {
+                Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 550)
+        .foregroundStyle(MCTheme.textPrimary)
         .background(MCTheme.windowBackground)
+        .onExitCommand { dismiss() }
+    }
+
+    private func scope(_ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .frame(width: 92, alignment: .leading)
+            Text(detail)
+                .font(.system(size: 12))
+                .foregroundStyle(MCTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 12)
     }
 }

@@ -90,8 +90,8 @@ struct DeviceSettingsView: View {
                         .buttonStyle(MCButtonStyle(.ghost, compact: true))
                     }
 
-                    PreferencesLink { Text("全局默认设置 (⌘,)") }
-                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                    DefaultQualityLink()
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
                 }
 
                 // Quality Preset Bar
@@ -216,11 +216,11 @@ struct DeviceSettingsView: View {
                 }
 
                 HStack {
-                    Text("配置存储键：\(isAppConfig ? "MetalCast.AppMirrorOptions.v1.device.\(device.serial)" : "MetalCast.MirrorOptions.v1.device.\(device.serial)")")
-                        .font(.system(size: 11, design: .monospaced))
+                    Text(hasCustom ? "本设备已单独设置，更改默认画质不会覆盖这些配置。" : "当前沿用默认投屏画质。")
+                        .font(.system(size: 11.5))
                         .foregroundColor(MCTheme.textTertiary)
                     Spacer()
-                    Button("查看 5 级设置生效范围 →") {
+                    Button("设置生效范围") {
                         showingScopeSheet = true
                     }
                     .buttonStyle(MCButtonStyle(.ghost, compact: true))
@@ -469,4 +469,20 @@ struct DeviceSettingsView: View {
         .padding(.vertical, 7.5)
     }
 
+}
+
+private struct DefaultQualityLink: View {
+    @EnvironmentObject private var preferences: PreferencesNavigation
+    @Environment(\.self) private var environment
+
+    var body: some View {
+        Button("默认投屏画质") {
+            preferences.selected = .globalDefaults
+            if #available(macOS 14, *) {
+                environment.openSettings()
+            } else {
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+            }
+        }
+    }
 }
