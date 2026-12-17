@@ -140,22 +140,14 @@ extension ADBDevice {
     }
 }
 
-/// Chosen for one launch only. Never persist a clipboard grant or silently reopen an app.
+/// Runtime projection target. Manual paste is resolved from saved preferences on every launch.
 struct AppProjection: Equatable, Sendable {
     enum Screen: Sendable { case virtual, muMuVirtual, muMuNative }
 
     let app: AndroidApp
-    var allowClipboardPaste = false
+    var allowClipboardPaste = AppMirrorOptions.defaultClipboardPaste
     var screen: Screen = .virtual
     var restartDisplay: Int?
-    /// One-shot quality override for this single app window launch (memory-only, never persisted).
-    var oneShotQuality: AppMirrorOptions?
-
-    mutating func prepareForReconnect() {
-        allowClipboardPaste = false
-        oneShotQuality = nil
-        restartDisplay = nil
-    }
 }
 
 enum AppWindowClosePolicy: String, Codable, CaseIterable, Sendable {
@@ -180,7 +172,15 @@ struct AppMirrorOptions: Codable, Equatable, Sendable {
     var selectedCodec = "h264"
     var preferMuMuNativeDisplay = true
 
-    // Keep existing v1 preferences decodable, including custom quality and display source.
+    // Optional backing fields keep v1 preferences decodable. Manual input
+    // never enables bidirectional clipboard sync.
+    static let defaultClipboardPaste = true
+    var savedClipboardPaste: Bool?
+    var allowClipboardPaste: Bool {
+        get { savedClipboardPaste ?? Self.defaultClipboardPaste }
+        set { savedClipboardPaste = newValue }
+    }
+
     var savedClosePolicy: AppWindowClosePolicy?
     var closePolicy: AppWindowClosePolicy {
         get { savedClosePolicy ?? .mirrorOnly }
@@ -292,14 +292,15 @@ struct MirrorPreferenceStore {
     static let keepMenuBarResidentKey = "MetalCast.Pref.keepMenuBarResident"
     static let autoMuteAdditionalWindowsKey = "MetalCast.Pref.autoMuteAdditionalWindows"
 
+    static let fullPrefix = "MetalCast.MirrorOptions.v1."
+    static let appPrefix = "MetalCast.AppMirrorOptions.v1."
+
     private func key(_ device: ADBDevice?) -> String {
-        let prefix = "MetalCast.MirrorOptions.v1."
-        return prefix + (device.map { "device." + $0.serial } ?? "default")
+        Self.fullPrefix + (device.map { "device." + $0.serial } ?? "default")
     }
 
     private func appKey(_ device: ADBDevice?) -> String {
-        let prefix = "MetalCast.AppMirrorOptions.v1."
-        return prefix + (device.map { "device." + $0.serial } ?? "default")
+        Self.appPrefix + (device.map { "device." + $0.serial } ?? "default")
     }
 
     var keepMenuBarResident: Bool {
@@ -322,13 +323,6 @@ struct MirrorPreferenceStore {
 
     var hasGlobalDefaultAppOptions: Bool {
         defaults.data(forKey: appKey(nil)) != nil
-    }
-
-    func resolveAppOptions(for device: ADBDevice, oneShot: AppMirrorOptions?) -> AppMirrorOptions {
-        if let oneShot {
-            return oneShot
-        }
-        return loadAppOptions(for: device)
     }
 
     func resetOptions(for device: ADBDevice) {

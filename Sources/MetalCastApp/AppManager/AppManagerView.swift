@@ -54,18 +54,6 @@ struct EmbeddedAppManager: View {
     }
 }
 
-private enum DisplayChoice: String, CaseIterable {
-    case inherit = "继承设备默认", native = "MuMu 独立屏", virtual = "scrcpy 虚拟屏"
-
-    var override: AppProjection.Screen? {
-        switch self {
-        case .inherit: return nil
-        case .native: return .muMuNative
-        case .virtual: return .muMuVirtual
-        }
-    }
-}
-
 struct AppManagerView: View {
     @ObservedObject var model: AppManagerModel
     @ObservedObject var session: SessionManager
@@ -77,19 +65,7 @@ struct AppManagerView: View {
     @State private var localList = AppList()
     private var list: Binding<AppList> { savedList ?? $localList }
     @State private var dropping = false
-    @State private var launchOptionApp: AndroidApp?
-    @State private var displayChoice: DisplayChoice = .inherit
-    @State private var requestID = UUID()
-
-    private var pasteEnabled: Binding<Bool> {
-        Binding(get: { model.pasteGrant == requestID }, set: { model.pasteGrant = $0 ? requestID : nil })
-    }
-
-    private func launch(_ app: AndroidApp) {
-        if model.launch(app, screenOverride: displayChoice.override, requestID: requestID) {
-            displayChoice = .inherit
-        }
-    }
+    @State private var settingsApp: AndroidApp?
 
     private var device: ADBDevice { model.device }
     private var apps: [AndroidApp] {
@@ -109,9 +85,16 @@ struct AppManagerView: View {
             notices
             contents(rows)
             Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-            launchOptionsFooter(visibleCount: rows.count)
-            if !embedded {
-                Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+            if embedded {
+                Text("拖入 .apk 安装 · 显示 \(rows.count) 项")
+                    .font(.system(size: 11))
+                    .foregroundStyle(MCTheme.textTertiary)
+                    .monospacedDigit()
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(MCTheme.cardSubtle)
+            } else {
                 HStack(spacing: 8) {
                     Circle().fill(model.isConnected ? MCTheme.success : MCTheme.warning).frame(width: 7, height: 7)
                     Text(model.isConnected ? device.serial : "设备已断开或连接已变化")
@@ -151,52 +134,18 @@ struct AppManagerView: View {
             return true
         } isTargeted: { dropping = $0 && model.canChange }
         .onChange(of: model.isConnected) { connected in
-            if !connected { model.close() }
+            if !connected {
+                settingsApp = nil
+                model.close()
+            }
         }
-        .onDisappear {
-            if model.pasteGrant == requestID { model.pasteGrant = nil }
-        }
-        .onChange(of: model.catalog?.user) { _ in
-            launchOptionApp = nil
-            displayChoice = .inherit
-        }
+        .onChange(of: model.catalog?.user) { _ in settingsApp = nil }
         .sheet(item: $diagnostics) { mirror in
             SessionDiagnosticsSheet(mirror: mirror, session: session)
         }
-        .sheet(item: $launchOptionApp) { app in
-            AppLaunchOptionsSheet(app: app, model: model, session: session, display: displayChoice, requestID: requestID) {
-                displayChoice = .inherit
-            }
+        .sheet(item: $settingsApp) { app in
+            AppProjectionSettingsSheet(app: app, model: model, session: session)
         }
-    }
-
-    private func launchOptionsFooter(visibleCount: Int) -> some View {
-        HStack(spacing: 12) {
-            if model.catalog?.profile == .muMu {
-                Picker("下个窗口的屏幕来源", selection: $displayChoice) {
-                    ForEach(DisplayChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .fixedSize()
-                .help("设备默认使用" + (model.useMuMuScreen ? " MuMu 独立屏" : " scrcpy 虚拟屏"))
-            }
-            Toggle("下个窗口允许中文输入与 ⌘V", isOn: pasteEnabled)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 12))
-                .disabled(!session.canRequestApp(on: device) || model.busy)
-                .help("会覆盖手机剪贴板，可能跨空间共享；仅对下一个启动的应用窗口生效一次。")
-            MCPillBadge("单次生效", tone: pasteEnabled.wrappedValue ? .warning : .neutral)
-            Spacer()
-            if embedded {
-                Text("拖入 .apk 安装 · 显示 \(visibleCount) 项")
-                    .font(.system(size: 11))
-                    .foregroundStyle(MCTheme.textTertiary)
-                    .monospacedDigit()
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(MCTheme.cardSubtle)
     }
 
     private var cloneProfileButton: some View {
@@ -374,8 +323,9 @@ struct AppManagerView: View {
                                 onDiagnose: { diagnostics = $0 },
                                 canStart: canStart,
                                 unavailable: model.catalog?.isUnavailable(app) == true,
-                                onLaunch: { launch(app) },
-                                onOpenLaunchOptions: { launchOptionApp = app }
+                                onLaunch: { model.launch(app) },
+                                customized: !session.overrides(for: app, on: device).isEmpty,
+                                onSettings: { settingsApp = app }
                             )
                             Rectangle()
                                 .fill(MCTheme.borderSubtle)
@@ -418,18 +368,26 @@ private struct AppManagerRow: View {
     let canStart: Bool
     let unavailable: Bool
     let onLaunch: () -> Void
-    let onOpenLaunchOptions: () -> Void
+    let customized: Bool
+    let onSettings: () -> Void
     @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 12) {
             Text(app.name)
                 .font(.system(size: 13.5, weight: .semibold))
-                .truncationMode(.middle)
+                .lineLimit(1).truncationMode(.middle)
             if let badge = app.space.badge {
                 MCPillBadge(badge, tone: .accent).fixedSize()
             } else if app.isSystem {
                 MCPillBadge("系统", tone: .neutral).fixedSize()
+            }
+            if customized {
+                Button(action: onSettings) { MCPillBadge("独立配置", tone: .accent) }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(unavailable || !model.canChange)
+                    .help("编辑此应用的投屏设置")
             }
             Spacer(minLength: 0)
             if let phase {
@@ -456,38 +414,16 @@ private struct AppManagerRow: View {
                         .help(mirror.userStopTitle)
                         .accessibilityLabel(mirror.userStopTitle)
                 } else if !unavailable {
-                    HStack(spacing: 0) {
-                        Button("投屏") { onLaunch() }
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 11)
-                            .frame(height: 29)
-                            .background(MCTheme.accentButton)
-                            .buttonStyle(.plain)
-                            .disabled(!canStart || !app.canLaunch)
-                            .help(app.canLaunch ? "立即启动应用独立投屏窗口" : "此应用没有可用的启动入口")
-
-                        Rectangle()
-                            .fill(Color.white.opacity(0.24))
-                            .frame(width: 1, height: 29)
-
-                        Button(action: onOpenLaunchOptions) {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(MCTheme.accent)
-                                .frame(width: 26, height: 29)
-                                .background(MCTheme.accentSoft)
-                        }
-                        .buttonStyle(.plain)
+                    Button("投屏", action: onLaunch)
+                        .buttonStyle(MCButtonStyle(.primary, compact: true))
+                        .fixedSize()
                         .disabled(!canStart || !app.canLaunch)
-                        .help("本次投屏选项（临时画质、屏幕来源与单次 ⌘V 授权）")
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(MCTheme.accentBorder, lineWidth: 1)
-                    )
-                    .opacity((canStart && app.canLaunch) ? 1.0 : 0.42)
+                        .help(app.canLaunch ? "按已保存的设置开始投屏" : "此应用没有可用的启动入口")
+                    Button(action: onSettings) { Image(systemName: "slider.horizontal.3") }
+                        .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                        .disabled(!model.canChange || !app.canLaunch)
+                        .help("应用投屏设置")
+                        .accessibilityLabel("应用投屏设置")
                 }
 
                 Menu { actions } label: {
@@ -514,7 +450,37 @@ private struct AppManagerRow: View {
     }
 
     @ViewBuilder
+    private var appSettingsActions: some View {
+        Button("应用投屏设置…", action: onSettings)
+            .disabled(!model.canChange || unavailable)
+        if customized {
+            Button("恢复设备默认设置…") {
+                let alert = NSAlert()
+                alert.messageText = "恢复「\(app.title)」的设备默认设置？"
+                alert.informativeText = "仅移除此应用实例的独立配置。中文输入与粘贴、关闭策略立即跟随设备，画质和屏幕来源下次投屏生效。"
+                alert.addButton(withTitle: "取消")
+                alert.addButton(withTitle: "恢复默认")
+                let generation = model.session.generation
+                let original = model.session.overrides(for: app, on: model.device)
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+                guard model.canChange, original == model.session.overrides(for: app, on: model.device),
+                      model.session.saveOverrides(.init(), for: app, on: model.device, expectedGeneration: generation) else {
+                    let notice = NSAlert()
+                    notice.messageText = "未能恢复设备默认设置"
+                    notice.informativeText = "应用、设置或连接已变化，请刷新应用列表后重试。"
+                    notice.runModal()
+                    return
+                }
+            }.disabled(!model.canChange || unavailable)
+        }
+    }
+
+    @ViewBuilder
     private var actions: some View {
+        if app.canLaunch {
+            appSettingsActions
+            Divider()
+        }
         if let mirror {
             Button("显示窗口") { mirror.focus() }.disabled(!mirror.isStreaming)
             Button("连接诊断") { onDiagnose(mirror) }
@@ -531,7 +497,6 @@ private struct AppManagerRow: View {
             }
         } else if app.canLaunch && !unavailable {
             Button("开始投屏") { onLaunch() }.disabled(!canStart)
-            Button("本次投屏选项…") { onOpenLaunchOptions() }.disabled(!canStart)
         }
         if app.space.badge != nil {
             Button("修改分身别名…") { model.renameCopy(app) }.disabled(!model.canChange)
@@ -562,198 +527,5 @@ private struct AppManagerRow: View {
         } else {
             Button(app.isSystem ? "系统应用不可卸载" : "请在手机设置中管理") {}.disabled(true)
         }
-    }
-}
-
-/// Tier-4 One-Shot Launch Options sheet (`Launch.dc.html`): memory-only, never persisted.
-private struct AppLaunchOptionsSheet: View {
-    let app: AndroidApp
-    @ObservedObject var model: AppManagerModel
-    @ObservedObject var session: SessionManager
-    @Environment(\.dismiss) private var dismiss
-
-    private enum QualityChoice: String, CaseIterable, Identifiable {
-        case inherit
-        case multiWindow
-        case balanced
-        case smooth
-
-        var id: String { rawValue }
-        var title: String {
-            switch self {
-            case .inherit: return "沿用设备配置"
-            case .multiWindow: return "720P · 30fps"
-            case .balanced: return "1080P · 60fps"
-            case .smooth: return "原生 · 120fps"
-            }
-        }
-    }
-
-    @State private var qualityChoice: QualityChoice = .inherit
-    @State private var display: DisplayChoice
-    let onLaunch: () -> Void
-    let requestID: UUID
-    @State private var allowOneShotPaste: Bool
-
-    init(app: AndroidApp, model: AppManagerModel, session: SessionManager,
-         display: DisplayChoice, requestID: UUID, onLaunch: @escaping () -> Void) {
-        self.app = app
-        self.model = model
-        self.session = session
-        _display = State(initialValue: display)
-        self.onLaunch = onLaunch
-        self.requestID = requestID
-        _allowOneShotPaste = State(initialValue: model.pasteGrant == requestID)
-    }
-
-    private var isMuMu: Bool { model.catalog?.profile == .muMu }
-
-    private var selectedQuality: AppMirrorOptions? {
-        var value = AppMirrorOptions()
-        switch qualityChoice {
-        case .inherit: return nil
-        case .multiWindow: value.applyPreset(.multiWindow)
-        case .balanced: value.applyPreset(.balanced)
-        case .smooth: value.applyPreset(.smooth)
-        }
-        return value
-    }
-
-    private var qualitySummary: String {
-        var value = selectedQuality ?? session.appOptions(for: model.device)
-        if let encoders = session.videoEncoders[model.device.id] {
-            guard let codec = encoders.resolved(value.selectedCodec) else { return "无兼容的视频编码器" }
-            value.selectedCodec = codec
-        }
-        return value.shortSummary
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                MCBrandMark(size: 24)
-                Text("本次投屏选项")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(MCTheme.textPrimary)
-                MCPillBadge("仅此一次 · 不保存", tone: .warning)
-                Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(MCTheme.cardSubtle)
-
-            Rectangle().fill(MCTheme.border).frame(height: 1)
-
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(app.name)
-                            .font(.system(size: 14, weight: .semibold))
-                        if let badge = app.space.badge {
-                            MCPillBadge(badge, tone: .accent)
-                        }
-                    }
-                    Text("\(model.device.mirrorTitle) · \(app.packageName) · 用户 \(app.space.user)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(MCTheme.textSecondary)
-                }
-
-                MCCard(padding: 14) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("临时画质方案")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                Spacer()
-                                Text(qualitySummary)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(MCTheme.textTertiary)
-                            }
-                            MCSegmentedControl(
-                                options: QualityChoice.allCases.map { .init($0.title, value: $0) },
-                                selection: $qualityChoice
-                            )
-                        }
-
-                        if isMuMu {
-                            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("投屏屏幕来源")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                    Text((display == .native || (display == .inherit && model.useMuMuScreen)) ? "挂载 MuMu 独立副屏，关窗后应用在模拟器保活" : "新建 scrcpy 虚拟屏，关窗即释放任务")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(MCTheme.textSecondary)
-                                }
-                                Spacer()
-                                Picker("屏幕来源", selection: $display) {
-                                    ForEach(DisplayChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                                }
-                                .labelsHidden()
-                                .frame(width: 210)
-                            }
-                        }
-
-                        Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text("允许中文输入与 ⌘V 手动粘贴")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                    MCPillBadge("关闭或重连即失效", tone: .danger)
-                                }
-                                Text("临时允许通过手机剪贴板注入文本，不开启后台双向自动同步")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(MCTheme.textSecondary)
-                            }
-                            Spacer()
-                            Toggle("", isOn: $allowOneShotPaste)
-                                .toggleStyle(.switch)
-                                .labelsHidden()
-                        }
-                    }
-                }
-            }
-            .padding(20)
-
-            Rectangle().fill(MCTheme.border).frame(height: 1)
-
-            HStack {
-                Text("不会修改当前设备的整机或应用默认配置")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(MCTheme.textTertiary)
-                Spacer()
-                Button("取消") { dismiss() }
-                    .buttonStyle(MCButtonStyle(.secondary))
-                Button("立即启动窗口") {
-                    if launchWithOptions() { dismiss() }
-                }
-                .buttonStyle(MCButtonStyle(.primary))
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(MCTheme.cardSubtle)
-        }
-        .frame(width: 540)
-        .background(MCTheme.windowBackground)
-        .task { await session.detectVideoEncoders(for: model.device) }
-    }
-
-    private func launchWithOptions() -> Bool {
-        let accepted = model.launch(
-            app,
-            oneShotQuality: selectedQuality,
-            screenOverride: isMuMu ? display.override : nil,
-            requestID: requestID,
-            allowPasteOverride: allowOneShotPaste
-        )
-        if accepted { onLaunch() }
-        return accepted
     }
 }

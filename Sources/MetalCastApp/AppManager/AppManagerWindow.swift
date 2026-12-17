@@ -107,8 +107,6 @@ final class AppManagerModel: ObservableObject {
     @Published private(set) var mutatingPackage = false
     @Published private(set) var message = ""
     @Published private(set) var hasError = false
-    // Authorization belongs to the requesting UI, even when both windows share the catalog.
-    @Published var pasteGrant: UUID?
     var useMuMuScreen: Bool { session.appOptions(for: device).preferMuMuNativeDisplay }
 
     init(device: ADBDevice, session: SessionManager) {
@@ -132,7 +130,6 @@ final class AppManagerModel: ObservableObject {
         invalidated = true
         cancelLoading()
         catalog = nil
-        pasteGrant = nil
         profileTask?.cancel()
         profileTask = nil
         pendingCopy = nil
@@ -153,7 +150,6 @@ final class AppManagerModel: ObservableObject {
                     profileTask?.cancel()
                     profileTask = nil
                     pendingCopy = nil
-                    pasteGrant = nil
                 }
                 catalog = list
                 if case .ready = list.profile {
@@ -167,7 +163,6 @@ final class AppManagerModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 catalog = nil
-                pasteGrant = nil
                 if case ADBError.appUserChanged = error {
                     session.appUserChanged(on: device, refresh: false)
                 }
@@ -180,26 +175,17 @@ final class AppManagerModel: ObservableObject {
     @discardableResult
     func launch(
         _ app: AndroidApp,
-        oneShotQuality: AppMirrorOptions? = nil,
-        screenOverride: AppProjection.Screen? = nil,
-        requestID: UUID? = nil,
-        allowPasteOverride: Bool? = nil,
         confirmSwitch: ((MirrorSession) -> Bool)? = nil
     ) -> Bool {
         guard canChange, let catalog,
               let selected = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
               !catalog.isUnavailable(selected), selected.canLaunch, session.canRequestApp(on: device) else { return false }
-        let ownsGrant = requestID != nil && requestID == pasteGrant
-        let grantPaste = allowPasteOverride ?? ownsGrant
-        var projection = AppProjection(
-            app: selected,
-            allowClipboardPaste: grantPaste,
-            oneShotQuality: oneShotQuality
-        )
+        var projection = AppProjection(app: selected)
         if catalog.profile == .muMu {
-            projection.screen = screenOverride ?? (useMuMuScreen ? .muMuNative : .muMuVirtual)
+            let native = session.appOptions(for: device, app: selected).preferMuMuNativeDisplay
+            projection.screen = native ? .muMuNative : .muMuVirtual
         }
-        let accepted = session.requestAppProjection(projection, on: device) { full in
+        return session.requestAppProjection(projection, on: device) { full in
             let confirmed: Bool
             if let confirmSwitch {
                 confirmed = confirmSwitch(full)
@@ -212,11 +198,8 @@ final class AppManagerModel: ObservableObject {
                 confirmed = alert.runModal() == .alertFirstButtonReturn
             }
             return confirmed && canChange && self.catalog?.user == catalog.user &&
-                self.catalog?.apps.contains(selected) == true && self.catalog?.isUnavailable(selected) == false &&
-                (!ownsGrant || pasteGrant == requestID)
+                self.catalog?.apps.contains(selected) == true && self.catalog?.isUnavailable(selected) == false
         }
-        if accepted && ownsGrant { pasteGrant = nil }
-        return accepted
     }
 
     func chooseAPK() {
@@ -396,7 +379,6 @@ final class AppManagerModel: ObservableObject {
                 mutatingPackage = false
                 guard isConnected else { return }
                 if case ADBError.appUserChanged = error {
-                    pasteGrant = nil
                     catalog = nil
                     session.appUserChanged(on: device)
                     refresh(success: error.localizedDescription)

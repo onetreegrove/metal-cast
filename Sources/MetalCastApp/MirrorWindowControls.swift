@@ -18,10 +18,7 @@ final class MirrorWindow: NSWindow {
 
 /// Top floating capsule for window controls, dragging, symmetrical resizing, and collapse/expand.
 final class MirrorWindowControls: NSView {
-    private enum PrefKey {
-        static let width = "MetalCast.MirrorCapsuleWidth"
-        static let collapsed = "MetalCast.MirrorCapsuleCollapsed"
-    }
+    private typealias PrefKey = MirrorLayoutKey
 
     private enum ResizeEdge {
         case left

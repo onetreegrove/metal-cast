@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AppSpace: Equatable, Sendable {
+public enum AppSpace: Codable, Equatable, Sendable {
     case personal(Int)
     case work(user: Int, parent: Int)
     case native(user: Int, parent: Int)

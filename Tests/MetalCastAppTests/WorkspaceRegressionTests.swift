@@ -201,9 +201,8 @@ struct WorkspaceRegressionTests {
             #expect(!model.useMuMuScreen)
             manager.updateAppOptions(nil, for: a)
             #expect(model.useMuMuScreen)
-            model.pasteGrant = UUID()
             manager.applyDeviceList([a, b], generation: 2)
-            #expect(!model.isConnected && model.pasteGrant == nil)
+            #expect(!model.isConnected)
             let refreshed = manager.appManager(for: a)
             #expect(model !== refreshed)
             manager.applyDeviceList([b], generation: 2)
@@ -213,13 +212,12 @@ struct WorkspaceRegressionTests {
         }
     }
 
-    @Test("Reconnect, fallback and MuMu restart discard quality and paste overrides", arguments: [0, 1, 2])
-    func temporarySettings(mode: Int) async throws {
+    @Test("Reconnect, fallback and MuMu restart reload saved quality and manual paste settings", arguments: [0, 1, 2])
+    func savedSettings(mode: Int) async throws {
         try await withManager { manager, _ in
-            var quality = AppMirrorOptions()
-            quality.applyPreset(.smooth)
-            let projection = AppProjection(app: app, allowClipboardPaste: true, screen: .muMuNative,
-                                           oneShotQuality: quality)
+            manager.appOptions.applyPreset(.smooth)
+            manager.appOptions.allowClipboardPaste = true
+            let projection = AppProjection(app: app, screen: .muMuNative)
             manager.startOrFocus(device: a, projection: projection)
             let old = try #require(manager.session(for: a, app: app))
             #expect(old.options.selectedFps == 120)
@@ -228,14 +226,14 @@ struct WorkspaceRegressionTests {
             else { manager.reconnectSingleSession(old, fallbackToVirtualDisplay: mode == 1) }
             await old.cleanupTask?.value
             let new = try #require(manager.session(for: a, app: app))
-            #expect(new.options.selectedFps == 60 && new.projection?.oneShotQuality == nil)
-            #expect(new.projection?.allowClipboardPaste == false)
+            #expect(new.options.selectedFps == 60)
+            #expect(new.projection?.allowClipboardPaste == true)
             #expect(new.projection?.screen == (mode == 1 ? .muMuVirtual : .muMuNative))
             #expect(new.projection?.restartDisplay == (mode == 2 ? 7 : nil))
         }
     }
 
-    @Test("Reconnecting a temporary virtual screen follows the current MuMu setting")
+    @Test("Reconnecting a virtual screen follows the current MuMu setting")
     func inheritScreenOnReconnect() async throws {
         try await withManager { manager, _ in
             manager.startOrFocus(device: a, projection: AppProjection(app: app, screen: .muMuVirtual))
@@ -265,16 +263,14 @@ struct WorkspaceRegressionTests {
         }
     }
 
-    @Test("A single full-screen preset leaves defaults intact and stopping cancels pending app launches")
-    func temporaryFullPreset() async throws {
+    @Test("Full-screen launches use the saved preset and stopping cancels pending app launches")
+    func savedFullPreset() async throws {
         try await withManager { manager, store in
             manager.options.applyPreset(.smooth)
             let original = store.load(for: a)
-            manager.startOrFocus(device: a, fullPreset: .multiWindow)
+            manager.startOrFocus(device: a)
             let mirror = try #require(manager.session(for: a))
-            var expected = original
-            expected.applyPreset(.multiWindow)
-            #expect(mirror.options == expected && original != expected)
+            #expect(mirror.options == original && original.qualityPreset == .smooth)
             #expect(manager.options == original && store.load(for: a) == original)
             #expect(manager.canRequestApp(on: a) && !manager.canChooseApp(on: a))
             let requested = manager.requestAppProjection(AppProjection(app: app), on: a) { _ in true }

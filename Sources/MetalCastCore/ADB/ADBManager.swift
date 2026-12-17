@@ -32,7 +32,7 @@ public actor ADBManager {
     }
 
     /// Queries connected ADB devices with detailed properties
-    public func getDevices() async throws -> [ADBDevice] {
+    public func getDevices(requireCompleteList: Bool = false) async throws -> [ADBDevice] {
         let result = try await runCommand(
             args: ["devices", "-l"],
             timeout: Self.defaultCommandTimeout,
@@ -43,7 +43,15 @@ public actor ADBManager {
         }
 
         let lines = result.stdout.components(separatedBy: .newlines)
-        return lines.compactMap { ADBDevice.parse(deviceLine: $0) }
+        let devices = lines.compactMap { ADBDevice.parse(deviceLine: $0) }
+        if requireCompleteList {
+            let rows = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            guard rows.first?.trimmingCharacters(in: .whitespaces) == "List of devices attached",
+                  rows.count == devices.count + 1, !devices.contains(where: { $0.state == .unknown }) else {
+                throw ADBError.commandFailed("ADB 设备列表不完整，请刷新后重试")
+            }
+        }
+        return devices
     }
 
     // A serial may survive a reconnect. A bound command must stay on the original transport.

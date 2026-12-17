@@ -18,9 +18,12 @@ public struct AndroidAppCatalog: Sendable {
     public let copiesIncomplete: Bool
     /// Keyed by user and package, including installed copies with no launcher.
     public let muMuInstallations: [String: MuMuInstallation]
+    public let profileSerials: [Int: UInt64]
 
     init(user: Int, apps: [AndroidApp], launchWarning: String?, profile: MetalCastProfile, helperVersion: Int? = nil,
-         copiesIncomplete: Bool = false, muMuInstallations: [String: MuMuInstallation] = [:]) {
+         copiesIncomplete: Bool = false, muMuInstallations: [String: MuMuInstallation] = [:],
+         profileSerials: [Int: UInt64] = [:]) {
+        self.profileSerials = profileSerials
         self.copiesIncomplete = copiesIncomplete
         self.muMuInstallations = muMuInstallations
         self.user = user
@@ -48,7 +51,7 @@ public struct AndroidAppCatalog: Sendable {
 
     public func markingCopiesIncomplete() -> Self {
         Self(user: user, apps: apps, launchWarning: "分身列表读取不完整，已保留上次结果，请稍后刷新。",
-             profile: profile, copiesIncomplete: true, muMuInstallations: muMuInstallations)
+             profile: profile, copiesIncomplete: true, muMuInstallations: muMuInstallations, profileSerials: profileSerials)
     }
 
     public func showingPausedCopies(from previous: Self?) -> Self {
@@ -57,7 +60,8 @@ public struct AndroidAppCatalog: Sendable {
         }
         guard case .unavailable(let space, _) = profile, let previous, previous.user == user else { return self }
         let paused = previous.apps.filter { $0.space == space }
-        return Self(user: user, apps: apps + paused, launchWarning: launchWarning, profile: profile)
+        return Self(user: user, apps: apps + paused, launchWarning: launchWarning, profile: profile,
+                    copiesIncomplete: copiesIncomplete, profileSerials: profileSerials)
     }
 
     public func copyExists(for app: AndroidApp) -> Bool {

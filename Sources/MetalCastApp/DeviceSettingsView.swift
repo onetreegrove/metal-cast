@@ -73,7 +73,7 @@ struct DeviceSettingsView: View {
                     .frame(width: 248)
 
                     MCPillBadge(
-                        isAppConfig ? "仅本设备 · 新应用窗口" : "仅本设备 · 整机投屏",
+                        isAppConfig ? "仅本设备 · 应用默认" : "仅本设备 · 整机投屏",
                         tone: .accent
                     )
 
@@ -216,7 +216,8 @@ struct DeviceSettingsView: View {
                 }
 
                 HStack {
-                    Text(hasCustom ? "本设备已单独设置，更改默认画质不会覆盖这些配置。" : "当前沿用默认投屏画质。")
+                    let source = hasCustom ? "本设备已单独设置。" : "当前沿用默认投屏画质。"
+                    Text(isAppConfig ? source + "可在「应用管理 → …」为应用和分身单独设置。" : source)
                         .font(.system(size: 11.5))
                         .foregroundColor(MCTheme.textTertiary)
                     Spacer()
@@ -279,12 +280,19 @@ struct DeviceSettingsView: View {
                 options: AppWindowClosePolicy.allCases.map { .init($0.title, value: $0) },
                 selection: app.closePolicy
             )
-            Text("对本设备当前和新开的窗口生效。关闭应用会强制停止对应用户下的应用，其他屏幕上的同一应用也会退出，未保存的内容可能丢失。")
+            Text("应用单独设置的关闭方式优先。关闭应用会强制停止该用户下的应用，其他屏幕上的同一应用也会退出，未保存内容可能丢失。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(session.appOptions.closePolicy == .stopApp ? MCTheme.warning : MCTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             Divider()
+
+            flatSwitchRow(
+                title: "允许中文输入与 ⌘V 粘贴",
+                description: "保存后立即生效，可为应用或分身单独设置。手动输入或粘贴会覆盖手机剪贴板。",
+                isOn: app.allowClipboardPaste
+            )
+            .background(MCTheme.cardSubtle, in: RoundedRectangle(cornerRadius: MCRadius.control))
 
             HStack {
                 Text("应用窗口安全与输入边界")
@@ -296,7 +304,6 @@ struct DeviceSettingsView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("• 应用投屏不转发音频、不自动同步剪贴板、不接管物理屏电源与整机键鼠映射。")
-                Text("• 中文输入法与 ⌘V 粘贴需要单次授权，关闭或重连窗口即自动失效。")
                 Text("• 窗口几何与停靠栏布局按「设备 + Android 用户 ID + 包名」分别记忆。")
                 Text("• 断线、重连、切换整机投屏或退出 MetalCast 时，不会强制停止应用。")
             }
@@ -316,7 +323,7 @@ struct DeviceSettingsView: View {
                 openApps()
             } label: {
                 HStack {
-                    Text("前往「应用管理」启动或设置单次选项")
+                    Text("前往「应用管理」设置单个应用")
                     Spacer()
                     Image(systemName: "arrow.right")
                 }

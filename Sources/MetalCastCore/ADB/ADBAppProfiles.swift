@@ -156,6 +156,17 @@ extension ADBManager {
         }
         var spaces = inventory.native
         if case .ready(let work) = inventory.work { spaces.append(work) }
+        // Android can recycle an integer user ID after a work/native profile
+        // is deleted. Do not persist user names or treat missing evidence as removal.
+        var profileSerials = [Int: UInt64]()
+        if !spaces.isEmpty, inventory.work != .muMu,
+           let details = try? await appCommand(device, ["shell", MuMu.userDetails], timeout: 4) {
+            for line in details.split(whereSeparator: \.isNewline) {
+                guard let match = line.firstMatch(of: #/^\s*UserInfo\{(\d+):.*\}\s+serialNo=(\d+)/#),
+                      let user = Int(match.1), spaces.contains(where: { $0.user == user }) else { continue }
+                profileSerials[user] = UInt64(match.2)
+            }
+        }
         let labels = Dictionary(uniqueKeysWithValues: main.apps.map { ($0.packageName, $0.name) })
         for space in spaces {
             do {
@@ -204,7 +215,7 @@ extension ADBManager {
         }
         return AndroidAppCatalog(user: main.user, apps: apps, launchWarning: warning, profile: inventory.work,
                                  helperVersion: helperVersion, copiesIncomplete: incomplete,
-                                 muMuInstallations: installs)
+                                 muMuInstallations: installs, profileSerials: profileSerials)
     }
 
     // pm filters by substring. Require an exact match before every package mutation.

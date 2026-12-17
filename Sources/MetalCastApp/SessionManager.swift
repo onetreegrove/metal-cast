@@ -50,6 +50,7 @@ public final class SessionManager: ObservableObject {
         didSet {
             guard !loadingOptions, oldValue != appOptions, let device = selectedDevice else { return }
             preferences.saveAppOptions(appOptions, for: device)
+            applyAppInputPreferences(on: device)
         }
     }
     @Published var globalDefaultFullOptions: MirrorLaunchOptions {
@@ -67,6 +68,9 @@ public final class SessionManager: ObservableObject {
         didSet {
             guard !loadingOptions, oldValue != globalDefaultAppOptions else { return }
             preferences.saveAppOptions(globalDefaultAppOptions, for: nil)
+            for device in devices where !preferences.hasCustomAppOptions(for: device) {
+                applyAppInputPreferences(on: device)
+            }
             if let device = selectedDevice, !preferences.hasCustomAppOptions(for: device) {
                 loadingOptions = true
                 appOptions = globalDefaultAppOptions
@@ -82,7 +86,7 @@ public final class SessionManager: ObservableObject {
     }
     @Published private(set) var clipboardOwnerID: UUID?
     private var loadingOptions = false
-    private let preferences: MirrorPreferenceStore
+    let preferences: MirrorPreferenceStore
     let appService: ADBManager
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
@@ -119,7 +123,7 @@ public final class SessionManager: ObservableObject {
     private var terminating = false
     private var focusedID: UUID?
     private var latestFocusRequest: UUID?
-    private var wirelessAliases: [String: String] = [:]
+    private(set) var wirelessAliases: [String: String] = [:]
     @Published private(set) var switchingSerial: String?
 
     @Published public var screenshotCopyOnly: Bool {
@@ -227,6 +231,13 @@ public final class SessionManager: ObservableObject {
         return true
     }
 
+    private func applyAppInputPreferences(on device: ADBDevice) {
+        for mirror in sessions(for: device) {
+            guard let app = mirror.projection?.app else { continue }
+            mirror.applyAppInput(appOptions(for: device, app: app).allowClipboardPaste)
+        }
+    }
+
     func updateAppOptions(_ override: AppMirrorOptions?, for device: ADBDevice) {
         guard selectedDevice?.id == device.id else { return }
         if let override {
@@ -236,6 +247,7 @@ public final class SessionManager: ObservableObject {
             loadingOptions = true
             appOptions = globalDefaultAppOptions
             loadingOptions = false
+            applyAppInputPreferences(on: device)
         }
     }
 
@@ -301,7 +313,6 @@ public final class SessionManager: ObservableObject {
     func restartMuMu(_ mirror: MirrorSession, display: Int) {
         guard mirror.isCurrent, display > 0, var projection = mirror.projection,
               projection.screen == .muMuNative, canChooseApp(on: mirror.device) else { return }
-        projection.prepareForReconnect()
         projection.restartDisplay = display
         mirror.stop()
         pendingRestarts[mirror.id] = .app(projection)
@@ -314,9 +325,9 @@ public final class SessionManager: ObservableObject {
     func reconnectSingleSession(_ mirror: MirrorSession, fallbackToVirtualDisplay: Bool = false) {
         guard mirror.isCurrent else { return }
         if var projection = mirror.projection {
-            projection.prepareForReconnect()
+            projection.restartDisplay = nil
             if projection.screen != .virtual {
-                let useNative = !fallbackToVirtualDisplay && appOptions(for: mirror.device).preferMuMuNativeDisplay
+                let useNative = !fallbackToVirtualDisplay && appOptions(for: mirror.device, app: projection.app).preferMuMuNativeDisplay
                 projection.screen = useNative ? .muMuNative : .muMuVirtual
             }
             mirror.stop()
@@ -369,7 +380,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func recentAppIDs(for device: ADBDevice) -> [String] {
-        preferences.defaults.stringArray(forKey: "MetalCast.RecentApps." + device.serial) ?? []
+        preferences.defaults.stringArray(forKey: MirrorPreferenceStore.recentPrefix + device.serial) ?? []
     }
 
     func cachedCatalog(for device: ADBDevice) -> AndroidAppCatalog? {
@@ -382,12 +393,12 @@ public final class SessionManager: ObservableObject {
     }
 
     func copyAlias(for app: AndroidApp, on device: ADBDevice) -> String? {
-        preferences.defaults.string(forKey: "MetalCast.CopyAlias.\(device.serial).\(app.id)")
+        preferences.defaults.string(forKey: MirrorPreferenceStore.aliasPrefix + device.serial + "." + app.id)
     }
 
     func setCopyAlias(_ alias: String?, for app: AndroidApp, on device: ADBDevice) {
         guard app.space.badge != nil else { return }
-        preferences.defaults.set(alias, forKey: "MetalCast.CopyAlias.\(device.serial).\(app.id)")
+        preferences.defaults.set(alias, forKey: MirrorPreferenceStore.aliasPrefix + device.serial + "." + app.id)
         if let mirror = session(for: device, app: app) {
             mirror.mirrorWindowController?.updateDeviceName(mirror.title)
             mirror.objectWillChange.send()
@@ -432,7 +443,7 @@ public final class SessionManager: ObservableObject {
     private func reconcileMuMu(_ list: AndroidAppCatalog, on device: ADBDevice) -> Set<String> {
         guard list.profile == .muMu, !list.copiesIncomplete else { return [] }
         let defaults = preferences.defaults
-        let key = "MetalCast.MuMuInstallations." + device.serial
+        let key = MirrorPreferenceStore.installationsPrefix + device.serial
         let previous = defaults.data(forKey: key).flatMap {
             try? JSONDecoder().decode([String: MuMuInstallation].self, from: $0)
         } ?? [:]
@@ -444,11 +455,6 @@ public final class SessionManager: ObservableObject {
                 if !new.replaces(old) { continue }
             }
             removed.insert(id)
-            defaults.removeObject(forKey: "MetalCast.CopyAlias.\(device.serial).\(id)")
-        }
-        if !removed.isEmpty {
-            let recent = recentAppIDs(for: device).filter { !removed.contains($0) }
-            defaults.set(recent, forKey: "MetalCast.RecentApps." + device.serial)
         }
         if current != previous, let data = try? JSONEncoder().encode(current) {
             defaults.set(data, forKey: key)
@@ -495,6 +501,7 @@ public final class SessionManager: ObservableObject {
         appLists[device.id] = updated
         objectWillChange.send()
         let removed = reconcileMuMu(updated, on: device)
+            .union(preferences.replacedProfiles(on: device, serials: updated.profileSerials))
         for mirror in sessions(for: device) {
             guard let app = mirror.projection?.app else { continue }
             if case .muMu = app.space, app.space.parent == list.user {
@@ -506,6 +513,8 @@ public final class SessionManager: ObservableObject {
                 mirror.stop(failure: "应用所属的 Android 用户或分身状态已变化，请刷新后重新投屏")
             }
         }
+        // Window teardown may save its last frame, so purge only after closing it.
+        for id in removed { preferences.removeProjectionApp(id, serial: device.serial) }
         return updated
     }
 
@@ -514,7 +523,6 @@ public final class SessionManager: ObservableObject {
         for mirror in sessions(for: device) where mirror.projection != nil {
             mirror.stop(failure: ADBError.appUserChanged.localizedDescription)
         }
-        appManagers.object(forKey: device.id as NSString)?.pasteGrant = nil
         if refresh { refreshAppManager(on: device) }
     }
 
@@ -565,17 +573,16 @@ public final class SessionManager: ObservableObject {
         }
         try await appService.changePackage(change, on: device, user: user)
         if case .uninstall(let app) = change {
-            setCopyAlias(nil, for: app, on: device)
-            let recent = recentAppIDs(for: device).filter { $0 != app.id }
-            preferences.defaults.set(recent, forKey: "MetalCast.RecentApps." + device.serial)
+            preferences.removeProjectionApp(app.id, serial: device.serial)
+            objectWillChange.send()
         }
     }
 
-    func startOrFocus(device: ADBDevice, projection: AppProjection? = nil, fullPreset: MirrorQualityPreset? = nil) {
-        startOrFocus(device: device, projection: projection, fullPreset: fullPreset, retry: nil)
+    func startOrFocus(device: ADBDevice, projection: AppProjection? = nil) {
+        startOrFocus(device: device, projection: projection, retry: nil)
     }
 
-    private func startOrFocus(device: ADBDevice, projection: AppProjection?, fullPreset: MirrorQualityPreset?,
+    private func startOrFocus(device: ADBDevice, projection: AppProjection?,
                               retry: (previous: MirrorSession, reason: VideoEncoderFailure)?) {
         guard !terminating, !isSwitchingToFull(device) else { return }
         let key = MirrorSessionKey(device, app: projection?.app)
@@ -598,9 +605,9 @@ public final class SessionManager: ObservableObject {
             return
         }
         var settings = preferences.load(for: device)
-        if projection == nil, let fullPreset { settings.applyPreset(fullPreset) }
-        if let projection {
-            guard projection.app.canLaunch else {
+        var target = projection
+        if let app = target?.app {
+            guard app.canLaunch else {
                 failures[device.id] = "该应用没有可用的启动入口"
                 return
             }
@@ -608,10 +615,8 @@ public final class SessionManager: ObservableObject {
                 failures[device.id] = "启动应用需要控制通道，请先关闭只读投屏"
                 return
             }
-            let effectiveAppOptions = preferences.resolveAppOptions(
-                for: device,
-                oneShot: projection.oneShotQuality
-            )
+            let effectiveAppOptions = appOptions(for: device, app: app)
+            target?.allowClipboardPaste = effectiveAppOptions.allowClipboardPaste
             settings = settings.applyingAppOptions(effectiveAppOptions)
         }
         if let previous = retry?.previous {
@@ -619,7 +624,7 @@ public final class SessionManager: ObservableObject {
             settings = previous.options
             settings.selectedCodec = "h264"
         }
-        let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: projection,
+        let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: target,
                                    initiallyMuted: retry?.previous.isAudioMuted ?? (autoMuteAdditionalWindows && !sessions.isEmpty),
                                    owner: self, retryReason: retry?.reason)
         failures[device.id] = nil
@@ -662,7 +667,7 @@ public final class SessionManager: ObservableObject {
         guard sessions[mirror.key] === mirror else { return }
         if mirror.isStreaming, let app = mirror.projection?.app {
             let recent = [app.id] + recentAppIDs(for: mirror.device).filter { $0 != app.id }
-            preferences.defaults.set(Array(recent.prefix(6)), forKey: "MetalCast.RecentApps." + mirror.device.serial)
+            preferences.defaults.set(Array(recent.prefix(6)), forKey: MirrorPreferenceStore.recentPrefix + mirror.device.serial)
         }
         objectWillChange.send()
         updateClipboardOwner()
@@ -713,7 +718,7 @@ public final class SessionManager: ObservableObject {
                 var projection = mirror.projection
                 // A MuMu force-stop, if requested, has already happened on the first attempt.
                 projection?.restartDisplay = nil
-                startOrFocus(device: mirror.device, projection: projection, fullPreset: nil, retry: (mirror, reason))
+                startOrFocus(device: mirror.device, projection: projection, retry: (mirror, reason))
             case .app(let projection):
                 if canChooseApp(on: mirror.device) {
                     startOrFocus(device: mirror.device, projection: projection)

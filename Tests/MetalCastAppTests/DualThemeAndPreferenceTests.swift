@@ -4,13 +4,13 @@ import Testing
 @testable import MetalCastApp
 
 @MainActor
-@Suite("5-tier preferences, dual theme, and single-window reconnect")
+@Suite("Persistent preferences, dual theme, and single-window reconnect")
 struct DualThemeAndPreferenceTests {
     private let a = ADBDevice(serial: "DEV-A", state: .device, model: "PhoneA", transportId: "10")
     private let b = ADBDevice(serial: "DEV-B", state: .device, model: "PhoneB", transportId: "11")
     private let app = AndroidApp(packageName: "com.example.notes", name: "Notes", isSystem: false)!
 
-    @Test("Full-device and app-mirroring configs remain isolated and support one-shot overrides")
+    @Test("Full-device and app-mirroring configs remain isolated with a saved app preset")
     func isolatedFullAndAppOptions() async throws {
         let suite = "MetalCast.Tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -40,12 +40,12 @@ struct DualThemeAndPreferenceTests {
         appSession.stop()
         await appSession.cleanupTask?.value
 
-        // Launch app with one-shot smooth override (memory-only, must not persist)
-        var oneShot = AppMirrorOptions()
-        oneShot.applyPreset(.smooth)
-        let oneShotProj = AppProjection(app: app, allowClipboardPaste: true, oneShotQuality: oneShot)
-        manager.startOrFocus(device: a, projection: oneShotProj)
+        var overrides = AppMirrorOverrides(allowClipboardPaste: true)
+        overrides.applyPreset(.smooth)
+        manager.preferences.saveOverrides(overrides, for: app, on: a)
+        manager.startOrFocus(device: a, projection: AppProjection(app: app))
         let boosted = try #require(manager.session(for: a, app: app))
+        #expect(boosted.projection?.allowClipboardPaste == true && !boosted.options.clipboardAllowed)
         #expect(boosted.options.selectedResolution == 0)
         #expect(boosted.options.selectedFps == 120)
         #expect(boosted.options.selectedCodec == "h265")
@@ -125,7 +125,8 @@ struct DualThemeAndPreferenceTests {
         manager.startOrFocus(device: b)
         let peer = try #require(manager.session(for: b))
 
-        let nativeProj = AppProjection(app: app, allowClipboardPaste: true, screen: .muMuNative)
+        manager.appOptions.allowClipboardPaste = true
+        let nativeProj = AppProjection(app: app, screen: .muMuNative)
         manager.startOrFocus(device: a, projection: nativeProj)
         let original = try #require(manager.session(for: a, app: app))
         let originalID = original.id
@@ -140,7 +141,7 @@ struct DualThemeAndPreferenceTests {
         let replaced = try #require(manager.session(for: a, app: app))
         #expect(replaced.id != originalID)
         #expect(replaced.projection?.screen == .muMuVirtual)
-        #expect(replaced.projection?.allowClipboardPaste == false)
+        #expect(replaced.projection?.allowClipboardPaste == true)
         #expect(peer.isCurrent)
 
         await manager.stopAllAndAwaitCleanup()

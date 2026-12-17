@@ -22,11 +22,11 @@ struct VideoEncoderTests {
             let found = await manager.detectVideoEncoders(for: device)
             let supported = try #require(found)
             try #require(supported.h264 || supported.h265)
-            var quality = AppMirrorOptions()
-            quality.applyPreset(.smooth)
-            let target = AppProjection(app: app, oneShotQuality: quality)
-            for projection in [nil, target] {
-                manager.startOrFocus(device: device, projection: projection, fullPreset: projection == nil ? .smooth : nil)
+            manager.selectedDevice = device
+            manager.options.applyPreset(.smooth)
+            manager.appOptions.applyPreset(.smooth)
+            for projection in [nil, AppProjection(app: app)] {
+                manager.startOrFocus(device: device, projection: projection)
                 let mirror = try #require(manager.session(for: device, app: projection?.app))
                 let ready = await mirror.prepareVideoCodec()
                 try #require(ready)
@@ -137,11 +137,12 @@ struct VideoEncoderTests {
         }
     }
 
-    @Test("Preflight chooses H.264 for a one-shot preset without persisting or lowering any quality setting")
+    @Test("Preflight chooses H.264 without changing the saved preset or lowering other settings")
     func preflight() async throws {
         try await withManager { manager, _ in
+            manager.options.applyPreset(.smooth)
             let original = manager.options
-            manager.startOrFocus(device: phone, fullPreset: .smooth)
+            manager.startOrFocus(device: phone)
             let mirror = try #require(manager.session(for: phone))
             #expect(await mirror.prepareVideoCodec())
             #expect(mirror.options.selectedCodec == "h264" && mirror.liveTelemetry.codecName == "H.264")
@@ -156,7 +157,8 @@ struct VideoEncoderTests {
         try await withManager { manager, dir in
             let flag = dir.appendingPathComponent("unknown")
             try Data().write(to: flag)
-            manager.startOrFocus(device: phone, fullPreset: .smooth)
+            manager.options.applyPreset(.smooth)
+            manager.startOrFocus(device: phone)
             let mirror = try #require(manager.session(for: phone))
             #expect(await mirror.prepareVideoCodec())
             #expect(manager.videoEncoders.isEmpty && mirror.options.selectedCodec == "h265")
@@ -169,10 +171,11 @@ struct VideoEncoderTests {
     @Test("A split fatal log retries the same app once and leaves its peer, permissions and defaults alone")
     func retryApp() async throws {
         try await withManager { manager, _ in
-            var quality = AppMirrorOptions()
-            quality.applyPreset(.smooth)
             let before = manager.appOptions
-            let target = AppProjection(app: app, screen: .muMuNative, restartDisplay: 12, oneShotQuality: quality)
+            var saved = AppMirrorOverrides(closePolicy: .ask, allowClipboardPaste: true)
+            saved.applyPreset(.smooth)
+            manager.preferences.saveOverrides(saved, for: app, on: peer)
+            let target = AppProjection(app: app, screen: .muMuNative, restartDisplay: 12)
             let sibling = try #require(AndroidApp(packageName: "com.demo.peer", name: "Peer", isSystem: false))
             manager.startOrFocus(device: peer, projection: AppProjection(app: sibling))
             let other = try #require(manager.session(for: peer, app: sibling))
@@ -192,8 +195,9 @@ struct VideoEncoderTests {
             expected.selectedCodec = "h264"
             #expect(retry.options == expected && retry.projection?.screen == .muMuNative)
             #expect(retry.liveTelemetry.codecName == "H.264" && retry.projection?.restartDisplay == nil)
+            #expect(retry.options.selectedFps == 120 && manager.overrides(for: app, on: peer) == saved)
             #expect(retry.codecNotice == VideoEncoderFailure.configuration.fallbackNotice)
-            #expect(retry.projection?.allowClipboardPaste == false && !retry.options.clipboardAllowed)
+            #expect(retry.projection?.allowClipboardPaste == true && !retry.options.clipboardAllowed)
             #expect(other.isCurrent && manager.appOptions == before && manager.failures.isEmpty)
             first.serverFailed("旧进程的延迟退出")
             retry.receiveServerLog("[server] ERROR: MediaCodec$CodecException: ERROR_INSUFFICIENT_RESOURCE")
@@ -218,7 +222,9 @@ struct VideoEncoderTests {
     @Test("A recovered scrcpy warning cannot override a later disconnect or restart the session")
     func recoveredWarning() async throws {
         try await withManager { manager, _ in
-            manager.startOrFocus(device: peer, fullPreset: .smooth)
+            manager.selectedDevice = peer
+            manager.options.applyPreset(.smooth)
+            manager.startOrFocus(device: peer)
             let mirror = try #require(manager.session(for: peer))
             mirror.receiveServerLog("[server] ERROR: Capture/encoding error: java.lang.IllegalArgumentException: null")
             mirror.receiveFirstFrame()
@@ -231,7 +237,9 @@ struct VideoEncoderTests {
     @Test("A new ADB generation invalidates a pending retry even if the device ID is unchanged")
     func disconnectedRetry() async throws {
         try await withManager { manager, _ in
-            manager.startOrFocus(device: peer, fullPreset: .smooth)
+            manager.selectedDevice = peer
+            manager.options.applyPreset(.smooth)
+            manager.startOrFocus(device: peer)
             let mirror = try #require(manager.session(for: peer))
             mirror.receiveServerLog("[server] ERROR: Could not create default video encoder for h265")
             mirror.serverFailed("连接已中断")
@@ -245,20 +253,21 @@ struct VideoEncoderTests {
     @Test("App launch, audio and user cancellation cannot trigger video fallback")
     func unrelatedFailures() async throws {
         try await withManager { manager, _ in
-            manager.startOrFocus(device: phone, fullPreset: .smooth)
+            manager.options.applyPreset(.smooth)
+            manager.startOrFocus(device: phone)
             let full = try #require(manager.session(for: phone))
             full.receiveServerLog("[server] ERROR: Audio encoder unavailable\n[server] INFO: Using video encoder h265")
             full.serverFailed("连接中断")
             await full.cleanupTask?.value
             #expect(manager.failures[phone.id] == "连接中断")
-            var quality = AppMirrorOptions()
-            quality.applyPreset(.smooth)
-            manager.startOrFocus(device: phone, projection: AppProjection(app: app, oneShotQuality: quality))
+            manager.appOptions.applyPreset(.smooth)
+            manager.startOrFocus(device: phone, projection: AppProjection(app: app))
             let target = try #require(manager.session(for: phone, app: app))
             target.receiveServerLog("[server] ERROR: Cannot create launch intent\n[server] ERROR: Could not create default video encoder for h265")
             await target.cleanupTask?.value
             #expect(manager.failures[phone.id]?.contains("无法在虚拟屏启动") == true)
-            manager.startOrFocus(device: phone, fullPreset: .smooth)
+            manager.options.applyPreset(.smooth)
+            manager.startOrFocus(device: phone)
             let stopped = try #require(manager.session(for: phone))
             stopped.receiveServerLog("[server] ERROR: Could not create default video encoder for h265")
             stopped.serverFailed("连接中断")
@@ -278,7 +287,8 @@ struct VideoEncoderTests {
             manager.options.isAudioEnabled = false
             manager.options.clipboardSyncEnabled = false
             manager.options.readOnlyMode = true
-            manager.startOrFocus(device: peer, fullPreset: .smooth)
+            manager.options.applyPreset(.smooth)
+            manager.startOrFocus(device: peer)
             let limit = ContinuousClock.now + .seconds(10)
             while !manager.sessions.isEmpty && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(25)) }
             let log = try String(contentsOf: dir.appendingPathComponent("commands"), encoding: .utf8)

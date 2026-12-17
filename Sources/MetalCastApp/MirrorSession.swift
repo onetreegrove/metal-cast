@@ -122,7 +122,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     let id = UUID()
     let device: ADBDevice
-    let projection: AppProjection?
+    @Published private(set) var projection: AppProjection?
     var key: MirrorSessionKey { MirrorSessionKey(device, app: projection?.app) }
     var appTitle: String? {
         guard let app = projection?.app else { return nil }
@@ -300,6 +300,13 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
+    func applyAppInput(_ allowed: Bool) {
+        guard var target = projection, target.allowClipboardPaste != allowed else { return }
+        target.allowClipboardPaste = allowed
+        mirrorWindowController?.applyAppInput(allowed)
+        projection = target
+    }
+
     func applyLiveOptions(_ settings: MirrorLaunchOptions) {
         let next = projection == nil ? settings : settings.forAppDisplay()
         let previous = liveOptions
@@ -385,7 +392,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     /// Resolve the codec before constructing the parser, decoder or scrcpy arguments.
-    /// Preferences and one-shot video dimensions remain untouched.
+    /// Saved preferences and video dimensions remain untouched.
     func prepareVideoCodec() async -> Bool {
         guard isCurrent, let owner else { return false }
         if let retryReason {
@@ -809,8 +816,8 @@ final class MirrorSession: ObservableObject, Identifiable {
         if restartPending { return "取消重启" }
         if phase == .starting { return "取消连接" }
         if phase == .stopping { return "停止中" }
-        guard projection != nil, let owner else { return "停止投屏" }
-        switch owner.appOptions(for: device).closePolicy {
+        guard let app = projection?.app, let owner else { return "停止投屏" }
+        switch owner.appOptions(for: device, app: app).closePolicy {
         case .mirrorOnly: return "仅停止投屏"
         case .stopApp: return "停止投屏并关闭应用"
         case .ask: return "停止投屏…"

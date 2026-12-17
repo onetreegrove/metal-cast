@@ -999,46 +999,12 @@ public struct DashboardView: View {
                     .buttonStyle(MCButtonStyle(.primary))
                     .disabled(!canStart || session.sessions(for: device).contains { $0.phase == .stopping })
             } else {
-                HStack(spacing: 0) {
-                    Button {
-                        session.startOrFocus(device: device)
-                    } label: {
-                        Label("整机投屏", systemImage: "play.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .frame(height: 30)
-                            .background(MCTheme.accentButton)
-                    }
-                    .buttonStyle(.plain)
-                    Rectangle().fill(Color.white.opacity(0.25)).frame(width: 1, height: 30)
-                    Menu {
-                        Section("仅本次投屏生效") {
-                            ForEach(MirrorQualityPreset.allCases.filter { $0 != .custom }) { preset in
-                                Button(preset.title + " · " + preset.summary(for: session.videoEncoders[device.id])) {
-                                    session.startOrFocus(device: device, fullPreset: preset)
-                                }
-                            }
-                        }
-                        Divider()
-                        Button("调整投屏设置…") {
-                            settingsMode = .fullDevice
-                            deviceTab = .settings
-                        }
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .bold))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .frame(width: 28, height: 30)
-                    .foregroundColor(MCTheme.accent)
-                    .background(MCTheme.accentSoft)
-                    .help("选择本次整机投屏画质")
+                Button {
+                    session.startOrFocus(device: device)
+                } label: {
+                    Label("整机投屏", systemImage: "play.fill")
                 }
-                .clipShape(RoundedRectangle(cornerRadius: MCRadius.control))
-                .overlay(RoundedRectangle(cornerRadius: MCRadius.control).strokeBorder(MCTheme.accentBorder).allowsHitTesting(false))
-                .opacity(canStart ? 1 : 0.45)
+                .buttonStyle(MCButtonStyle(.primary))
                 .disabled(!canStart)
             }
         }
@@ -1217,7 +1183,7 @@ public struct DashboardView: View {
         private var subtitleText: String {
             if let projection = mirror.projection {
                 let screen = projection.screen == .muMuNative ? "MuMu 独立屏 · 关窗后模拟器内保活" : "scrcpy 虚拟屏 · 关窗即释放任务"
-                let paste = projection.allowClipboardPaste ? "已单次授权 ⌘V" : "未授权 ⌘V"
+                let paste = projection.allowClipboardPaste ? "中文输入与 ⌘V 已开启" : "中文输入与 ⌘V 已关闭"
                 return "\(screen) · 无音频转发 · \(paste)"
             }
             let audio = mirror.isAudioAvailable

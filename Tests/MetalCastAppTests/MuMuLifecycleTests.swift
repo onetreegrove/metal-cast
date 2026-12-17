@@ -1,5 +1,6 @@
 import AppKit
 import MetalCastCore
+import SwiftUI
 import Testing
 @testable import MetalCastApp
 
@@ -224,6 +225,142 @@ struct MuMuLifecycleTests {
         }
     }
 
+    @Test("A mixed batch respects per-instance close policies and only force-stops checked, eligible windows",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func mixedPolicies() async throws {
+        try await withDevice { manager, dir, _ in
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let original = try await simulateStream(manager, app: main, screen: .muMuNative)
+            let clone = try await simulateStream(manager, app: copy, screen: .muMuVirtual)
+            manager.appOptions.closePolicy = .stopApp
+            #expect(manager.saveOverrides(.init(closePolicy: .mirrorOnly), for: main, on: phone, expectedGeneration: 1))
+            #expect(manager.saveOverrides(.init(closePolicy: .ask), for: copy, on: phone, expectedGeneration: 1))
+            #expect(original.userStopTitle == "仅停止投屏" && clone.userStopTitle == "停止投屏…")
+            manager.requestAppWindowStop(on: phone) { request in
+                #expect(request.eligible == [clone.id])
+                #expect(request.policies[original.id] == .mirrorOnly && request.policies[clone.id] == .ask)
+                return .selected([original.id, clone.id])
+            }
+            #expect(!original.isClosingApp && clone.isClosingApp)
+            try Data().write(to: dir.appendingPathComponent("closed0"))
+            await original.cleanupTask?.value
+            await clone.cleanupTask?.value
+            let log = try String(contentsOf: dir.appendingPathComponent("stopped"), encoding: .utf8)
+            #expect(log == "-t 9 shell am force-stop --user 10 com.demo.client\n")
+        }
+    }
+
+    @Test("Live manual input follows device settings and independent copy overrides without automatic sync",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func liveInputPreference() async throws {
+        try await withDevice { manager, _, _ in
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let original = try await simulateStream(manager, app: main, screen: .muMuNative)
+            let clone = try await simulateStream(manager, app: copy, screen: .muMuVirtual)
+            let view = try #require(clone.mirrorWindowController?.mtkView)
+            try #require(clone.canControl)
+            var reads = 0
+            func readClipboard() -> String? {
+                reads += 1
+                return nil
+            }
+            #expect(original.projection?.allowClipboardPaste == true && clone.projection?.allowClipboardPaste == true)
+            #expect(view.inputController.projection?.permits(.setClipboard(text: "中文", paste: true)) == true)
+            #expect(view.inputController.projection?.permits(.setClipboard(text: "中文", paste: false)) == false)
+            #expect(!clone.options.clipboardAllowed && manager.clipboardOwnerID == nil)
+            view.pasteText(readClipboard())
+            #expect(reads == 1)
+            #expect(manager.saveOverrides(.init(allowClipboardPaste: false), for: copy, on: phone, expectedGeneration: 1))
+            #expect(original.projection?.allowClipboardPaste == true && clone.projection?.allowClipboardPaste == false)
+            view.pasteText(readClipboard())
+            #expect(reads == 1)
+            #expect(view.inputController.projection?.permits(.setClipboard(text: "中文", paste: true)) == false)
+            #expect(manager.saveOverrides(.init(), for: copy, on: phone, expectedGeneration: 1))
+            #expect(view.inputController.projection?.allowClipboardPaste == true)
+            manager.appOptions.allowClipboardPaste = false
+            #expect(view.inputController.projection?.allowClipboardPaste == false)
+            #expect(original.projection?.allowClipboardPaste == false)
+            view.pasteText(readClipboard())
+            #expect(reads == 1)
+            manager.updateAppOptions(nil, for: phone)
+            #expect(view.inputController.projection?.allowClipboardPaste == true)
+            #expect(original.projection?.allowClipboardPaste == true)
+            #expect(original.isStreaming && clone.isStreaming)
+        }
+    }
+
+    @Test("Opening the settings sheet preserves the saved projection and manual input preference",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func settingsSheet() async throws {
+        _ = NSApplication.shared
+        try await withDevice { manager, _, _ in
+            let model = manager.appManager(for: phone)
+            model.refresh()
+            let limit = ContinuousClock.now + .seconds(5)
+            while model.loading && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(15)) }
+            let copy = try #require(model.catalog?.apps.first { $0.space == .muMu(user: 10) })
+            let changes = AppMirrorOverrides(fps: 60, closePolicy: .stopApp, allowClipboardPaste: true)
+            #expect(manager.saveOverrides(changes, for: copy, on: phone, expectedGeneration: 1))
+            let sheet = AppProjectionSettingsSheet(app: copy, model: model, session: manager)
+            let size = NSSize(width: 560, height: 610)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let controller = NSHostingController(rootView: sheet)
+            window.contentViewController = controller
+            window.setContentSize(size)
+            await Task.yield()
+            controller.view.layoutSubtreeIfNeeded()
+            #expect(controller.sizeThatFits(in: size) == size)
+            #expect(manager.sessions.isEmpty)
+            #expect(manager.overrides(for: copy, on: phone) == changes)
+        }
+    }
+
+    @Test("Saved instance overrides and manual input survive launches, reconnect and reopening MetalCast")
+    func savedProjection() async throws {
+        try await withDevice { manager, _, defaults in
+            let model = manager.appManager(for: phone)
+            model.refresh()
+            let limit = ContinuousClock.now + .seconds(5)
+            while model.loading && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(15)) }
+            let list = try #require(model.catalog)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let changes = AppMirrorOverrides(resolution: 1080, fps: 60, nativeDisplay: false, closePolicy: .ask, allowClipboardPaste: true)
+            #expect(!manager.saveOverrides(changes, for: copy, on: phone, expectedGeneration: 0))
+            #expect(manager.saveOverrides(changes, for: copy, on: phone, expectedGeneration: 1))
+            manager.setCopyAlias("挂机", for: copy, on: phone)
+            manager.appOptions.allowClipboardPaste = false
+            manager.appOptions.selectedBitrate = 16_000_000
+            #expect(model.launch(copy))
+            let saved = try #require(manager.session(for: phone, app: copy))
+            #expect(saved.projection?.screen == .muMuVirtual && saved.options.selectedFps == 60)
+            #expect(saved.options.selectedResolution == 1080 && saved.options.selectedBitrate == 16_000_000)
+            #expect(manager.overrides(for: main, on: phone).isEmpty)
+            saved.stop()
+            await saved.cleanupTask?.value
+            #expect(model.launch(copy))
+            let second = try #require(manager.session(for: phone, app: copy))
+            #expect(second.projection?.screen == .muMuVirtual && second.options.selectedFps == 60)
+            #expect(second.projection?.allowClipboardPaste == true && manager.appOptions(for: phone, app: copy).closePolicy == .ask)
+            manager.reconnectSingleSession(second)
+            await second.cleanupTask?.value
+            let restored = try #require(manager.session(for: phone, app: copy))
+            #expect(restored.options.selectedFps == 60 && restored.projection?.screen == .muMuVirtual)
+            #expect(restored.projection?.allowClipboardPaste == true)
+            let reopened = SessionManager(defaults: defaults) { _ in }
+            let rebound = ADBDevice(serial: phone.serial, state: .device, transportId: "90")
+            #expect(reopened.overrides(for: copy, on: rebound) == changes)
+            #expect(manager.saveOverrides(.init(), for: copy, on: phone, expectedGeneration: 1))
+            #expect(reopened.overrides(for: copy, on: rebound).isEmpty)
+            #expect(restored.projection?.allowClipboardPaste == false)
+            #expect(restored.options.selectedResolution == 1080 && manager.appOptions(for: phone, app: copy).closePolicy == .mirrorOnly)
+        }
+    }
+
     @Test("Replaced MuMu copies and reassigned displays are never force-stopped")
     func protectReassignedInstances() async throws {
         try await withDevice { manager, dir, _ in
@@ -269,6 +406,8 @@ struct MuMuLifecycleTests {
         try await withDevice { manager, dir, defaults in
             let list = try await manager.catalog(for: phone, refresh: true)
             let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let saved = AppMirrorOverrides(fps: 60)
+            #expect(manager.saveOverrides(saved, for: copy, on: phone, expectedGeneration: 1))
             manager.setCopyAlias("A", for: copy, on: phone)
             defaults.set([copy.id, main.id], forKey: "MetalCast.RecentApps." + phone.serial)
             manager.startOrFocus(device: phone, projection: AppProjection(app: copy, screen: .muMuNative))
@@ -277,6 +416,7 @@ struct MuMuLifecycleTests {
             try Data().write(to: failed)
             let stale = try await manager.catalog(for: phone, refresh: true)
             #expect(stale.apps.contains(copy) && stale.isUnavailable(copy))
+            #expect(manager.overrides(for: copy, on: phone) == saved)
             #expect(mirror.isCurrent)
             #expect(manager.copyAlias(for: copy, on: phone) == "A")
             let calls = try String(contentsOf: dir.appendingPathComponent("attempts"), encoding: .utf8)
@@ -288,14 +428,17 @@ struct MuMuLifecycleTests {
             try Data().write(to: deleted)
             let empty = try await manager.catalog(for: phone, refresh: true)
             #expect(!empty.apps.contains(copy) && !mirror.isCurrent)
+            #expect(manager.overrides(for: copy, on: phone).isEmpty)
             #expect(manager.recentAppIDs(for: phone) == [main.id])
             try FileManager.default.removeItem(at: deleted)
             let reinstalled = try await manager.catalog(for: phone, refresh: true)
             #expect(reinstalled.apps.contains(copy) && manager.copyAlias(for: copy, on: phone) == nil)
+            #expect(manager.saveOverrides(saved, for: copy, on: phone, expectedGeneration: 1))
             manager.setCopyAlias("B", for: copy, on: phone)
             try Data().write(to: dir.appendingPathComponent("replaced"))
             _ = try await manager.catalog(for: phone, refresh: true)
             #expect(manager.copyAlias(for: copy, on: phone) == nil)
+            #expect(manager.overrides(for: copy, on: phone).isEmpty)
         }
     }
 

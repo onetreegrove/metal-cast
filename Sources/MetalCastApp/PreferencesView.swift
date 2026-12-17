@@ -45,6 +45,7 @@ public struct PreferencesView: View {
     @ObservedObject private var navigation: PreferencesNavigation
     @State private var hoveredTab: PreferencesTab?
     @State private var showingScopeSheet = false
+    @State private var showingCleanup = false
     @State private var shortcutQuery = ""
     @State private var folderOpenFailed = false
 
@@ -104,6 +105,7 @@ public struct PreferencesView: View {
         .background(MCTheme.windowBackground)
         .onChange(of: navigation.selected) { _ in shortcutQuery = "" }
         .sheet(isPresented: $showingScopeSheet) { ConfigurationScopeSheet() }
+        .sheet(isPresented: $showingCleanup) { ProjectionCleanupSheet(session: session) }
         .alert("无法打开截图目录", isPresented: $folderOpenFailed) {
             Button("好", role: .cancel) {}
         } message: {
@@ -218,7 +220,18 @@ public struct PreferencesView: View {
                        summary: session.globalDefaultAppOptions.shortSummary,
                        selection: Binding(get: { session.globalDefaultAppOptions.qualityPreset },
                                           set: { session.globalDefaultAppOptions.applyPreset($0) }))
-        note("每台设备可在「投屏设置」中单独调整。实际编码会根据设备支持的格式自动选择。")
+        note("设备可在「投屏设置」中调整，单个应用与分身可在「应用管理」中独立设置。")
+        MCCard(padding: 14) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    sectionTitle("投屏配置清理")
+                    note("检查未连接的设备和已卸载的应用，仅清理本机保存的配置。")
+                }
+                Spacer(minLength: 0)
+                Button("检查并清理…") { showingCleanup = true }
+                    .buttonStyle(MCButtonStyle(.secondary)).fixedSize()
+            }
+        }
     }
 
     private func qualitySection(_ title: String, icon: String, summary: String,
@@ -523,7 +536,7 @@ private struct PreferencesShortcuts: View {
                     }
                 }
                 if query.isEmpty {
-                    Text("应用投屏需要在启动时授权粘贴。游戏视角锁定键以当前键位方案为准。")
+                    Text("应用投屏默认开启中文输入与 ⌘V 粘贴，可在设备或应用设置中关闭。游戏视角锁定键以当前键位方案为准。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(MCTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -541,7 +554,7 @@ public struct ConfigurationScopeSheet: View {
             Text("设置生效范围")
                 .font(.system(size: 18, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
-            Text("优先使用本次选择的画质，其次是设备设置，最后使用默认画质。")
+            Text("优先采用本次选择，再按项目依次使用应用独立设置、设备设置和全局默认值。")
                 .font(.system(size: 12.5))
                 .foregroundStyle(MCTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -551,9 +564,9 @@ public struct ConfigurationScopeSheet: View {
                     Divider()
                     scope("默认投屏画质", "整机投屏和应用投屏各有一份默认值。下次启动时生效，保留已单独设置的设备配置。")
                     Divider()
-                    scope("设备设置", "在控制中心选中设备后设置。画质在下次投屏时生效，应用关闭策略也适用于已打开的窗口。")
+                    scope("设备设置", "在控制中心选中设备后设置。画质在下次投屏时生效。应用窗口的中文输入与粘贴、关闭策略立即生效。")
                     Divider()
-                    scope("本次投屏", "临时画质和屏幕来源仅用于这次启动。应用窗口的中文输入和粘贴授权在重连时失效。")
+                    scope("应用设置", "应用管理 → … → 应用投屏设置。按设备、用户和包名长期保存，原应用和分身互不影响。")
                     Divider()
                     scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。窗口位置和大小按设备与应用实例记忆。")
                 }

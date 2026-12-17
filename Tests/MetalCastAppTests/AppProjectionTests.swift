@@ -47,7 +47,7 @@ struct AppProjectionTests {
         #expect(AppList.rows(all, active: [], recent: [], type: .all) == all)
     }
 
-    @Test("Only local input is routed. An explicit paste grant never enables automatic sync")
+    @Test("Manual paste is enabled by default without enabling automatic sync")
     func messages() {
         var projection = AppProjection(app: app)
         for key: UInt32 in [3, 24, 25, 26, 187] {
@@ -56,13 +56,13 @@ struct AppProjectionTests {
         #expect(!projection.permits(.expandNotificationPanel))
         #expect(!projection.permits(.rotateDevice))
         #expect(!projection.permits(.setScreenPower(on: false)))
-        #expect(!projection.permits(.setClipboard(text: "x", paste: true)))
         #expect(projection.permits(.injectText(text: "abc")))
         #expect(projection.permits(.injectKeycode(action: .down, keycode: 4)))
-        projection.allowClipboardPaste = true
         #expect(projection.permits(.setClipboard(text: "中文", paste: true)))
         #expect(!projection.permits(.setClipboard(text: "x", paste: false)))
         #expect(!projection.permits(.getClipboard))
+        projection.allowClipboardPaste = false
+        #expect(!projection.permits(.setClipboard(text: "中文", paste: true)))
     }
 
     @Test("Two users of one package have separate identities, aliases, windows and recent entries")

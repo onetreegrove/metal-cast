@@ -344,13 +344,15 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         }
     }
 
-    func pasteText(_ text: String) {
+    // Check permission before reading the Mac pasteboard.
+    func pasteText(_ text: @autoclosure () -> String?) {
         guard !isReadOnly, mirror?.canControl != false else { return }
         guard inputController.projection?.allowClipboardPaste != false else {
-            showFeedback("本次应用投屏未允许剪贴板输入，请使用虚拟屏键盘")
+            showFeedback("请在「应用投屏设置」开启中文输入与 ⌘V 粘贴")
             return
         }
-        inputController.sendUnicodeText(text)
+        guard let value = text(), !value.isEmpty else { return }
+        inputController.sendUnicodeText(value)
     }
 
     public func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {

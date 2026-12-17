@@ -4,16 +4,15 @@ import MetalCastCore
 import MetalCastMedia
 
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate, DockToolbarDelegate {
-    private enum PrefKey {
-        static let originX = "MetalCast.MirrorWindow.OriginX"
-        static let originY = "MetalCast.MirrorWindow.OriginY"
-        static let videoHeight = "MetalCast.MirrorWindow.VideoHeight"
-        static let toolbarPosition = "MetalCast.MirrorWindow.ToolbarPosition"
-        static let toolbarHidden = "MetalCast.MirrorWindow.ToolbarHidden"
-    }
+    private typealias PrefKey = MirrorLayoutKey
 
     private weak var mirror: MirrorSession?
-    private let projection: AppProjection?
+    private let isAppWindow: Bool
+
+    func applyAppInput(_ allowed: Bool) {
+        mtkView.inputController.projection?.allowClipboardPaste = allowed
+    }
+
     public let serial: String
     private let geometryKey: String
     public private(set) var deviceName: String
@@ -86,7 +85,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         let geometryKey = projection.map { serial + ".app." + $0.app.id } ?? serial
         self.geometryKey = geometryKey
         self.deviceName = deviceName
-        self.projection = projection
+        self.isAppWindow = projection != nil
         self.isReadOnly = isReadOnly
         self.isAudioEnabled = isAudioEnabled
         self.initialWidth = CGFloat(width)
@@ -166,7 +165,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         super.init(window: window)
         window.delegate = self
 
-        setupContent(videoWidth: targetVideoWidth, videoHeight: targetVideoHeight)
+        setupContent(videoWidth: targetVideoWidth, videoHeight: targetVideoHeight, projection: projection)
         setupKeyMonitor()
     }
 
@@ -187,7 +186,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    private func setupContent(videoWidth: CGFloat, videoHeight: CGFloat) {
+    private func setupContent(videoWidth: CGFloat, videoHeight: CGFloat, projection: AppProjection?) {
         guard let window = self.window else { return }
 
         containerView = NSView(frame: window.contentView?.bounds ?? .zero)
@@ -320,7 +319,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
             // Arrow events can include .numericPad and .function even on a laptop keyboard.
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            if self.projection != nil {
+            if self.isAppWindow {
                 let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
                 if flags == .command, key == "w", NSApp.modalWindow == nil {
                     window.performClose(nil)
@@ -345,9 +344,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 }
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "v":
-                    guard !self.isReadOnly, window.firstResponder === self.mtkView,
-                          let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return event }
-                    self.mtkView.pasteText(text)
+                    guard !self.isReadOnly, window.firstResponder === self.mtkView else { return event }
+                    self.mtkView.pasteText(NSPasteboard.general.string(forType: .string))
                     return nil
                 case "b":
                     guard !self.isReadOnly else { return event }
@@ -480,7 +478,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func attachConnection(_ connection: ScrcpyConnection) {
         guard !isReadOnly else { return }
         mtkView.inputController.setConnection(connection)
-        guard projection == nil else { return }
+        guard !isAppWindow else { return }
         let model = AutoClickModel(input: mtkView.inputController, device: deviceName)
         autoClick = model; autoOverlay = AutoClickOverlay(model: model, in: mtkView)
         model.changed = { [weak self, weak model] in
@@ -884,7 +882,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func toolbarDidClickRotate() {
-        guard projection == nil, !isReadOnly, !isRotatingDevice else { return }
+        guard !isAppWindow, !isReadOnly, !isRotatingDevice else { return }
         guard let mirror, mirror.canControl else { return }
         let target = mirror.device
         let targetRotation = ADBManager.nextLockedRotation(
