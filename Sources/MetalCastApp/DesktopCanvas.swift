@@ -13,7 +13,9 @@ final class DesktopCanvas: NSView {
     private var panes: [DesktopPane] = []
     private weak var workspace: DesktopWorkspace?
     private var nextActivation: UUID?
-    private weak var restoringPane: MirrorSession?
+    // Saved order is independent of the order in which stream setup finishes.
+    // An explicit activation removes the pane from this background group.
+    private var restoreOrder: [UUID] = []
     private var hiddenForDesktop: [UUID] = []
     var showingDesktop: Bool { !hiddenForDesktop.isEmpty }
     private var visible: [DesktopPane] { panes.filter { !$0.isHidden } }
@@ -39,23 +41,25 @@ final class DesktopCanvas: NSView {
 
     func saveSession() {
         guard let workspace, let root, root.desktopHost != nil else { return }
-        // NSView stores subviews from back to front. The launch list does not
-        // change when a user brings a window to the front.
-        var ordered = subviews.reversed().compactMap { ($0 as? DesktopPane)?.session }
-        if let restoringPane, pane(for: restoringPane) == nil { ordered.append(restoringPane) }
-        let windows = ordered.compactMap { session -> DesktopSessionWindow? in
-            guard session.isStreaming || (session === restoringPane && session.phase == .starting),
+        // Include both in-flight starts, even before they have attached a view.
+        let manual = subviews.reversed().compactMap { ($0 as? DesktopPane)?.session }
+            .filter { !restoreOrder.contains($0.id) }
+        let restored = restoreOrder.compactMap { id in root.desktopChildren.first { $0.id == id } }
+        let windows = (manual + restored).compactMap { session -> DesktopSessionWindow? in
+            let view = pane(for: session)
+            let resuming = view?.wasRestored ?? restoreOrder.contains(session.id)
+            guard session.isStreaming || (resuming && session.phase == .starting),
                   let app = session.projection?.app, app.space == .personal(workspace.user) else { return nil }
-            if let pane = pane(for: session), session.isStreaming { remember(pane) }
+            if let view, session.isStreaming { remember(view) }
             let minimized = session.isPaneMinimized && !hiddenForDesktop.contains(session.id)
-            return DesktopSessionWindow(appID: app.id, minimized: minimized)
+            return DesktopSessionWindow(appID: app.id, minimized: minimized, name: app.name, isSystem: app.isSystem)
         }
         workspace.saveSession(windows)
     }
 
     func prepare(_ session: MirrorSession, restoring window: DesktopSessionWindow?) {
         if let window {
-            restoringPane = session
+            restoreOrder.append(session.id)
             session.isPaneMinimized = window.minimized
             return
         }
@@ -70,11 +74,15 @@ final class DesktopCanvas: NSView {
 
     func attach(_ session: MirrorSession, video: MirrorMTKView) {
         guard session.isCurrent, session.desktopRoot === root else { return }
-        let pane = DesktopPane(session: session, video: video)
+        let rank = restoreOrder.firstIndex(of: session.id)
+        let restoring = rank != nil
+        let pane = DesktopPane(session: session, video: video, wasRestored: restoring)
         panes.append(pane)
-        let restoring = restoringPane === session
-        if restoring, let back = subviews.first(where: { $0 is DesktopPane }) {
-            // Later restores go behind both earlier restores and manual launches.
+        if let rank, let behind = restoreOrder.dropFirst(rank + 1).lazy.compactMap({ id in
+            self.panes.first { $0.session?.id == id }
+        }).first {
+            addSubview(pane, positioned: .above, relativeTo: behind)
+        } else if restoring, let back = subviews.first(where: { $0 is DesktopPane }) {
             addSubview(pane, positioned: .below, relativeTo: back)
         } else {
             addSubview(pane)
@@ -86,8 +94,11 @@ final class DesktopCanvas: NSView {
             }
             pane.isHidden = session.isPaneMinimized
             restorePlacement(for: pane)
-            let needsFocus = restoring && root?.activePane == nil && nextActivation == nil
-            if !pane.isHidden && (nextActivation == session.id || needsFocus) { activate(session) }
+            if !pane.isHidden && nextActivation == session.id {
+                activate(session)
+            } else if restoring && nextActivation == nil && frontPane === pane {
+                select(pane)
+            }
         } else { relayout() }
         refreshTitles()
     }
@@ -160,6 +171,7 @@ final class DesktopCanvas: NSView {
     }
 
     func detach(_ session: MirrorSession) {
+        restoreOrder.removeAll { $0 == session.id }
         hiddenForDesktop.removeAll { $0 == session.id }
         if nextActivation == session.id { nextActivation = nil }
         guard let pane = pane(for: session) else { return }
@@ -171,11 +183,16 @@ final class DesktopCanvas: NSView {
         if root.selectedPaneID == session.id { focusNext() }
     }
 
-    private func focusNext() {
-        if let next = subviews.reversed().compactMap({ $0 as? DesktopPane }).first(where: {
+    private var frontPane: DesktopPane? {
+        subviews.reversed().compactMap { $0 as? DesktopPane }.first {
             !$0.isHidden && $0.session?.isCurrent == true
-        })?.session {
-            activate(next)
+        }
+    }
+
+    private func focusNext() {
+        if let next = frontPane {
+            select(next)
+            refreshTitles()
         } else {
             root?.selectedPaneID = nil
             if canFocusVideo { window?.makeFirstResponder(nil) }
@@ -259,11 +276,17 @@ final class DesktopCanvas: NSView {
             pane.video.needsDisplay = true
             session.mirrorWindowController?.scheduleDesktopResize()
         }
+        restoreOrder.removeAll { $0 == session.id }
+        if subviews.last !== pane { addSubview(pane, positioned: .above, relativeTo: nil) }
+        select(pane)
+        refreshTitles()
+    }
+
+    private func select(_ pane: DesktopPane) {
+        guard let root, let session = pane.session else { return }
         if root.activePane !== session { root.activePane?.mirrorWindowController?.mtkView.endManualInput() }
         if root.selectedPaneID != session.id { root.selectedPaneID = session.id }
-        if subviews.last !== pane { addSubview(pane, positioned: .above, relativeTo: nil) }
         if canFocusVideo { window?.makeFirstResponder(pane.video) }
-        refreshTitles()
     }
 
     func refreshTitles() {
@@ -339,6 +362,7 @@ final class DesktopCanvas: NSView {
 
 final class DesktopPane: NSView {
     weak var session: MirrorSession?
+    let wasRestored: Bool
     let video: MirrorMTKView
     var sizing: DesktopPaneSizing
     var aspect: CGFloat? { sizing.aspect }
@@ -372,8 +396,9 @@ final class DesktopPane: NSView {
         return DesktopPaneSizing(display: settings, launch: session.desktopLaunchOrientation, shape: workspace.windowShape(for: app))
     }
 
-    init(session: MirrorSession, video: MirrorMTKView) {
+    init(session: MirrorSession, video: MirrorMTKView, wasRestored: Bool) {
         self.session = session
+        self.wasRestored = wasRestored
         self.video = video
         sizing = Self.sizing(for: session)
         super.init(frame: .zero)

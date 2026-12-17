@@ -28,6 +28,44 @@ struct RemoteDesktopTests {
         #expect(!AppProjection(app: first).permits(message))
     }
 
+    @Test("Desktop server is staged once and copied to a private classpath per pane")
+    func stagedServer() {
+        let host = UUID()
+        for pane in [UUID(), UUID()] {
+            let args = ADBManager.buildServerArgs(serial: phone.serial, transportId: "42",
+                                                  desktopServer: (host, pane), appDisplay: true)
+            let path = ADBManager.mirrorServerPath(id: pane)
+            #expect(args.starts(with: ["-t", "42", "shell", "cp", ADBManager.mirrorServerPath(id: host),
+                                       path, "&&", "CLASSPATH=" + path, "app_process"]))
+        }
+    }
+
+    @Test("A single lookup resolves orientation and a device-bound personal launcher, with safe fallback")
+    func desktopLaunchInfo() throws {
+        let response = """
+        LAUNCHER
+          name=app.first.Main$Inner
+          packageName=app.first
+          screenOrientation=6 configChanges=0x10
+        """
+        let info = DesktopLaunchInfo(output: response, app: first, device: phone)
+        #expect(info.orientation == .landscape)
+        #expect(info.launcher(for: first, on: phone)?.component == "app.first/app.first.Main$Inner")
+        #expect(info.launcher(for: second, on: phone) == nil)
+        #expect(info.launcher(for: work, on: phone) == nil)
+        let peer = ADBDevice(serial: phone.serial, state: .device, transportId: "99")
+        #expect(info.launcher(for: first, on: peer) == nil)
+        for invalid in ["screenOrientation=6", "INFO\nname=.Bad arg\npackageName=app.first",
+                        "LAUNCHER\nname=.Main\npackageName=app.second", "INVALID\nname=.Main\npackageName=app.first"] {
+            let fallback = DesktopLaunchInfo(output: invalid, app: first, device: phone)
+            #expect(fallback.launcher(for: first, on: phone) == nil)
+        }
+        let saved = DesktopSessionWindow(appID: "u7:app.first", minimized: false, name: "First", isSystem: false)
+        #expect(saved.cachedApp(user: 7)?.space == .personal(7))
+        #expect(saved.cachedApp(user: 0) == nil && saved.cachedApp(user: 1) == nil)
+        #expect(DesktopSessionWindow(appID: first.id, minimized: false).cachedApp(user: 0) == nil)
+    }
+
     @Test("Landscape defaults, arbitrary aspect ratios, pixel alignment and long-edge cap")
     func size() {
         let desktop = DesktopConfiguration(longEdge: 1920, dpi: 240)
@@ -198,6 +236,108 @@ struct RemoteDesktopTests {
         disabled.reopenWindows = true
         #expect(reload().pendingWindows.isEmpty)
         await manager.stopAllAndAwaitCleanup()
+    }
+
+    @Test("Out-of-order pane attachment keeps saved stacking and respects explicit focus",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func concurrentRestoreOrder() async throws {
+        _ = NSApplication.shared
+        let suite = "MetalCast.RestoreOrder.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for manual in [false, true] {
+            let manager = SessionManager(defaults: defaults) { _ in }
+            manager.applyDeviceList([phone], generation: 1)
+            try #require(manager.startDesktop(on: phone))
+            let root = try #require(manager.desktop(for: phone))
+            let workspace = DesktopWorkspace(root: root, owner: manager, user: 0)
+            let canvas = DesktopCanvas(root: root, workspace: workspace)
+            canvas.setFrameSize(.init(width: 960, height: 600))
+            func prepare(_ app: AndroidApp) -> MirrorSession {
+                let pane = MirrorSession(device: phone, generation: 1, options: .init(),
+                                         projection: .init(app: app, screen: .desktop(.init(mode: .windows))),
+                                         initiallyMuted: true, owner: manager)
+                pane.desktopParent = root
+                root.desktopChildren.append(pane)
+                canvas.prepare(pane, restoring: .init(appID: app.id, minimized: false))
+                return pane
+            }
+            let front = prepare(first), back = prepare(second)
+            canvas.attach(back, video: MirrorMTKView(frame: .zero))
+            #expect(root.activePane === back)
+            if !manual {
+                canvas.saveSession()
+                let replay = DesktopWorkspace(root: root, owner: manager, user: 0)
+                #expect(replay.pendingWindows.map(\.appID) == [first.id, second.id])
+            } else {
+                canvas.activate(back)
+            }
+            canvas.attach(front, video: MirrorMTKView(frame: .zero))
+            let expected = manual ? back : front
+            #expect(root.activePane === expected)
+            #expect(canvas.subviews.last === canvas.pane(for: expected))
+            canvas.saveSession()
+            let saved = DesktopWorkspace(root: root, owner: manager, user: 0)
+            #expect(saved.pendingWindows.map(\.appID) == (manual ? [second.id, first.id] : [first.id, second.id]))
+            await manager.stopAllAndAwaitCleanup()
+        }
+    }
+
+    @Test("A failed stream releases a restore slot and three panes share one server upload",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func boundedRestore() async throws {
+        _ = NSApplication.shared
+        let suite = "MetalCast.BoundedRestore.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let exe = dir.appendingPathComponent("mock-adb")
+        // Fail the inventory read and then each stream's reverse tunnel. The
+        // saved targets must still be attempted without a full catalog.
+        let script = """
+        #!/bin/sh
+        shift 2
+        echo "$*" >> "\(dir.path)/commands"
+        case "$*" in
+          "-t 42 shell am get-current-user") echo 0 ;;
+          "-t 42 push "*|"-t 42 shell rm "*) exit 0 ;;
+          *list_encoders=true) echo '    --video-codec=h264 --video-encoder=OMX.google.h264.encoder' ;;
+          *"screenOrientation="*) echo 'screenOrientation=1' ;;
+          *) exit 1 ;;
+        esac
+        """
+        try script.write(to: exe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        let adb = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
+        let manager = SessionManager(defaults: defaults, appService: adb) { _ in }
+        manager.applyDeviceList([phone], generation: 1)
+        try #require(manager.startDesktop(on: phone))
+        let root = try #require(manager.desktop(for: phone))
+        let packages = ["app.a", "app.b", "app.c"]
+        let workspace = DesktopWorkspace(root: root, owner: manager, user: 0)
+        workspace.saveSession(packages.map { .init(appID: $0, minimized: false, name: $0, isSystem: false) })
+        var peak = 0
+        var attempts: [String] = []
+        let observer = root.$desktopChildren.sink { panes in
+            peak = max(peak, panes.filter { $0.phase == .starting }.count)
+            for pane in panes {
+                if let id = pane.projection?.app.id, !attempts.contains(id) { attempts.append(id) }
+            }
+        }
+        await root.launch(presentWindow: false)
+        observer.cancel()
+        #expect(peak == 2 && attempts == packages)
+        #expect(root.canControl && root.desktopPanes.isEmpty)
+        await manager.stopAllAndAwaitCleanup()
+        let path = ADBManager.mirrorServerPath(id: root.id)
+        let commands = try String(contentsOf: dir.appendingPathComponent("commands"), encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+        #expect(commands.filter { $0.contains(" push ") && $0.hasSuffix(path) }.count == 1)
+        #expect(commands.filter { $0.contains(" rm -f ") && $0.hasSuffix(path) }.count == 1)
     }
 
     @Test("Clamping, maximize and snap leave the user's preferred window frame intact")
@@ -629,7 +769,19 @@ extension RemoteDesktopTests {
         #expect(!stale.isRestoring && stale.pendingWindows.isEmpty)
         #expect(stale.events.first?.title == "已跳过 2 个窗口")
         #expect(root.desktopPanes.isEmpty && root.canControl)
+        #expect(manager.desktopCatalogIsFresh(on: phone, user: 7))
+        #expect(!manager.desktopCatalogIsFresh(on: phone, user: 0))
+        func inventoryReads() throws -> Int {
+            try String(contentsOf: dir.appendingPathComponent("commands"), encoding: .utf8)
+                .components(separatedBy: "list_apps=true").count - 1
+        }
+        let before = try inventoryReads()
+        async let one = manager.catalog(for: phone, refresh: true)
+        async let two = manager.catalog(for: phone, refresh: true)
+        _ = try await (one, two)
+        #expect(try inventoryReads() == before + 1)
         manager.applyDeviceList([], generation: 2)
+        #expect(!manager.desktopCatalogIsFresh(on: phone, user: 7))
         await root.cleanupTask?.value
         #expect(manager.sessions.isEmpty && root.mirrorWindowController == nil)
     }

@@ -347,7 +347,10 @@ extension AppProjectionSmokeTests {
         let suite = "MetalCast.Panes.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let manager = SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        func newManager() -> SessionManager {
+            SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        }
+        var manager = newManager()
         await manager.refreshDevices(includeWirelessScan: false)
         let device = try #require(manager.devices.first { $0.transportId == id && $0.state == .device })
         let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
@@ -583,12 +586,17 @@ extension AppProjectionSmokeTests {
                 #expect(window.frame == desktopFrame)
                 return (host, try #require(host.canvas), try #require(controller.desktopWorkspace))
             }
-            // Interrupt the first restoration while it is opening its front window.
+            // An interrupted parallel restore must preserve both pending streams.
             let (interrupted, _, _) = try await resumeDesktop()
-            try await waitUntil { !interrupted.desktopPanes.isEmpty }
+            try await waitUntil { interrupted.desktopPanes.count == 2 }
+            #expect(interrupted.desktopPanes.map { $0.projection?.app.id } == [settings.id, clock.id])
             interrupted.requestUserStop()
             await interrupted.cleanupTask?.value
             #expect(manager.sessions.isEmpty)
+            // Cold start with only the persisted session, no in-memory catalog.
+            manager = newManager()
+            await manager.refreshDevices(includeWirelessScan: false)
+            try #require(manager.cachedCatalog(for: device) == nil)
             let (nextRoot, nextCanvas, nextWorkspace) = try await resumeDesktop()
             try await waitUntil { nextRoot.desktopPanes.count == 2 && nextRoot.desktopPanes.allSatisfy { $0.canControl } }
             let nextClock = try #require(nextWorkspace.pane(for: clock))

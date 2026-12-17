@@ -140,6 +140,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var muMuApps: MuMuAppStack?
     @Published private(set) var desktopActivities: DesktopActivities?
     private(set) var desktopLaunchOrientation: DesktopOrientation?
+    private var desktopLaunchInfo: DesktopLaunchInfo?
     // Only the root reserves the device in SessionManager. Pane streams are owned and drained by it.
     weak var desktopParent: MirrorSession?
     @Published var desktopChildren: [MirrorSession] = [] {
@@ -231,7 +232,8 @@ final class MirrorSession: ObservableObject, Identifiable {
     var isClosingApp: Bool { appStopTask != nil }
     private var activeProcess: Process?
     private(set) var currentSocketName: String?
-    private var didAttemptPush = false
+    private var shouldRemoveServer = false
+    private var desktopUpload: Task<Void, Error>?
     private var presentWindow = true
     private var currentDecoder: VTDecoder?
     private var audioPlayer: AudioPlayer?
@@ -295,10 +297,21 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func stopAutoClick() { mirrorWindowController?.stopAutoClick() }
 
+    func waitForDesktopStartup() async {
+        for await state in $phase.values {
+            if state != .starting { break }
+        }
+    }
+
     @discardableResult
     func openDesktopApp(_ app: AndroidApp, restoring window: DesktopSessionWindow? = nil) -> Bool {
         guard isDesktop, desktopParent == nil, canControl, let owner, owner.canChooseApp(on: device),
-              let user = desktopUser, owner.cachedCatalog(for: device)?.desktopApps(user: user).contains(app) == true else { return false }
+              let user = desktopUser else { return false }
+        if let catalog = owner.cachedCatalog(for: device) {
+            guard catalog.desktopApps(user: user).contains(app) else { return false }
+        } else {
+            guard desktopHost != nil, let window, window.cachedApp(user: user) == app else { return false }
+        }
         if desktopHost != nil { return openDesktopPane(app, restoring: window) }
         guard let displayID, displayID > 0 else { return false }
         launchInstance(app, display: displayID, restart: false)
@@ -442,9 +455,12 @@ final class MirrorSession: ObservableObject, Identifiable {
                 if self.projection?.screen == .muMuNative {
                     try await service.verifyMuMuDisplay(display, app: app, on: self.device)
                 }
+                let launchInfo = self.desktopLaunchInfo
+                self.desktopLaunchInfo = nil
                 try await service.launchInstance(app, on: self.device, display: display, restart: restart,
                                                  followMuMuIntents: self.projection?.screen == .muMuVirtual || self.projection?.screen == .muMuNative,
-                                                 freeform: self.projection?.desktop?.mode == .native)
+                                                 freeform: self.projection?.desktop?.mode == .native,
+                                                 desktop: launchInfo)
                 guard self.isCurrent else { return }
                 if self.projection?.screen == .muMuVirtual, self.displayWatch == nil {
                     self.watchMuMuDisplay(display, app: app)
@@ -487,6 +503,9 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     private func watchDesktop(user: Int) {
+        // Sibling launches share the host's existing activity poll. Restarting
+        // it on every first frame used to cancel and repeat the same dumpsys.
+        if desktopHost != nil && displayWatch != nil { return }
         displayWatch?.cancel()
         displayWatch = Task { [weak self] in
             while !Task.isCancelled, self?.isCurrent == true {
@@ -714,6 +733,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     /// The desktop reserves the device, but owns no display, encoder, socket or foreground application.
     private func launchDesktopHost(_ configuration: DesktopConfiguration) async {
+        MetalRenderer.prewarm()
         do {
             let user = try await adb.activeAppUser(on: device)
             guard isCurrent, !Task.isCancelled else { return }
@@ -735,9 +755,23 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
-    private func lookupDesktopOrientation() async -> DesktopOrientation? {
-        guard desktopParent != nil, let app = projection?.app else { return nil }
-        return await adb.desktopLaunchOrientation(app, on: device)
+    /// The host owns the staged jar. Closing a single pane must neither cancel
+    /// a sibling's upload nor remove the source for a later launch.
+    private func stageDesktopServer(_ localPath: String) async throws {
+        guard isCurrent, !Task.isCancelled else { throw CancellationError() }
+        if let desktopUpload { return try await desktopUpload.value }
+        let remotePath = ADBManager.mirrorServerPath(id: id)
+        shouldRemoveServer = true
+        let upload = Task { [adb, device] in
+            try await adb.pushServer(serial: device.serial, transportId: device.transportId,
+                                     localPath: localPath, remotePath: remotePath)
+        }
+        desktopUpload = upload
+        do { try await upload.value }
+        catch {
+            desktopUpload = nil
+            throw error
+        }
     }
 
     func launch(presentWindow: Bool = true, powerOn: Bool = true) async {
@@ -750,7 +784,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         let launchControl = !options.readOnlyMode
         let launchClipboard = options.clipboardAllowed
         audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
-        guard await prepareVideoCodec() else { return }
+        if desktopParent == nil, !(await prepareVideoCodec()) { return }
         let telemetryAccumulator = self.telemetryAccumulator
 
         do {
@@ -760,12 +794,19 @@ final class MirrorSession: ObservableObject, Identifiable {
                 return
             }
 
-            async let orientation = lookupDesktopOrientation()
             let serverRemotePath = ADBManager.mirrorServerPath(id: id)
-            didAttemptPush = true
-            try await adb.pushServer(serial: device.serial, transportId: device.transportId,
-                                     localPath: serverLocalPath, remotePath: serverRemotePath)
-            desktopLaunchOrientation = await orientation
+            if let desktopParent, let app = projection?.app {
+                async let info = adb.desktopLaunchInfo(app, on: device)
+                async let staged: Void = desktopParent.stageDesktopServer(serverLocalPath)
+                guard await prepareVideoCodec() else { return }
+                try await staged
+                desktopLaunchInfo = await info
+                desktopLaunchOrientation = desktopLaunchInfo?.orientation
+            } else {
+                shouldRemoveServer = true
+                try await adb.pushServer(serial: device.serial, transportId: device.transportId,
+                                         localPath: serverLocalPath, remotePath: serverRemotePath)
+            }
             guard isCurrent, !Task.isCancelled else { return }
 
             let scid = UInt32.random(in: 0x10000000...0x7FFFFFFF)
@@ -832,6 +873,10 @@ final class MirrorSession: ObservableObject, Identifiable {
             self.audioPlayer = localAudioPlayer
             self.connection = connection
 
+            if desktopParent != nil {
+                await MetalRenderer.prewarm().value
+                guard isCurrent, !Task.isCancelled else { return }
+            }
             let winController = MirrorWindowController(
                 serial: device.serial,
                 deviceName: title,
@@ -963,9 +1008,11 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
 
+            shouldRemoveServer = true
             let proc = try await adb.executeServer(
                 serial: device.serial,
                 transportId: device.transportId,
+                desktopServer: desktopParent.map { (host: $0.id, pane: id) },
                 serverRemotePath: serverRemotePath,
                 appDisplay: projection != nil,
                 muMuDisplayID: projection?.screen == .muMuNative ? displayID : nil,
@@ -1235,6 +1282,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         let launch = launchTask
         launchTask = nil
         launch?.cancel()
+        desktopUpload?.cancel()
         let instance = instanceTask
         instance?.cancel()
         startupTimeout?.cancel()
@@ -1308,7 +1356,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                     print("[Mirror] 设备绑定已失效，跳过清理 \(socket)")
                 }
             }
-            if didAttemptPush, owner?.isBound(self) == true {
+            if shouldRemoveServer, owner?.isBound(self) == true {
                 do { try await adb.removeMirrorServer(from: device, id: id) }
                 catch { print("[Mirror] 清理服务文件失败: \(error.localizedDescription)") }
             }

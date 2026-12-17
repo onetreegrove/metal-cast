@@ -22,6 +22,17 @@ enum DesktopBackdrop: String, CaseIterable {
 struct DesktopSessionWindow: Codable, Equatable {
     let appID: String
     let minimized: Bool
+    // Optional for v7 snapshots. Only cache labels/types for the windows being
+    // reopened, never turn a partial session into an installed-app inventory.
+    var name: String?
+    var isSystem: Bool?
+
+    func cachedApp(user: Int) -> AndroidApp? {
+        let prefix = user == 0 ? "" : "u\(user):"
+        guard appID.hasPrefix(prefix), let name, let isSystem else { return nil }
+        return AndroidApp(packageName: String(appID.dropFirst(prefix.count)), name: name,
+                          isSystem: isSystem, space: .personal(user))
+    }
 }
 
 private struct DesktopSessionSnapshot: Codable {
@@ -270,35 +281,72 @@ final class DesktopWorkspace: ObservableObject {
         else if let data = try? JSONEncoder().encode(session) { defaults.set(data, forKey: key) }
     }
 
-    /// Refresh once for the Dock and the saved session. Start the front window
-    /// first and wait for its encoder before requesting the next virtual display.
-    func resumeSession() async {
-        let restoring = !pendingWindows.isEmpty
-        guard root.isCurrent, restoring || (!pinned.isEmpty && apps.isEmpty) else { return }
-        if restoring { isRestoring = true }
-        defer { if restoring { isRestoring = false } }
+    private func refreshCatalog(restoring: Bool) async -> Bool {
         do {
-            let catalog = try await owner.catalog(for: root.device, refresh: restoring)
-            guard root.isCurrent, !Task.isCancelled, catalog.user == user, restoring else { return }
+            let catalog = try await owner.catalog(for: root.device, refresh: true)
+            return root.isCurrent && !Task.isCancelled && catalog.user == user
         } catch {
-            guard !Task.isCancelled, root.isCurrent else { return }
-            record(restoring ? "未能恢复桌面" : "未能载入程序坞", error.localizedDescription, symbol: "exclamationmark.triangle")
+            guard !Task.isCancelled, root.isCurrent else { return false }
+            record(restoring ? "未能更新应用列表" : "未能载入程序坞", error.localizedDescription, symbol: "exclamationmark.triangle")
+            return false
+        }
+    }
+
+    /// The host has just verified the Android user. A fresh transport cache
+    /// needs no further round trip. Cold sessions can start from saved metadata
+    /// while the full inventory loads. Android still validates each launch.
+    func resumeSession() async {
+        guard root.isCurrent else { return }
+        guard !pendingWindows.isEmpty else {
+            if !pinned.isEmpty && apps.isEmpty { _ = await refreshCatalog(restoring: false) }
             return
         }
+        isRestoring = true
+        defer { isRestoring = false }
+        let cached = owner.cachedCatalog(for: root.device)
+        let available = Set(apps.map(\.id))
+        let hasTargets = pendingWindows.allSatisfy {
+            available.contains($0.appID) || (cached == nil && $0.cachedApp(user: user) != nil)
+        }
+        if !hasTargets {
+            // Older snapshots and misses require live metadata.
+            guard await refreshCatalog(restoring: true) else { return }
+        }
+        if hasTargets && !owner.desktopCatalogIsFresh(on: root.device, user: user) {
+            async let refreshed = refreshCatalog(restoring: true)
+            await restoreWindows()
+            _ = await refreshed
+        } else {
+            await restoreWindows()
+        }
+    }
+
+    static let restoreConcurrency = 2
+
+    private func restoreWindows() async {
         var unavailable = 0
-        while !pendingWindows.isEmpty, root.canControl, !Task.isCancelled {
-            let window = pendingWindows.removeFirst()
-            guard let app = apps.first(where: { $0.id == window.appID }) else {
-                unavailable += 1
-                continue
-            }
-            guard !root.desktopPackages.contains(app.packageName) else { continue }
-            guard root.openDesktopApp(app, restoring: window), let pane = pane(for: app) else {
-                unavailable += 1
-                continue
-            }
-            for await phase in pane.$phase.values {
-                if phase != .starting { break }
+        await withTaskGroup(of: Void.self) { group in
+            var starting = 0
+            while !pendingWindows.isEmpty, root.canControl, !Task.isCancelled {
+                if starting == Self.restoreConcurrency {
+                    await group.next()
+                    starting -= 1
+                    continue
+                }
+                let window = pendingWindows.removeFirst()
+                let catalog = owner.cachedCatalog(for: root.device)
+                let target = catalog == nil ? window.cachedApp(user: user) : apps.first { $0.id == window.appID }
+                guard let app = target else {
+                    unavailable += 1
+                    continue
+                }
+                guard !root.desktopPackages.contains(app.packageName) else { continue }
+                guard root.openDesktopApp(app, restoring: window), let pane = pane(for: app) else {
+                    unavailable += 1
+                    continue
+                }
+                starting += 1
+                group.addTask { await pane.waitForDesktopStartup() }
             }
         }
         if unavailable > 0, root.isCurrent, !Task.isCancelled {

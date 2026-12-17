@@ -560,6 +560,7 @@ public actor ADBManager {
     public static func buildServerArgs(
         serial: String,
         transportId: String? = nil,
+        desktopServer: (host: UUID, pane: UUID)? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
         appDisplay: Bool = false,
@@ -586,9 +587,16 @@ public actor ADBManager {
     ) -> [String] {
         // A virtual display has no dedicated audio stream or device power state.
         let forwardAudio = audio && !appDisplay
-        var args = Self.target(serial, transportId) + [
-            "shell",
-            "CLASSPATH=\(serverRemotePath)",
+        var args = Self.target(serial, transportId) + ["shell"]
+        var path = serverRemotePath
+        if let desktopServer, appDisplay {
+            // scrcpy unlinks its classpath. Give each pane its own copy in the
+            // same shell invocation, leaving the host's staged jar untouched.
+            path = mirrorServerPath(id: desktopServer.pane)
+            args += ["cp", mirrorServerPath(id: desktopServer.host), path, "&&"]
+        }
+        args += [
+            "CLASSPATH=\(path)",
             "app_process", "/",
             "com.genymobile.scrcpy.Server",
             version,
@@ -667,6 +675,7 @@ public actor ADBManager {
     public func executeServer(
         serial: String,
         transportId: String? = nil,
+        desktopServer: (host: UUID, pane: UUID)? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
         appDisplay: Bool = false,
@@ -700,6 +709,7 @@ public actor ADBManager {
         let args = Self.buildServerArgs(
             serial: serial,
             transportId: transportId,
+            desktopServer: desktopServer,
             serverRemotePath: serverRemotePath,
             version: version,
             appDisplay: appDisplay,

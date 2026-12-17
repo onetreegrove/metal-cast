@@ -18,7 +18,7 @@ public struct VirtualDisplayLog: Sendable {
 
 /// PackageManager's normal launch order, including TV-only apps. The inventory
 /// and the component passed to am start must agree, even for secondary users.
-struct AppLauncher {
+struct AppLauncher: Sendable {
     static let categories = ["INFO", "LAUNCHER", "LEANBACK_LAUNCHER"]
     let package: String
     let component: String
@@ -203,7 +203,7 @@ extension ADBManager {
         return (user, unlocked, matched)
     }
 
-    func prepareLauncher(_ app: AndroidApp, on device: ADBDevice) async throws -> AppLauncher {
+    func prepareLauncher(_ app: AndroidApp, on device: ADBDevice, desktop: DesktopLaunchInfo? = nil) async throws -> AppLauncher {
         guard app.canLaunch, try await appCommand(device, ["get-serialno"]) == device.serial else {
             throw ADBError.commandFailed("无法确认应用投屏的目标设备或应用")
         }
@@ -211,6 +211,7 @@ extension ADBManager {
         guard try await isInstalled(app, on: device, in: app.space.user, matchVersion: false) else {
             throw ADBError.commandFailed("应用实例不可用，请刷新应用列表")
         }
+        if let launcher = desktop?.launcher(for: app, on: device) { return launcher }
         guard let launcher = try await launchers(user: app.space.user, on: device, package: app.packageName)[app.packageName]
         else { throw ADBError.commandFailed("找不到指定用户的应用启动入口") }
         try await startMuMuCopyIfNeeded(app, on: device)
@@ -293,9 +294,10 @@ extension ADBManager {
 
     /// Always address the user's own display, including personal user zero.
     public func launchInstance(_ app: AndroidApp, on device: ADBDevice, display: Int, restart: Bool,
-                               followMuMuIntents: Bool = false, freeform: Bool = false) async throws {
+                               followMuMuIntents: Bool = false, freeform: Bool = false,
+                               desktop: DesktopLaunchInfo? = nil) async throws {
         guard display > 0 else { throw ADBError.commandFailed("无法确认应用投屏的目标虚拟屏") }
-        let launcher = try await prepareLauncher(app, on: device)
+        let launcher = try await prepareLauncher(app, on: device, desktop: desktop)
         try await startLauncher(launcher, app: app, device: device, display: display, restart: restart, freeform: freeform)
         let deadline = ContinuousClock.now + .seconds(6)
         repeat {
@@ -384,22 +386,53 @@ public struct DesktopActivities: Equatable, Sendable {
     }
 }
 
+/// A one-launch hint from PackageManager. Only reuse the component for the
+/// queried device, user and package. Missing or unfamiliar fields fall back
+/// to the regular --components lookup without skipping installation checks.
+public struct DesktopLaunchInfo: Sendable {
+    public let orientation: DesktopOrientation?
+    private let target: AppLauncher?
+    private let deviceID: ADBDevice.ID
+    private let user: Int
+
+    init(output: String, app: AndroidApp, device: ADBDevice) {
+        deviceID = device.id
+        user = app.space.user
+        orientation = output.firstMatch(of: #/\bscreenOrientation=([A-Z_0-9-]+)/#)
+            .flatMap { DesktopOrientation(android: String($0.1)) }
+        let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let category = lines.first, AppLauncher.categories.contains(category),
+              lines.count >= 3, lines[1].hasPrefix("name="), lines[2] == "packageName=" + app.packageName else {
+            target = nil
+            return
+        }
+        let component = app.packageName + "/" + lines[1].dropFirst("name=".count)
+        target = AppLauncher(component[...], category: category)
+    }
+
+    func launcher(for app: AndroidApp, on device: ADBDevice) -> AppLauncher? {
+        guard device.id == deviceID, app.space == .personal(user), target?.package == app.packageName else { return nil }
+        return target
+    }
+}
+
 extension ADBManager {
-    /// One optional, read-only lookup before creating the virtual display. Use the
-    /// same categories as launchers(), without transferring the package dump.
     public func desktopLaunchOrientation(_ app: AndroidApp, on device: ADBDevice) async -> DesktopOrientation? {
+        await desktopLaunchInfo(app, on: device)?.orientation
+    }
+
+    public func desktopLaunchInfo(_ app: AndroidApp, on device: ADBDevice) async -> DesktopLaunchInfo? {
         let user = app.space.user
         guard app.space == .personal(user), app.canLaunch else { return nil }
         let categories = AppLauncher.categories.joined(separator: " ")
         let command = """
         for c in \(categories); do
-          info=$(cmd package query-activities --user \(user) -a android.intent.action.MAIN -c android.intent.category.$c -p \(app.packageName) | grep -m 1 'screenOrientation=')
-          if [ -n "$info" ]; then echo "$info"; break; fi
+          info=$(cmd package query-activities --user \(user) -a android.intent.action.MAIN -c android.intent.category.$c -p \(app.packageName) | grep -E -m 3 '^[[:space:]]*(name=|packageName=|screenOrientation=)')
+          if [ -n "$info" ]; then echo "$c"; echo "$info"; break; fi
         done
         """
-        guard let output = try? await appCommand(device, ["shell", command], timeout: 3),
-              let match = output.firstMatch(of: #/\bscreenOrientation=([A-Z_0-9-]+)/#) else { return nil }
-        return DesktopOrientation(android: String(match.1))
+        guard let output = try? await appCommand(device, ["shell", command], timeout: 3) else { return nil }
+        return DesktopLaunchInfo(output: output, app: app, device: device)
     }
 
     public func desktopActivities(on device: ADBDevice, displays: Set<Int>, user: Int) async throws -> [Int: DesktopActivities] {

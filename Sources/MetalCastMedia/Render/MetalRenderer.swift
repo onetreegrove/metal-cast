@@ -71,19 +71,18 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     }
     """
 
-    public init?(metalView: MTKView) {
-        guard let defaultDevice = MTLCreateSystemDefaultDevice(),
-              let queue = defaultDevice.makeCommandQueue() else {
-            return nil
-        }
+    // All default views use the same immutable pipeline. Frame buffers, queues
+    // and texture caches still belong to the individual stream.
+    private static let standardPipeline = makePipeline(format: .bgra8Unorm)
+    private static let warmup = Task.detached(priority: .userInitiated) {
+        _ = standardPipeline
+    }
 
-        self.device = defaultDevice
-        self.commandQueue = queue
+    @discardableResult
+    public static func prewarm() -> Task<Void, Never> { warmup }
 
-        // Setup Texture Cache
-        var cache: CVMetalTextureCache?
-        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, defaultDevice, nil, &cache)
-        self.textureCache = cache
+    private static func makePipeline(format: MTLPixelFormat) -> MTLRenderPipelineState? {
+        guard let defaultDevice = MTLCreateSystemDefaultDevice() else { return nil }
 
         // SwiftPM's generated Bundle.module traps if its build tree is absent.
         // A distributed .app instead installs the bundle under Contents/Resources.
@@ -112,17 +111,30 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
             let descriptor = MTLRenderPipelineDescriptor()
             descriptor.vertexFunction = vertexFunction
             descriptor.fragmentFunction = fragmentFunction
-            descriptor.colorAttachments[0].pixelFormat = metalView.colorPixelFormat
+            descriptor.colorAttachments[0].pixelFormat = format
 
-            self.pipelineState = try defaultDevice.makeRenderPipelineState(descriptor: descriptor)
+            return try defaultDevice.makeRenderPipelineState(descriptor: descriptor)
         } catch {
             print("[MetalRenderer] Pipeline creation failed: \(error)")
             return nil
         }
+    }
+
+    public init?(metalView: MTKView) {
+        let format = metalView.colorPixelFormat
+        let shared = format == .bgra8Unorm ? Self.standardPipeline : nil
+        guard let pipeline = shared ?? Self.makePipeline(format: format),
+              let queue = pipeline.device.makeCommandQueue() else { return nil }
+        device = pipeline.device
+        commandQueue = queue
+        pipelineState = pipeline
+        var cache: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        textureCache = cache
 
         super.init()
         self.metalView = metalView
-        metalView.device = defaultDevice
+        metalView.device = device
         metalView.delegate = self
         metalView.isPaused = true
         metalView.enableSetNeedsDisplay = true

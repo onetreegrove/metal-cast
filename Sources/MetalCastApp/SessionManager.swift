@@ -128,6 +128,22 @@ public final class SessionManager: ObservableObject {
     @Published private(set) var videoEncoders: [ADBDevice.ID: VideoEncoders] = [:]
     private var encoderProbes: [ADBDevice.ID: Task<VideoEncoders?, Never>] = [:]
     private var appLists: [ADBDevice.ID: AndroidAppCatalog] = [:]
+    private var catalogDates: [ADBDevice.ID: ContinuousClock.Instant] = [:]
+    private var catalogReads: [ADBDevice.ID: Task<AndroidAppCatalog, Error>] = [:]
+
+    func desktopCatalogIsFresh(on device: ADBDevice, user: Int) -> Bool {
+        // Freeform desktops can only launch personal apps. An unreadable
+        // work/copy inventory does not invalidate a verified personal list.
+        guard let list = appLists[device.id], list.user == user, list.launchWarning == nil,
+              let date = catalogDates[device.id] else { return false }
+        return date.duration(to: .now) < .seconds(60)
+    }
+
+    private func invalidateCatalog(on id: ADBDevice.ID) {
+        catalogReads.removeValue(forKey: id)?.cancel()
+        catalogDates[id] = nil
+        appLists[id] = nil
+    }
     // Views own the model. The registry lets either entry point find it without retaining
     // old transports or forming a SessionManager -> model -> SessionManager cycle.
     private let appManagers = NSMapTable<NSString, AppManagerModel>.strongToWeakObjects()
@@ -551,6 +567,23 @@ public final class SessionManager: ObservableObject {
         if !refresh, let cached = appLists[device.id], !cached.copiesIncomplete, try await appService.activeAppUser(on: device) == cached.user,
            generation == originalGeneration, canManageApps(on: device), !packageOperations.contains(device.id),
            let current = appLists[device.id], current.user == cached.user { return current }
+        try Task.checkCancellation()
+        guard generation == originalGeneration, canManageApps(on: device) else {
+            throw ADBError.commandFailed("设备连接已变化，请重新打开应用管理")
+        }
+        // The launcher, Dock and restore pass may all need a cold inventory
+        // simultaneously. Share the read and apply its reconciliation just once.
+        if let pending = catalogReads[device.id] { return try await pending.value }
+        let read = Task { @MainActor in
+            defer { if !Task.isCancelled { catalogReads[device.id] = nil } }
+            try Task.checkCancellation()
+            return try await refreshCatalog(for: device, generation: originalGeneration)
+        }
+        catalogReads[device.id] = read
+        return try await read.value
+    }
+
+    private func refreshCatalog(for device: ADBDevice, generation originalGeneration: UInt64?) async throws -> AndroidAppCatalog {
         let list = try await readCatalog(for: device, generation: originalGeneration)
         try Task.checkCancellation()
         guard originalGeneration == generation, canManageApps(on: device) else {
@@ -558,6 +591,7 @@ public final class SessionManager: ObservableObject {
         }
         let updated = list.showingPausedCopies(from: appLists[device.id])
         appLists[device.id] = updated
+        catalogDates[device.id] = .now
         objectWillChange.send()
         let removed = reconcileMuMu(updated, on: device)
             .union(preferences.replacedProfiles(on: device, serials: updated.profileSerials))
@@ -582,7 +616,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func appUserChanged(on device: ADBDevice, refresh: Bool = true) {
-        appLists[device.id] = nil
+        invalidateCatalog(on: device.id)
         for mirror in sessions(for: device) where !mirror.isFullDevice {
             mirror.stop(failure: ADBError.appUserChanged.localizedDescription)
         }
@@ -595,11 +629,11 @@ public final class SessionManager: ObservableObject {
               packageOperations.insert(device.id).inserted else {
             throw ADBError.commandFailed("设备不可用或正在处理其他应用操作")
         }
-        appLists[device.id] = nil
+        invalidateCatalog(on: device.id)
     }
 
     private func finishPackageOperation(on device: ADBDevice) {
-        appLists[device.id] = nil
+        invalidateCatalog(on: device.id)
         packageOperations.remove(device.id)
     }
 
@@ -795,7 +829,7 @@ public final class SessionManager: ObservableObject {
         sessions.removeValue(forKey: mirror.key)
         if let app = mirror.projection?.app, failure != nil, let list = appLists[mirror.device.id],
            list.user == app.space.parent, !list.isUnavailable(app) {
-            appLists[mirror.device.id] = nil
+            invalidateCatalog(on: mirror.device.id)
         }
         if let failure {
             failures[mirror.device.id] = (mirror.appTitle.map { "\($0) · " } ?? "") + failure
@@ -833,6 +867,8 @@ public final class SessionManager: ObservableObject {
         terminating = true
         pendingFullSwitches.removeAll()
         discardEncoderProbes(except: [])
+        for read in catalogReads.values { read.cancel() }
+        catalogReads.removeAll()
         clipboard.setOwner(nil)
         let deadline = ContinuousClock.now + .seconds(timeout)
         for mirror in Array(sessions.values) { mirror.stop() }
@@ -901,11 +937,13 @@ public final class SessionManager: ObservableObject {
         if let previous = self.generation {
             guard let generation, generation >= previous else { return }
         }
-        if self.generation != generation { appLists.removeAll() }
         let online = Set(list.filter { $0.state == .device }.map(\.id))
-        discardEncoderProbes(except: self.generation == generation ? online : [])
-        pendingFullSwitches = pendingFullSwitches.filter { generation == self.generation && online.contains($0.key) }
-        appLists = appLists.filter { online.contains($0.key) }
+        let retained = self.generation == generation ? online : []
+        discardEncoderProbes(except: retained)
+        pendingFullSwitches = pendingFullSwitches.filter { retained.contains($0.key) }
+        for id in Set(appLists.keys).union(catalogReads.keys).subtracting(retained) {
+            invalidateCatalog(on: id)
+        }
         self.generation = generation
         self.devices = list
         for model in appManagers.objectEnumerator()?.allObjects as? [AppManagerModel] ?? [] where !model.isConnected {
