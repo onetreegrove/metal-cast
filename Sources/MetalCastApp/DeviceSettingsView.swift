@@ -346,7 +346,7 @@ struct ProjectionTargetEditor: View {
     private func launch(_ current: MirrorSession?) {
         guard save(reconnecting: current) else { return }
         if let current {
-            if current.projection == nil, current.phase == .stopping {
+            if current.isFullDevice, current.phase == .stopping {
                 session.resumeFullAfterPermissionChange(current)
                 return
             }

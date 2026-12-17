@@ -112,7 +112,7 @@ extension SessionManager {
               current.canLaunch, current.versionCode == app.versionCode else { return false }
         preferences.saveOverrides(changes, for: current, on: device, profileSerial: catalog.profileSerials[app.space.user])
         objectWillChange.send()
-        for mirror in sessions(for: device) where mirror.projection != nil { mirror.refreshAppPreferences() }
+        for mirror in sessions(for: device) where !mirror.isFullDevice { mirror.refreshAppPreferences() }
         return true
     }
 }

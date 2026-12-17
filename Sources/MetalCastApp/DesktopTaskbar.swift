@@ -11,13 +11,20 @@ struct DesktopTaskbar: View {
     var body: some View {
         HStack(spacing: 6) {
             tool("square.grid.2x2.fill", "打开或切换应用 (⌘K)") { controller?.showDesktopApps() }
-            tool("chevron.backward", "返回 (⌘B)") { controller?.toolbarDidClickBack() }
-                .disabled(!root.activePane.canControl)
+            tool("chevron.backward", "返回 (⌘B)", enabled: root.activePane?.canControl == true) {
+                controller?.toolbarDidClickBack()
+            }
             Divider().frame(height: 24)
             ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         if root.usesPanes {
+                            if root.desktopPanes.isEmpty {
+                                Button("⌘K  打开应用") { controller?.showDesktopApps() }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .buttonStyle(.plain).foregroundStyle(.white.opacity(0.72))
+                                    .padding(.horizontal, 6)
+                            }
                             ForEach(root.desktopPanes) { pane in
                                 if let app = pane.foregroundApp ?? pane.projection?.app {
                                     item(app, pane: pane).id(pane.id.uuidString)
@@ -41,9 +48,13 @@ struct DesktopTaskbar: View {
                     .help("Android 将当前应用全屏显示。如需并排，请在启动时选择「自由窗口」。")
             }
             if root.usesPanes {
-                tool("rectangle.split.2x1", "平铺所有窗口") { root.canvas?.tile() }
+                tool("rectangle.split.2x1", "平铺可见窗口", enabled: root.desktopPanes.contains { !$0.isPaneMinimized }) {
+                    root.canvas?.tile()
+                }
             }
-            tool("camera", "截取当前应用 (⇧⌘S)") { controller?.toolbarDidClickScreenshot() }
+            tool("camera", "截取当前应用 (⇧⌘S)", enabled: root.activePane?.isStreaming == true) {
+                controller?.toolbarDidClickScreenshot()
+            }
             tool(root.isAlwaysOnTopActive ? "pin.fill" : "pin", "桌面置顶") { root.toggleLiveAlwaysOnTop() }
         }
         .padding(.horizontal, 10)
@@ -55,7 +66,7 @@ struct DesktopTaskbar: View {
     }
 
     private var selectedItem: String? {
-        if root.usesPanes { return root.activePane.id.uuidString }
+        if root.usesPanes { return root.activePane?.id.uuidString }
         return (root.foregroundApp ?? root.projection?.app)?.id
     }
 
@@ -64,8 +75,8 @@ struct DesktopTaskbar: View {
         let selected = key == selectedItem
         let highlighted = hover == key
         return Button {
-            if root.usesPanes, let pane, pane.foregroundApp != nil { pane.activateDesktopPane() }
-            else if !selected || root.activePane.foregroundApp == nil { root.openDesktopApp(app) }
+            if let pane { pane.activateDesktopPane() }
+            else if !selected || root.activePane?.foregroundApp == nil { root.openDesktopApp(app) }
             else { root.activateDesktopPane() }
         } label: {
             HStack(spacing: 6) {
@@ -73,6 +84,9 @@ struct DesktopTaskbar: View {
                 Text(app.name).font(.system(size: 12, weight: selected ? .semibold : .regular))
                     .lineLimit(1).truncationMode(.tail).frame(maxWidth: 105)
                 if pane?.phase == .starting { ProgressView().controlSize(.mini) }
+                if pane?.isPaneMinimized == true {
+                    Image(systemName: "minus").font(.caption).accessibilityLabel("已最小化")
+                }
             }
             .padding(.horizontal, 8).frame(height: 38)
             .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(highlighted ? 0.2 : selected ? 0.11 : 0.035)))
@@ -82,29 +96,34 @@ struct DesktopTaskbar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(app.name + " · " + app.packageName)
+        .opacity(pane?.isPaneMinimized == true && !highlighted ? 0.65 : 1)
+        .help(app.name + (pane?.isPaneMinimized == true ? " · 点击还原" : " · " + app.packageName))
         .onHover { inside in hover = inside ? key : nil }
         .contextMenu {
             Button("切换到「\(app.name)」") {
                 if let pane { pane.activateDesktopPane() } else { root.openDesktopApp(app) }
             }
             if let pane, root.usesPanes {
-                Button("最大化或还原") { root.canvas?.zoom(pane) }
-                Button("平铺所有窗口") { root.canvas?.tile() }
-                if pane !== root {
-                    Divider()
-                    Button("关闭此窗口") { pane.requestUserStop() }
+                if pane.isPaneMinimized {
+                    Button("还原") { pane.activateDesktopPane() }
+                } else {
+                    Button("最小化") { root.canvas?.minimize(pane) }
+                    Button(pane.isPaneMaximized ? "还原" : "最大化") { root.canvas?.zoom(pane) }
                 }
+                Button("平铺可见窗口") { root.canvas?.tile() }
+                Divider()
+                Button("关闭此窗口") { pane.requestUserStop() }
             }
             Divider()
             Button("打开其他应用…") { controller?.showDesktopApps() }
         }
     }
 
-    private func tool(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
+    private func tool(_ symbol: String, _ label: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 15, weight: .medium))
                 .frame(width: 29, height: 32).contentShape(Rectangle())
-        }.buttonStyle(.borderless).help(label).accessibilityLabel(label)
+        }.buttonStyle(.borderless).disabled(!enabled).opacity(enabled ? 1 : 0.36)
+            .help(label).accessibilityLabel(label)
     }
 }

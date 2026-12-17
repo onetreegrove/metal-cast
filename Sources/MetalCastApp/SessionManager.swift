@@ -7,13 +7,17 @@ struct MirrorSessionKey: Hashable {
     let userID: Int?
     let packageName: String?
 
-    init(_ device: ADBDevice, projection: AppProjection?) {
+    private let desktopHost: Bool
+
+    init(_ device: ADBDevice, projection: AppProjection?, desktopHost: Bool = false) {
+        self.desktopHost = desktopHost
         deviceID = device.id
         userID = projection?.app.space.user
         packageName = projection?.desktop == nil ? projection?.app.packageName : nil
     }
 
     init(_ device: ADBDevice, app: AndroidApp? = nil) {
+        desktopHost = false
         deviceID = device.id
         userID = app?.space.user
         packageName = app?.packageName
@@ -115,6 +119,7 @@ public final class SessionManager: ObservableObject {
     // with removal from sessions, so Stop All cannot race an untracked Task.
     private enum PendingRestartTarget {
         case fullDevice
+        case desktop(DesktopConfiguration)
         case app(AppProjection)
         case retryH264(VideoEncoderFailure)
     }
@@ -210,12 +215,12 @@ public final class SessionManager: ObservableObject {
     // owns automatic clipboard sync, so a full-device clipboard change must leave it alone.
     private func needsStop(_ mirror: MirrorSession, for target: MirrorLaunchOptions) -> Bool {
         mirror.options.readOnlyMode != target.readOnlyMode ||
-        (mirror.projection == nil && mirror.options.clipboardAllowed != target.clipboardAllowed)
+        (mirror.isFullDevice && mirror.options.clipboardAllowed != target.clipboardAllowed)
     }
 
     private func reconcileRunningSessions(on device: ADBDevice, with target: MirrorLaunchOptions) {
         for mirror in sessions(for: device) {
-            if mirror.projection != nil && !preferences.protected(device.serial) { continue }
+            if !mirror.isFullDevice && !preferences.protected(device.serial) { continue }
             if needsStop(mirror, for: target) {
                 mirror.stop()
             } else {
@@ -260,7 +265,7 @@ public final class SessionManager: ObservableObject {
         appOptions = preferences.loadAppOptions(for: selectedDevice)
         loadingOptions = false
         for mirror in orderedSessions where mirror.isCurrent {
-            if mirror.projection != nil {
+            if !mirror.isFullDevice {
                 mirror.refreshAppPreferences()
             } else {
                 mirror.applyLiveOptions(preferences.load(for: mirror.device))
@@ -359,7 +364,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func resumeFullAfterPermissionChange(_ mirror: MirrorSession) {
-        guard isBound(mirror), mirror.phase == .stopping, mirror.projection == nil else { return }
+        guard isBound(mirror), mirror.phase == .stopping, mirror.isFullDevice else { return }
         pendingRestarts[mirror.id] = .fullDevice
         mirror.objectWillChange.send()
         objectWillChange.send()
@@ -369,7 +374,10 @@ public final class SessionManager: ObservableObject {
     /// Optionally switches a MuMu native app session back to a scrcpy virtual display.
     func reconnectSingleSession(_ mirror: MirrorSession, fallbackToVirtualDisplay: Bool = false) {
         guard mirror.isCurrent else { return }
-        if var projection = mirror.projection {
+        if let host = mirror.desktopHost {
+            mirror.stop()
+            pendingRestarts[mirror.id] = .desktop(host)
+        } else if var projection = mirror.projection {
             projection.restartDisplay = nil
             projection.existingMuMuTarget = nil
             if projection.screen == .muMuNative || projection.screen == .muMuVirtual {
@@ -554,6 +562,10 @@ public final class SessionManager: ObservableObject {
         let removed = reconcileMuMu(updated, on: device)
             .union(preferences.replacedProfiles(on: device, serials: updated.profileSerials))
         for mirror in sessions(for: device) {
+            if let user = mirror.desktopUser, user != list.user {
+                mirror.stop(failure: ADBError.appUserChanged.localizedDescription)
+                continue
+            }
             guard let app = mirror.projection?.app else { continue }
             if case .muMu = app.space, app.space.parent == list.user {
                 if list.copiesIncomplete { continue }
@@ -571,7 +583,7 @@ public final class SessionManager: ObservableObject {
 
     func appUserChanged(on device: ADBDevice, refresh: Bool = true) {
         appLists[device.id] = nil
-        for mirror in sessions(for: device) where mirror.projection != nil {
+        for mirror in sessions(for: device) where !mirror.isFullDevice {
             mirror.stop(failure: ADBError.appUserChanged.localizedDescription)
         }
         if refresh { refreshAppManager(on: device) }
@@ -629,14 +641,15 @@ public final class SessionManager: ObservableObject {
         }
     }
 
-    func startOrFocus(device: ADBDevice, projection: AppProjection? = nil) {
-        startOrFocus(device: device, projection: projection, retry: nil)
+    func startOrFocus(device: ADBDevice, projection: AppProjection? = nil, desktopHost: DesktopConfiguration? = nil) {
+        startOrFocus(device: device, projection: projection, desktopHost: desktopHost, retry: nil)
     }
 
-    private func startOrFocus(device: ADBDevice, projection: AppProjection?,
+    private func startOrFocus(device: ADBDevice, projection: AppProjection?, desktopHost: DesktopConfiguration? = nil,
                               retry: (previous: MirrorSession, reason: VideoEncoderFailure)?) {
         guard !terminating, !isSwitchingToFull(device) else { return }
-        let key = MirrorSessionKey(device, projection: projection)
+        guard projection?.desktop?.mode != .windows else { return } // Only a desktop can create pane streams.
+        let key = MirrorSessionKey(device, projection: projection, desktopHost: desktopHost != nil)
         if let existing = sessions[key] {
             latestFocusRequest = existing.id
             existing.focus()
@@ -658,7 +671,11 @@ public final class SessionManager: ObservableObject {
         }
         var settings = preferences.load(for: device)
         var target = projection
-        if let app = target?.app {
+        if let desktopHost {
+            guard projection == nil, desktopHost.mode == .windows, desktopHost.isValid,
+                  canChooseApp(on: device) else { return }
+            settings = settings.applyingAppOptions(desktopHost.applying(to: appOptions(for: device)))
+        } else if let app = target?.app {
             guard app.canLaunch else {
                 failures[device.id] = "该应用没有可用的启动入口"
                 return
@@ -692,7 +709,7 @@ public final class SessionManager: ObservableObject {
         }
         let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: target,
                                    initiallyMuted: retry?.previous.isAudioMuted ?? (autoMuteAdditionalWindows && !sessions.isEmpty),
-                                   owner: self, retryReason: retry?.reason)
+                                   owner: self, retryReason: retry?.reason, desktopHost: desktopHost)
         failures[device.id] = nil
         if retry == nil || latestFocusRequest == retry?.previous.id { latestFocusRequest = mirror.id }
         sessions[key] = mirror
@@ -761,7 +778,12 @@ public final class SessionManager: ObservableObject {
     func didFinish(_ mirror: MirrorSession, failure: String?) {
         if let parent = mirror.desktopParent {
             parent.desktopChildren.removeAll { $0 === mirror }
-            if parent.isCurrent, let failure { parent.showDesktopFailure(failure) }
+            if parent.isCurrent {
+                if let failure { parent.showDesktopFailure(failure) }
+                if let app = mirror.reopenWhenClosed, !parent.openDesktopApp(app) {
+                    parent.showDesktopFailure("应用状态已变化，请刷新应用列表后重试")
+                }
+            }
             return
         }
         let restart = pendingRestarts.removeValue(forKey: mirror.id)
@@ -789,6 +811,8 @@ public final class SessionManager: ObservableObject {
                 if isOnline(mirror.device) {
                     startOrFocus(device: mirror.device)
                 }
+            case .desktop(let configuration):
+                startDesktop(on: mirror.device, configuration: configuration)
             case .retryH264(let reason):
                 var projection = mirror.projection
                 // A MuMu force-stop, if requested, has already happened on the first attempt.

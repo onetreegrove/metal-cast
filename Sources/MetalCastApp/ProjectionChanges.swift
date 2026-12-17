@@ -82,7 +82,7 @@ extension SessionManager {
         for mirror in orderedSessions where mirror.isCurrent {
             let serial = mirror.device.serial
             let full = next.effective(.init(serial: serial, mode: .full)).fullOptions(protected: next.protected(serial))
-            let mustStop = mirror.projection != nil ? next.protected(serial) :
+            let mustStop = !mirror.isFullDevice ? next.protected(serial) :
                 (mirror.options.readOnlyMode != full.readOnlyMode || mirror.options.clipboardAllowed != full.clipboardAllowed)
             if mustStop { impact.stops[mirror.id] = mirror.title }
         }

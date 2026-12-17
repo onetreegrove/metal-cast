@@ -253,3 +253,62 @@ extension RemoteDesktopTests {
         #expect(snapshot[6]?.packages == ["app.first"] && snapshot[8]?.packages == ["app.second"])
     }
 }
+extension RemoteDesktopTests {
+    @Test("A desktop can start without a catalog, foreground app, encoder or video display",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func emptyDesktop() async throws {
+        _ = NSApplication.shared
+        let suite = "MetalCast.EmptyDesktop.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let exe = dir.appendingPathComponent("mock-adb")
+        let script = """
+        #!/bin/sh
+        shift 2
+        echo "$*" >> "\(dir.path)/commands"
+        case "$*" in
+          "-t 42 shell am get-current-user") echo 7 ;;
+          *) exit 1 ;;
+        esac
+        """
+        try script.write(to: exe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+        let adb = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
+        let manager = SessionManager(defaults: defaults, appService: adb) { _ in }
+        manager.applyDeviceList([phone], generation: 1)
+        manager.preferences.setProtection(true, serial: phone.serial)
+        #expect(!manager.startDesktop(on: phone))
+        manager.preferences.setProtection(false, serial: phone.serial)
+        try #require(manager.startDesktop(on: phone))
+        let root = try #require(manager.desktop(for: phone))
+        defer { root.stop() }
+        await root.launch(presentWindow: false)
+        try #require(root.isCurrent && root.canControl && root.desktopUser == 7)
+        #expect(root.desktopPanes.isEmpty && root.activePane == nil && root.desktopPackages.isEmpty)
+        #expect(!root.isFullDevice && !root.canStopProjectedApp && root.desktopHost?.mode == .windows)
+        #expect(root.displayID == nil && root.connection == nil && root.currentSocketName == nil)
+        #expect(manager.mode(for: phone) == .desktop && manager.session(for: phone) == nil)
+        #expect(manager.recentAppIDs(for: phone).isEmpty && manager.cachedCatalog(for: phone) == nil)
+        #expect(!root.openDesktopApp(first) && !manager.startDesktop(on: phone))
+        let controller = try #require(root.mirrorWindowController)
+        let canvas = try #require(root.canvas)
+        let content = try #require(controller.window?.contentView)
+        content.layoutSubtreeIfNeeded()
+        #expect(canvas.subviews.count == 1 && canvas.subviews.first?.bounds.size == canvas.bounds.size)
+        #expect(content.subviews.contains { !$0.isHidden && $0.frame.height == DesktopCanvas.barHeight })
+        controller.toolbarDidClickBack()
+        controller.toolbarDidClickScreenshot()
+        manager.startOrFocus(device: phone)
+        #expect(manager.sessions.count == 1 && manager.session(for: phone) == nil)
+        let commands = try String(contentsOf: dir.appendingPathComponent("commands"), encoding: .utf8)
+        #expect(commands == "-t 42 shell am get-current-user\n")
+        manager.applyDeviceList([], generation: 2)
+        await root.cleanupTask?.value
+        #expect(manager.sessions.isEmpty && root.mirrorWindowController == nil)
+    }
+}

@@ -339,7 +339,7 @@ extension AppProjectionSmokeTests {
     }
 }
 extension AppProjectionSmokeTests {
-    @Test("Two live desktop panes, icons, tiling, dragging, resizing, and cleanup",
+    @Test("Empty desktop, independent live windows, minimize, restore, close and reopen",
           .enabled(if: ProcessInfo.processInfo.environment["METALCAST_PANES_TRANSPORT"] != nil))
     func liveDesktopPanes() async throws {
         _ = NSApplication.shared
@@ -370,26 +370,50 @@ extension AppProjectionSmokeTests {
             try #require(condition(), "Timed out waiting for desktop. \(manager.failures)")
         }
         do {
-            try #require(manager.startDesktop(on: device, app: settings, configuration: .init(longEdge: 1600, mode: .windows)))
+            try #require(manager.startDesktop(on: device, configuration: .init(longEdge: 1600, mode: .windows)))
             let root = try #require(manager.desktop(for: device))
             try await waitUntil { root.canControl }
             let canvas = try #require(root.canvas)
             let window = try #require(root.mirrorWindowController?.window)
             window.setContentSize(.init(width: 1100, height: 692))
+            #expect(root.activePane == nil && root.desktopPanes.isEmpty && root.projection == nil)
+            #expect(root.displayID == nil && root.connection == nil && manager.session(for: device) == nil)
+            #expect(manager.mode(for: device) == .desktop && root.desktopUser == settings.space.user)
+            #expect(root.mirrorWindowController?.mtkView == nil && root.mirrorWindowController?.rendererReady == false)
+            print("[Desktop] empty desktop ready, no app display")
+            try #require(root.openDesktopApp(settings))
+            let primary = try #require(root.desktopChildren.first)
+            try await waitUntil { primary.canControl }
+            let a = try #require(canvas.pane(for: primary))
+            func click(_ title: String, on pane: DesktopPane) throws {
+                let button = try #require(pane.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip?.hasPrefix(title) == true })
+                let point = pane.convert(CGPoint(x: button.frame.midX, y: button.frame.midY), to: canvas)
+                try #require(pane.hitTest(point) === button)
+                button.performClick(nil)
+            }
+            let original = a.frame
+            try click("最大化", on: a)
+            #expect(primary.isPaneMaximized && a.frame.width > original.width)
+            try click("最小化", on: a)
+            #expect(primary.isPaneMinimized && a.isHidden && root.activePane == nil && primary.canControl)
+            primary.activateDesktopPane()
+            #expect(primary.isPaneMaximized && !primary.isPaneMinimized && !a.isHidden && root.activePane === primary)
+            try click("还原", on: a)
+            #expect(a.frame == original && !primary.isPaneMaximized)
+            canvas.tile()
             try #require(root.openDesktopApp(clock))
-            let child = try #require(root.desktopChildren.first)
+            let child = try #require(root.desktopChildren.last)
             try await waitUntil { child.canControl && root.canControl }
-            let a = try #require(canvas.pane(for: root))
             let b = try #require(canvas.pane(for: child))
             try #require(a.video.window === window && b.video.window === window)
             try #require(!a.frame.intersects(b.frame))
             let state = try await displays(device)
-            let first = try #require(root.displayID), second = try #require(child.displayID)
+            let first = try #require(primary.displayID), second = try #require(child.displayID)
             #expect(first > 0 && second > 0 && first != second && state.main == before.main)
             #expect(state.displayIDs[settings.packageName] == first && state.displayIDs[clock.packageName] == second)
             print("[Panes] #\(first) and #\(second), tiled \(a.frame) \(b.frame)")
             try #require(root.openDesktopApp(settings))
-            #expect(root.activePane === root && root.desktopChildren.count == 1 && manager.sessions.count == 1)
+            #expect(root.activePane === primary && root.desktopChildren.count == 2 && manager.sessions.count == 1)
             let start = b.frame
             func drag(_ point: CGPoint, _ dx: CGFloat, _ dy: CGFloat) throws {
                 let pos = canvas.convert(point, to: nil)
@@ -422,6 +446,31 @@ extension AppProjectionSmokeTests {
             #expect(b.frame.width == start.width - 96)
             canvas.tile()
             #expect(b.frame == start && !a.frame.intersects(b.frame))
+            try click("最小化", on: b)
+            #expect(root.activePane === primary && b.isHidden)
+            try click("最小化", on: a)
+            #expect(root.activePane == nil && root.desktopPanes.count == 2)
+            try #require(root.openDesktopApp(clock))
+            #expect(!b.isHidden && a.isHidden && root.activePane === child)
+            primary.activateDesktopPane()
+            try click("关闭", on: a)
+            await primary.cleanupTask?.value
+            try #require(root.activePane === child && root.isCurrent && child.canControl)
+            #expect(primary.connection == nil && child.displayID == second && root.desktopChildren.count == 1)
+            print("[Desktop] closed first app, second still on #\(second)")
+            try click("关闭", on: b)
+            await child.cleanupTask?.value
+            #expect(root.activePane == nil && root.desktopChildren.isEmpty && root.isStreaming && root.canControl)
+            #expect(manager.desktop(for: device) === root && root.canvas === canvas && canvas.window === window)
+            let empty = try await displays(device)
+            #expect(empty.main == before.main && empty.used.isDisjoint(with: packages))
+            print("[Desktop] closed last app, desktop and taskbar retained")
+            try #require(root.openDesktopApp(settings))
+            let reopened = try #require(root.desktopChildren.first)
+            try await waitUntil { reopened.canControl }
+            #expect(root.activePane === reopened && reopened !== primary && root.canvas === canvas)
+            #expect(reopened.mirrorWindowController?.mtkView.window === window)
+            print("[Desktop] reopened on #\(reopened.displayID ?? -1) in original desktop")
             root.requestUserStop()
             await root.cleanupTask?.value
             #expect(root.desktopChildren.isEmpty && child.connection == nil && manager.sessions.isEmpty)

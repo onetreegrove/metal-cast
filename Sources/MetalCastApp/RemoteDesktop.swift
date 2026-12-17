@@ -44,15 +44,25 @@ extension SessionManager {
     }
 
     @discardableResult
+    func startDesktop(on device: ADBDevice, configuration: DesktopConfiguration = .init(mode: .windows)) -> Bool {
+        guard mode(for: device) == .idle, configuration.isValid, configuration.mode == .windows,
+              canChooseApp(on: device) else { return false }
+        startOrFocus(device: device, desktopHost: configuration)
+        return desktop(for: device)?.isCurrent == true
+    }
+
+    @discardableResult
     func startDesktop(on device: ADBDevice, app: AndroidApp, configuration: DesktopConfiguration) -> Bool {
-        guard mode(for: device) == .idle, configuration.isValid, canChooseApp(on: device),
+        guard configuration.mode != .windows, mode(for: device) == .idle, configuration.isValid, canChooseApp(on: device),
               cachedCatalog(for: device)?.desktopApps().contains(app) == true else { return false }
         startOrFocus(device: device, projection: AppProjection(app: app, screen: .desktop(configuration)))
         return desktop(for: device)?.isCurrent == true
     }
 }
 extension MirrorSession {
-    var desktopPanes: [MirrorSession] { [self] + desktopChildren.filter { $0.phase != .stopping } }
+    var desktopPanes: [MirrorSession] {
+        desktopHost != nil ? desktopChildren.filter { $0.phase != .stopping } : [self]
+    }
     var desktopPackages: Set<String> {
         desktopPanes.reduce(into: Set<String>()) { result, pane in
             result.formUnion(pane.desktopActivities?.packages ?? [])
@@ -72,29 +82,38 @@ extension MirrorSession {
     }
 
     func showDesktopFailure(_ message: String) {
-        activePane.mirrorWindowController?.mtkView.showFeedback(message)
+        if let activePane {
+            activePane.mirrorWindowController?.mtkView.showFeedback(message)
+        } else {
+            canvas?.showFailure(message)
+        }
     }
 
     func openDesktopPane(_ app: AndroidApp) -> Bool {
-        guard desktopParent == nil, let owner = desktopOwner, var target = projection, let canvas else { return false }
+        guard let desktopHost, let owner = desktopOwner, let canvas else { return false }
         if let existing = desktopPanes.first(where: {
             $0.projection?.app.id == app.id || $0.desktopActivities?.packages.contains(app.packageName) == true
         }) {
-            guard existing.canControl, let display = existing.displayID else { return false }
             canvas.activate(existing)
+            if existing.phase == .starting { return true }
+            guard existing.canControl, let display = existing.displayID else { return false }
             if existing.foregroundApp?.id != app.id {
                 existing.launchInPane(app, display: display)
             }
             return true
         }
-        guard !desktopChildren.contains(where: { $0.projection?.app.id == app.id }) else { return false }
-        target.app = app
+        if let closing = desktopChildren.first(where: { $0.projection?.app.id == app.id }) {
+            closing.reopenWhenClosed = app
+            return true
+        }
+        var target = AppProjection(app: app, screen: .desktop(desktopHost))
         target.allowClipboardPaste = owner.appOptions(for: device).allowClipboardPaste &&
             owner.appOptions(for: device, app: app).allowClipboardPaste
         let pane = MirrorSession(device: device, generation: generation, options: options,
                                  projection: target, initiallyMuted: true, owner: owner)
         pane.desktopParent = self
         desktopChildren.append(pane)
+        canvas.prepare(pane)
         pane.start { await $0.launch(presentWindow: false, powerOn: false) }
         return true
     }

@@ -60,7 +60,7 @@ public struct DashboardView: View {
     @State private var showingKeyMapPopover = false
     @State private var diagnosticsSession: MirrorSession?
 
-    private var isAppSession: Bool { session.selectedSession?.projection != nil }
+    private var isAppSession: Bool { session.selectedSession?.isFullDevice == false }
 
     public init() {}
 
@@ -171,7 +171,7 @@ public struct DashboardView: View {
         }
         .onChange(of: session.selectedDevice?.id) { id in
             if id == nil { showingDevice = false }
-            settingsMode = session.selectedSession?.projection == nil ? .fullDevice : .appMirror
+            settingsMode = isAppSession ? .appMirror : .fullDevice
             showingKeyMapPopover = false
             expandedToolsID = nil
         }
@@ -574,12 +574,20 @@ public struct DashboardView: View {
     }
 
     private func desktopButton(_ device: ADBDevice, compact: Bool = false) -> some View {
-        Button { desktopDevice = device } label: {
-            Label("远程桌面", systemImage: "desktopcomputer")
+        HStack(spacing: 2) {
+            Button { session.startDesktop(on: device) } label: {
+                Label("远程桌面", systemImage: "desktopcomputer")
+            }
+            .buttonStyle(MCButtonStyle(.secondary, compact: compact))
+            .help(session.preferences.protected(device.serial) ? "请先关闭设备只读保护" : "直接进入自由窗口桌面")
+            Button { desktopDevice = device } label: {
+                Image(systemName: "slider.horizontal.3")
+            }
+            .buttonStyle(MCButtonStyle(.secondary, compact: compact, iconOnly: true))
+            .accessibilityLabel("远程桌面选项")
+            .help("设置桌面布局、分辨率上限和密度")
         }
-        .buttonStyle(MCButtonStyle(.secondary, compact: compact))
         .disabled(!session.canChooseApp(on: device))
-        .help(session.preferences.protected(device.serial) ? "请先关闭设备只读保护" : "使用独立横屏，随窗口调整分辨率")
     }
 
     private func idleDeviceCard(device: ADBDevice) -> some View {
@@ -1129,10 +1137,10 @@ public struct DashboardView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(mirror.projection == nil ? MCTheme.controlWell : MCTheme.accentButton)
+                        .fill(mirror.isFullDevice ? MCTheme.controlWell : MCTheme.accentButton)
                     Image(systemName: mirror.isDesktop ? "desktopcomputer" : (mirror.projection == nil ? "iphone" : "rectangle.on.rectangle"))
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(mirror.projection == nil ? MCTheme.textPrimary : .white)
+                        .foregroundColor(mirror.isFullDevice ? MCTheme.textPrimary : .white)
                 }
                 .frame(width: 38, height: 38)
 
@@ -1170,7 +1178,9 @@ public struct DashboardView: View {
 
                 Spacer(minLength: 8)
 
-                if mirror.isStreaming && stats.width > 0 {
+                if mirror.desktopHost != nil && mirror.isStreaming {
+                    MCPillBadge("\(mirror.desktopPanes.count) 个应用", tone: .accent)
+                } else if mirror.isStreaming && stats.width > 0 {
                     HStack(spacing: 10) {
                         Text("\(stats.width)×\(stats.height)")
                             .foregroundColor(MCTheme.textSecondary)
@@ -1215,12 +1225,14 @@ public struct DashboardView: View {
                             .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
                             .help("投屏设置 · " + mirror.options.videoShortSummary)
                     }
-                    Button(action: onDiagnose) {
-                        Image(systemName: "waveform.path.ecg")
-                            .font(.system(size: 12.5, weight: .medium))
+                    if mirror.desktopHost == nil {
+                        Button(action: onDiagnose) {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                        .help("单窗管线连接诊断")
                     }
-                    .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                    .help("单窗管线连接诊断")
 
                     if showStopButton {
                         Button(mirror.restartPending ? "取消重启" : "停止") { mirror.requestUserStop() }
@@ -1542,7 +1554,7 @@ private struct DeviceSidebarRow: View {
     let onSelect: () -> Void
     @State private var isHovered = false
 
-    private var isAppMode: Bool { sessions.contains { $0.projection != nil } }
+    private var isAppMode: Bool { sessions.contains { !$0.isFullDevice } }
     private var hasStreaming: Bool { sessions.contains(where: \.isStreaming) }
 
     private var badgeInfo: (title: String?, tone: MCPillTone, showDotOnly: Bool) {

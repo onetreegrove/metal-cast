@@ -20,6 +20,8 @@ struct DesktopAppPicker: View {
         self.dismiss = dismiss
     }
 
+    private var launchingHost: Bool { desktop == nil && configuration.mode == .windows }
+
     private var ready: Bool {
         guard model.canChange, session.canChooseApp(on: model.device) else { return false }
         if let desktop { return desktop.canControl }
@@ -40,7 +42,7 @@ struct DesktopAppPicker: View {
 
     var body: some View {
         let recent = session.recentAppIDs(for: model.device)
-        let apps = model.catalog?.desktopApps(user: desktop?.projection?.app.space.user) ?? []
+        let apps = model.catalog?.desktopApps(user: desktop?.desktopUser) ?? []
         let packages = desktop?.desktopPackages ?? []
         let active = Set(apps.filter { packages.contains($0.packageName) }.map(\.id))
         let rows = AppList.rows(apps, active: active, recent: recent, type: .all, query: query)
@@ -81,63 +83,81 @@ struct DesktopAppPicker: View {
                      : "长边上限需在 960 到 4096 像素之间。")
                     .foregroundStyle(configuration.isValid ? MCTheme.textSecondary : MCTheme.warning).font(.caption)
             }
-            HStack {
-                TextField("搜索应用名称或包名", text: $query)
-                    .textFieldStyle(.roundedBorder).focused($searching)
-                    .onSubmit { if let app = rows.first { open(app) } }
-                Button { failure = ""; model.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                    .help("刷新应用列表").disabled(!model.isConnected || model.busy)
-            }
-            if !failure.isEmpty || model.hasError || !model.isConnected {
-                Text(!model.isConnected ? "设备连接已变化，请重新选择设备。" : failure.isEmpty ? model.message : failure)
-                    .foregroundStyle(MCTheme.warning).font(.caption).lineLimit(3)
-            }
-            if let notice = model.catalog?.launchWarning, apps.isEmpty {
-                Text(notice).font(.caption).foregroundStyle(MCTheme.warning).lineLimit(2)
-            }
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(rows) { app in
-                        Button { open(app) } label: {
-                            HStack(spacing: 10) {
-                                DesktopIcon(app: app, device: model.device, adb: session.appService, cache: session.desktopIcons, size: 32)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(app.name).fontWeight(.medium)
-                                    Text(app.packageName).font(.caption).foregroundStyle(MCTheme.textSecondary)
-                                }.lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                if desktop?.activePane.foregroundApp?.id == app.id {
-                                    MCPillBadge("当前", tone: .success)
-                                } else if active.contains(app.id) {
-                                    MCPillBadge("本桌面", tone: .accent)
-                                } else if recent.contains(app.id) {
-                                    MCPillBadge("最近", tone: .neutral)
+            if launchingHost {
+                if !failure.isEmpty { Text(failure).foregroundStyle(MCTheme.warning).font(.caption) }
+                HStack {
+                    Spacer()
+                    Button("进入桌面") {
+                        if session.startDesktop(on: model.device, configuration: configuration) { dismiss() }
+                        else { failure = session.failures[model.device.id] ?? "设备状态已变化，请重试。" }
+                    }
+                    .disabled(!configuration.isValid || !session.canChooseApp(on: model.device))
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(MCButtonStyle(.primary))
+                }
+            } else {
+                HStack {
+                    TextField("搜索应用名称或包名", text: $query)
+                        .textFieldStyle(.roundedBorder).focused($searching)
+                        .onSubmit { if let app = rows.first { open(app) } }
+                    Button { failure = ""; model.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                        .help("刷新应用列表").disabled(!model.isConnected || model.busy)
+                }
+                if !failure.isEmpty || model.hasError || !model.isConnected {
+                    Text(!model.isConnected ? "设备连接已变化，请重新选择设备。" : failure.isEmpty ? model.message : failure)
+                        .foregroundStyle(MCTheme.warning).font(.caption).lineLimit(3)
+                }
+                if let notice = model.catalog?.launchWarning, apps.isEmpty {
+                    Text(notice).font(.caption).foregroundStyle(MCTheme.warning).lineLimit(2)
+                }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(rows) { app in
+                            Button { open(app) } label: {
+                                HStack(spacing: 10) {
+                                    DesktopIcon(app: app, device: model.device, adb: session.appService, cache: session.desktopIcons, size: 32)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(app.name).fontWeight(.medium)
+                                        Text(app.packageName).font(.caption).foregroundStyle(MCTheme.textSecondary)
+                                    }.lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    if desktop?.activePane?.foregroundApp?.id == app.id {
+                                        MCPillBadge("当前", tone: .success)
+                                    } else if active.contains(app.id) {
+                                        MCPillBadge("本桌面", tone: .accent)
+                                    } else if recent.contains(app.id) {
+                                        MCPillBadge("最近", tone: .neutral)
+                                    }
+                                    if app.isSystem { MCPillBadge("系统", tone: .neutral) }
+                                    Image(systemName: "arrow.up.forward").foregroundStyle(MCTheme.accent)
                                 }
-                                if app.isSystem { MCPillBadge("系统", tone: .neutral) }
-                                Image(systemName: "arrow.up.forward").foregroundStyle(MCTheme.accent)
+                                .padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
+                            .buttonStyle(.plain).disabled(!ready)
+                            Divider()
                         }
-                        .buttonStyle(.plain).disabled(!ready)
-                        Divider()
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MCTheme.cardSurface, in: RoundedRectangle(cornerRadius: MCRadius.card))
+                .overlay {
+                    if model.busy { ProgressView().controlSize(.small) }
+                    else if rows.isEmpty { Text("没有匹配的可启动应用").foregroundStyle(MCTheme.textSecondary) }
+                }
+                .id(query)
+                Text("仅显示当前用户的应用。已打开的任务可能移到桌面，关闭桌面会释放其中的任务，请先保存内容。")
+                    .font(.caption).foregroundStyle(MCTheme.textSecondary).fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(MCTheme.cardSurface, in: RoundedRectangle(cornerRadius: MCRadius.card))
-            .overlay {
-                if model.busy { ProgressView().controlSize(.small) }
-                else if rows.isEmpty { Text("没有匹配的可启动应用").foregroundStyle(MCTheme.textSecondary) }
-            }
-            .id(query)
-            Text("仅显示当前用户的应用。已打开的任务可能移到桌面，关闭桌面会释放其中的任务，请先保存内容。")
-                .font(.caption).foregroundStyle(MCTheme.textSecondary).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(18).frame(width: 470, height: desktop == nil ? 530 : 346)
+        .padding(18).frame(width: 470, height: launchingHost ? nil : (desktop == nil ? 530 : 346))
         .foregroundStyle(MCTheme.textPrimary).background(MCTheme.windowBackground)
-        .onAppear {
+        .task(id: launchingHost) {
+            guard !launchingHost else { return }
             searching = true
-            if model.catalog == nil || session.cachedCatalog(for: model.device) == nil { model.refresh(force: false) }
+            let staleUser = desktop != nil && model.catalog?.user != desktop?.desktopUser
+            if !model.busy && (model.catalog == nil || session.cachedCatalog(for: model.device) == nil || staleUser) {
+                model.refresh(force: false)
+            }
         }
         .onChange(of: model.isConnected) { online in if !online { dismiss() } }
     }

@@ -324,7 +324,7 @@ struct AppManagerView: View {
                                 phase: mirror?.phase,
                                 recent: recentIDs.contains(app.id),
                                 onDiagnose: { diagnostics = $0 },
-                                canStart: canStart && (desktop == nil || app.space == desktop?.projection?.app.space),
+                                canStart: canStart && (desktop == nil || app.space == .personal(app.space.user) && app.space.user == desktop?.desktopUser),
                                 onDesktop: desktop != nil,
                                 unavailable: model.catalog?.isUnavailable(app) == true,
                                 onLaunch: { model.launch(app) },

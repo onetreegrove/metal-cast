@@ -123,10 +123,15 @@ final class MirrorSession: ObservableObject, Identifiable {
     let id = UUID()
     let device: ADBDevice
     @Published private(set) var projection: AppProjection?
-    var key: MirrorSessionKey { MirrorSessionKey(device, projection: projection) }
-    var isDesktop: Bool { projection?.desktop != nil }
+    let desktopHost: DesktopConfiguration?
+    private var hostUser: Int?
+    var desktopUser: Int? { isDesktop ? hostUser ?? projection?.app.space.user : nil }
+    var key: MirrorSessionKey { MirrorSessionKey(device, projection: projection, desktopHost: desktopHost != nil) }
+    var isDesktop: Bool { desktopHost != nil || projection?.desktop != nil }
+    var isFullDevice: Bool { projection == nil && desktopHost == nil }
     var desktopModel: AppManagerModel? { isDesktop ? owner?.appManager(for: device) : nil }
     var appTitle: String? {
+        if desktopHost != nil { return "远程桌面" }
         guard let app = projection?.app else { return nil }
         if isDesktop { return "远程桌面 · \(app.name)" }
         guard let badge = app.space.badge, let alias = owner?.copyAlias(for: app, on: device) else { return app.title }
@@ -136,12 +141,26 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var desktopActivities: DesktopActivities?
     // Only the root reserves the device in SessionManager. Pane streams are owned and drained by it.
     weak var desktopParent: MirrorSession?
-    @Published var desktopChildren: [MirrorSession] = []
+    @Published var desktopChildren: [MirrorSession] = [] {
+        didSet {
+            if desktopHost != nil && desktopChildren.isEmpty {
+                displayWatch?.cancel()
+                displayWatch = nil
+            }
+        }
+    }
     @Published var selectedPaneID: UUID?
+    @Published var desktopNotice: String?
     var desktopOwner: SessionManager? { isDesktop ? owner : nil }
     var desktopRoot: MirrorSession { desktopParent ?? self }
-    var activePane: MirrorSession { desktopChildren.first { $0.id == selectedPaneID && $0.isCurrent } ?? self }
-    var usesPanes: Bool { projection?.desktop?.mode == .windows }
+    @Published var isPaneMinimized = false
+    @Published var isPaneMaximized = false
+    var reopenWhenClosed: AndroidApp?
+    var activePane: MirrorSession? {
+        guard desktopHost != nil else { return self }
+        return desktopChildren.first { $0.id == selectedPaneID && $0.isCurrent && !$0.isPaneMinimized }
+    }
+    var usesPanes: Bool { desktopHost != nil || projection?.desktop?.mode == .windows }
     var canvas: DesktopCanvas? { desktopRoot.mirrorWindowController?.desktopCanvas }
 
     private var lastMuMuInput: ContinuousClock.Instant?
@@ -162,7 +181,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     var switchableApps: [AndroidApp] { muMuApps?.targets.map { windowApp($0.app) } ?? [] }
     var visibleAppTitle: String? {
-        if isDesktop { return activePane.foregroundApp.map { "远程桌面 · " + $0.name } ?? "远程桌面" }
+        if isDesktop { return activePane?.foregroundApp.map { "远程桌面 · " + $0.name } ?? "远程桌面" }
         guard let appTitle, let current = foregroundApp, current.id != projection?.app.id else { return appTitle }
         return "\(current.name) · 来自 \(appTitle)"
     }
@@ -229,10 +248,11 @@ final class MirrorSession: ObservableObject, Identifiable {
     var isAudioAvailable: Bool { options.isAudioEnabled && audioPlayer != nil }
     var isAlwaysOnTopActive: Bool { mirrorWindowController?.isAlwaysOnTop ?? liveOptions.alwaysOnTop }
     var activeKeyMapName: String? {
-        guard projection == nil, liveOptions.keyMapEnabled, !options.readOnlyMode else { return nil }
+        guard isFullDevice, liveOptions.keyMapEnabled, !options.readOnlyMode else { return nil }
         return KeyMapManager.shared.preset(for: liveOptions.presetID)?.shortTitle
     }
     var displayModeDescription: String {
+        if desktopHost != nil { return "自由窗口 · \(desktopPanes.count) 个应用" }
         guard let projection else { return "主屏幕 (Display #0)" }
         switch projection.screen {
         case .desktop:
@@ -246,7 +266,8 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
          projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager,
-         retryReason: VideoEncoderFailure? = nil) {
+         retryReason: VideoEncoderFailure? = nil, desktopHost: DesktopConfiguration? = nil) {
+        self.desktopHost = desktopHost
         self.adb = owner.appService
         self.installationAtLaunch = projection.flatMap { owner.cachedCatalog(for: device)?.muMuInstallations[$0.app.id] }
         self.retryReason = retryReason
@@ -254,7 +275,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         self.generation = generation
         self.projection = projection
         self.displayLease = (projection?.screen == .muMuNative || projection?.screen == .muMuVirtual) ? DisplayInputLease() : nil
-        self.options = projection == nil ? options : options.forAppDisplay()
+        self.options = projection == nil && desktopHost == nil ? options : options.forAppDisplay()
         self.liveOptions = self.options
         self.liveTelemetry = LiveStreamTelemetry(codecName: VideoEncoders.name(self.options.selectedCodec))
         self.initiallyMuted = initiallyMuted
@@ -275,10 +296,10 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     @discardableResult
     func openDesktopApp(_ app: AndroidApp) -> Bool {
-        guard isDesktop, canControl, let owner, owner.canChooseApp(on: device),
-              let displayID, displayID > 0, let user = projection?.app.space.user,
-              owner.cachedCatalog(for: device)?.desktopApps(user: user).contains(app) == true else { return false }
-        if usesPanes { return openDesktopPane(app) }
+        guard isDesktop, desktopParent == nil, canControl, let owner, owner.canChooseApp(on: device),
+              let user = desktopUser, owner.cachedCatalog(for: device)?.desktopApps(user: user).contains(app) == true else { return false }
+        if desktopHost != nil { return openDesktopPane(app) }
+        guard let displayID, displayID > 0 else { return false }
         launchInstance(app, display: displayID, restart: false)
         return true
     }
@@ -506,9 +527,12 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func refreshAppPreferences() {
+        if desktopHost != nil {
+            desktopChildren.forEach { $0.refreshAppPreferences() }
+            return
+        }
         guard let owner, let projection else { return }
         if isDesktop {
-            desktopChildren.forEach { $0.refreshAppPreferences() }
             let base = owner.appOptions(for: device)
             let allow = foregroundApp.map { owner.appOptions(for: device, app: $0).allowClipboardPaste } ?? false
             applyAppInput(base.allowClipboardPaste && allow && !foregroundCheckFailed)
@@ -537,7 +561,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func applyLiveOptions(_ settings: MirrorLaunchOptions) {
-        let next = projection == nil ? settings : settings.forAppDisplay()
+        let next = isFullDevice ? settings : settings.forAppDisplay()
         let previous = liveOptions
         // Never let a settings refresh replace the launch snapshot or current window state.
         liveOptions.rightClickAction = next.rightClickAction
@@ -551,7 +575,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func updateKeyMapProfile() {
-        guard projection == nil, !options.readOnlyMode, let window = mirrorWindowController else { return }
+        guard isFullDevice, !options.readOnlyMode, let window = mirrorWindowController else { return }
         let library = KeyMapManager.shared
         let preset = liveOptions.keyMapEnabled ? library.preset(for: liveOptions.presetID) : nil
         let profile = preset.flatMap { library.loadProfile(from: $0.filePath) }
@@ -601,7 +625,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func toggleLiveScreenPower() {
-        guard projection == nil, canControl else { return }
+        guard isFullDevice, canControl else { return }
         let nextOff = !isScreenOffState
         mirrorWindowController?.setScreenPowerVisual(isOff: nextOff)
         mirrorWindowController?.toolbarDidToggleScreenPower(nextOff)
@@ -611,13 +635,13 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard isStreaming, let controller = mirrorWindowController else { return }
         let nextPin = !controller.isAlwaysOnTop
         controller.setAlwaysOnTop(nextPin)
-        controller.mtkView.showFeedback(nextPin ? "窗口已置顶" : "已取消窗口置顶", symbolName: "pin.fill")
+        activePane?.mirrorWindowController?.mtkView.showFeedback(nextPin ? "窗口已置顶" : "已取消窗口置顶", symbolName: "pin.fill")
         objectWillChange.send()
         owner?.objectWillChange.send()
     }
 
     func openLiveAutoClickPanel() {
-        guard projection == nil, isStreaming else { return }
+        guard isFullDevice, isStreaming else { return }
         mirrorWindowController?.toolbarDidToggleAutoClicker()
     }
 
@@ -678,9 +702,35 @@ final class MirrorSession: ObservableObject, Identifiable {
         stop(failure: prefix + (failure?.message(codec: options.selectedCodec) ?? detail))
     }
 
+    /// The desktop reserves the device, but owns no display, encoder, socket or foreground application.
+    private func launchDesktopHost(_ configuration: DesktopConfiguration) async {
+        do {
+            let user = try await adb.activeAppUser(on: device)
+            guard isCurrent, !Task.isCancelled else { return }
+            hostUser = user
+            let controller = MirrorWindowController(
+                serial: device.serial, deviceName: title, desktopHost: configuration,
+                width: 1920, height: 1080, isAudioEnabled: false, layout: options.layout ?? .init()
+            )
+            mirrorWindowController = controller
+            controller.bind(to: self)
+            controller.setAlwaysOnTop(options.alwaysOnTop)
+            controller.onClose = { [weak self] in self?.stop() }
+            statusMessage = "桌面已就绪"
+            phase = .streaming
+            if presentWindow { focus() }
+        } catch {
+            if isCurrent { stop(failure: error.localizedDescription) }
+        }
+    }
+
     func launch(presentWindow: Bool = true, powerOn: Bool = true) async {
         self.presentWindow = presentWindow
         guard isCurrent, let clipboard = owner?.clipboard else { return }
+        if let configuration = desktopHost {
+            await launchDesktopHost(configuration)
+            return
+        }
         let launchControl = !options.readOnlyMode
         let launchClipboard = options.clipboardAllowed
         audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
@@ -1051,7 +1101,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         phase = .streaming
         if isDesktop { mirrorWindowController?.scheduleDesktopResize() }
         updateStreamingStatus()
-        if desktopParent != nil { activateDesktopPane() }
+        if desktopParent != nil { canvas?.refreshTitles() }
         if presentWindow, let owner {
             let frames = owner.sessions.values.compactMap { other in
                 other !== self && other.isStreaming ? other.mirrorWindowController?.window?.frame : nil
@@ -1097,6 +1147,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         if restartPending { return "取消重启" }
         if phase == .starting { return "取消连接" }
         if phase == .stopping { return "停止中" }
+        if desktopParent != nil { return "关闭此窗口" }
         if isDesktop { return "关闭远程桌面" }
         guard let app = projection?.app, let owner else { return "停止投屏" }
         switch owner.appOptions(for: device, app: app).closePolicy {
