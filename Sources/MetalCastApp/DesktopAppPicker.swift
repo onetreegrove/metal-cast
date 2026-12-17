@@ -8,7 +8,7 @@ struct DesktopAppPicker: View {
     @ObservedObject private var session: SessionManager
     private let desktop: MirrorSession?
     private let dismiss: () -> Void
-    @State private var configuration = DesktopConfiguration()
+    @State private var configuration = DesktopConfiguration(mode: .windows)
     @State private var query = ""
     @State private var failure = ""
     @FocusState private var searching: Bool
@@ -41,8 +41,8 @@ struct DesktopAppPicker: View {
     var body: some View {
         let recent = session.recentAppIDs(for: model.device)
         let apps = model.catalog?.desktopApps(user: desktop?.projection?.app.space.user) ?? []
-        let state = desktop?.desktopActivities
-        let active = Set(apps.filter { state?.packages.contains($0.packageName) == true }.map(\.id))
+        let packages = desktop?.desktopPackages ?? []
+        let active = Set(apps.filter { packages.contains($0.packageName) }.map(\.id))
         let rows = AppList.rows(apps, active: active, recent: recent, type: .all, query: query)
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -55,6 +55,11 @@ struct DesktopAppPicker: View {
                 Button("取消", action: dismiss).keyboardShortcut(.cancelAction)
             }
             if desktop == nil {
+                Picker("桌面布局", selection: $configuration.mode) {
+                    Text("自由窗口").tag(DesktopConfiguration.Mode.windows)
+                    Text("同屏切换").tag(DesktopConfiguration.Mode.shared)
+                    Text("系统自由窗口").tag(DesktopConfiguration.Mode.native)
+                }.pickerStyle(.segmented)
                 HStack {
                     Text("自适应长边上限")
                     TextField("像素", value: $configuration.longEdge, format: .number.grouping(.never))
@@ -72,7 +77,7 @@ struct DesktopAppPicker: View {
                     }.fixedSize()
                 }
                 Text(configuration.isValid
-                     ? "选择首个应用，在独立横屏中打开。拖动窗口可调整分辨率，按 ⌘K 切换应用。"
+                     ? configuration.mode.hint
                      : "长边上限需在 960 到 4096 像素之间。")
                     .foregroundStyle(configuration.isValid ? MCTheme.textSecondary : MCTheme.warning).font(.caption)
             }
@@ -95,12 +100,13 @@ struct DesktopAppPicker: View {
                     ForEach(rows) { app in
                         Button { open(app) } label: {
                             HStack(spacing: 10) {
+                                DesktopIcon(app: app, device: model.device, adb: session.appService, cache: session.desktopIcons, size: 32)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(app.name).fontWeight(.medium)
                                     Text(app.packageName).font(.caption).foregroundStyle(MCTheme.textSecondary)
                                 }.lineLimit(1).truncationMode(.middle)
                                 Spacer()
-                                if state?.foreground == app.packageName {
+                                if desktop?.activePane.foregroundApp?.id == app.id {
                                     MCPillBadge("当前", tone: .success)
                                 } else if active.contains(app.id) {
                                     MCPillBadge("本桌面", tone: .accent)
@@ -127,12 +133,21 @@ struct DesktopAppPicker: View {
             Text("仅显示当前用户的应用。已打开的任务可能移到桌面，关闭桌面会释放其中的任务，请先保存内容。")
                 .font(.caption).foregroundStyle(MCTheme.textSecondary).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(18).frame(width: 470, height: desktop == nil ? 488 : 346)
+        .padding(18).frame(width: 470, height: desktop == nil ? 530 : 346)
         .foregroundStyle(MCTheme.textPrimary).background(MCTheme.windowBackground)
         .onAppear {
             searching = true
             if model.catalog == nil || session.cachedCatalog(for: model.device) == nil { model.refresh(force: false) }
         }
         .onChange(of: model.isConnected) { online in if !online { dismiss() } }
+    }
+}
+private extension DesktopConfiguration.Mode {
+    var hint: String {
+        switch self {
+        case .windows: return "每个应用使用独立虚拟屏。拖动标题栏移动窗口，拖动右下角缩放。"
+        case .shared: return "所有应用共用一块虚拟屏，按 ⌘K 切换前台应用。"
+        case .native: return "在同一虚拟屏请求 Android 自由窗口。系统不支持时应用可能全屏显示。"
+        }
     }
 }

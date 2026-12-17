@@ -198,3 +198,58 @@ extension RemoteDesktopTests {
         await manager.stopAllAndAwaitCleanup()
     }
 }
+extension RemoteDesktopTests {
+    @Test("Only desktop windows send scrcpy mouse hover and secondary-button events")
+    func pointerPackets() {
+        let desktop = AppProjection(app: first, screen: .desktop(.init(mode: .windows)))
+        let standard = AppProjection(app: first)
+        for (action, code, pressure, button, held) in [
+            (ControlMessage.MouseAction.hover, 7, 0, 0, 0), (.secondaryDown, 0, 255, 2, 2),
+            (.secondaryDrag, 2, 255, 0, 2), (.secondaryUp, 1, 0, 2, 0)
+        ] {
+            let packet = ControlMessage.injectMouse(action: action, position: .init(x: 123, y: 42),
+                                                    resolution: .init(width: 800, height: 600))
+            #expect(desktop.permits(packet) && !standard.permits(packet))
+            var expected = [UInt8](arrayLiteral: 2, UInt8(code))
+            expected += Array(repeating: 255, count: 8)
+            expected += [0, 0, 0, 123, 0, 0, 0, 42, 3, 32, 2, 88]
+            expected += [UInt8(pressure), UInt8(pressure), 0, 0, 0, UInt8(button), 0, 0, 0, UInt8(held)]
+            #expect(packet.serialize() == Data(expected))
+        }
+    }
+
+    @Test("Tile two to six panes without overlap and constrain dragged frames")
+    func layout() {
+        let area = CGRect(x: 6, y: 6, width: 1188, height: 708)
+        for count in 1...6 {
+            let rects = (0..<count).map { DesktopGeometry.tile($0, count: count, in: area) }
+            for (i, rect) in rects.enumerated() {
+                #expect(area.contains(rect))
+                #expect(!rects.prefix(i).contains(where: { rect.intersects($0) }))
+            }
+        }
+        #expect(DesktopGeometry.fit(.init(x: -600, y: -400, width: 2000, height: 1200), in: area) == area)
+        let tiny = DesktopGeometry.fit(.init(x: 2000, y: 3000, width: 1, height: 1), in: area)
+        #expect(area.contains(tiny) && tiny.width >= 210 && tiny.height >= 142)
+        #expect(tiny.maxX == area.maxX && tiny.maxY == area.maxY)
+    }
+}
+extension RemoteDesktopTests {
+    @Test("One activity snapshot binds windowing mode to each pane, excluding the physical display")
+    func desktopModes() throws {
+        let sample = """
+        0
+        Display #6 (activities from top to bottom):
+          * Task{c1 #17 type=standard U=0 visible=true mode=freeform translucent=false sz=1}
+            topResumedActivity=ActivityRecord{a u0 app.first/.Main t17}
+        Display #8 (activities from top to bottom):
+          * Task{c2 #22 type=standard U=0 visible=true mode=fullscreen translucent=false sz=1}
+            topResumedActivity=ActivityRecord{b u0 app.second/.Main t22}
+        Display #0 (activities from top to bottom):
+            topResumedActivity=ActivityRecord{c u0 app.main/.Main t19}
+        """
+        let snapshot = try DesktopActivities.snapshot(sample, displays: [0, 6, 8, 13], user: 0)
+        #expect(snapshot.count == 2 && snapshot[6]?.freeform == true && snapshot[8]?.freeform == false)
+        #expect(snapshot[6]?.packages == ["app.first"] && snapshot[8]?.packages == ["app.second"])
+    }
+}

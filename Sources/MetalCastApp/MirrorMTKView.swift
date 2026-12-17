@@ -130,6 +130,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return
         }
         let location = convert(event.locationInWindow, from: nil)
+        mirror?.activateDesktopPane()
         mirror?.recordMuMuInput()
         inputController.handleMouseDown(at: location, in: bounds.size)
     }
@@ -149,6 +150,11 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         if gameInputController.handleMouseDown(button: 1) {
             return
         }
+        if mirror?.isDesktop == true {
+            mirror?.activateDesktopPane()
+            inputController.desktopMouse(.secondaryDown, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            return
+        }
         switch rightClickAction {
         case .back:
             inputController.sendBack()
@@ -161,6 +167,10 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func rightMouseUp(with event: NSEvent) {
         guard !isReadOnly else { return }
+        if mirror?.isDesktop == true {
+            inputController.desktopMouse(.secondaryUp, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            return
+        }
         if gameInputController.handleMouseUp(button: 1) {
             return
         }
@@ -183,6 +193,13 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func mouseMoved(with event: NSEvent) {
         guard !isReadOnly else { return }
+        if mirror?.isDesktop == true {
+            // Multiple tracking areas can overlap. Only forward moves to the visible pane.
+            guard let window, window.isKeyWindow, event.window === window, let content = window.contentView,
+                  content.hitTest(content.convert(event.locationInWindow, from: nil)) === self else { return }
+            inputController.desktopMouse(.hover, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            return
+        }
         if gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY) {
             return
         }
@@ -200,6 +217,10 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func rightMouseDragged(with event: NSEvent) {
         guard !isReadOnly else { return }
+        if mirror?.isDesktop == true {
+            inputController.desktopMouse(.secondaryDrag, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            return
+        }
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
             if gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY) {
                 return

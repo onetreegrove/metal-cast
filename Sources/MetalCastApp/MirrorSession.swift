@@ -134,6 +134,15 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     @Published private(set) var muMuApps: MuMuAppStack?
     @Published private(set) var desktopActivities: DesktopActivities?
+    // Only the root reserves the device in SessionManager. Pane streams are owned and drained by it.
+    weak var desktopParent: MirrorSession?
+    @Published var desktopChildren: [MirrorSession] = []
+    @Published var selectedPaneID: UUID?
+    var desktopOwner: SessionManager? { isDesktop ? owner : nil }
+    var desktopRoot: MirrorSession { desktopParent ?? self }
+    var activePane: MirrorSession { desktopChildren.first { $0.id == selectedPaneID && $0.isCurrent } ?? self }
+    var usesPanes: Bool { projection?.desktop?.mode == .windows }
+    var canvas: DesktopCanvas? { desktopRoot.mirrorWindowController?.desktopCanvas }
 
     private var lastMuMuInput: ContinuousClock.Instant?
     private var borrowedTasks: [MuMuAppStack.Target] = []
@@ -153,7 +162,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     var switchableApps: [AndroidApp] { muMuApps?.targets.map { windowApp($0.app) } ?? [] }
     var visibleAppTitle: String? {
-        if isDesktop { return foregroundApp.map { "远程桌面 · " + $0.name } ?? "远程桌面" }
+        if isDesktop { return activePane.foregroundApp.map { "远程桌面 · " + $0.name } ?? "远程桌面" }
         guard let appTitle, let current = foregroundApp, current.id != projection?.app.id else { return appTitle }
         return "\(current.name) · 来自 \(appTitle)"
     }
@@ -269,6 +278,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard isDesktop, canControl, let owner, owner.canChooseApp(on: device),
               let displayID, displayID > 0, let user = projection?.app.space.user,
               owner.cachedCatalog(for: device)?.desktopApps(user: user).contains(app) == true else { return false }
+        if usesPanes { return openDesktopPane(app) }
         launchInstance(app, display: displayID, restart: false)
         return true
     }
@@ -378,6 +388,12 @@ final class MirrorSession: ObservableObject, Identifiable {
         lastMuMuInput = .now
     }
 
+    func launchInPane(_ app: AndroidApp, display: Int) {
+        guard usesPanes, canControl, display > 0, displayID == display,
+              app.space == projection?.app.space else { return }
+        launchInstance(app, display: display, restart: false)
+    }
+
     private func launchInstance(_ app: AndroidApp, display: Int, restart: Bool) {
         guard instanceTask == nil, !isDesktop || (!restart && displayID == display) else { return }
         if isStreaming {
@@ -394,7 +410,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 if self.isCurrent {
                     self.mirrorWindowController?.mtkView.isReadOnly = self.options.readOnlyMode
                     if self.isDesktop {
-                        self.watchDesktop(display: display, user: app.space.user)
+                        self.desktopRoot.watchDesktop(user: app.space.user)
                         self.owner?.objectWillChange.send()
                     }
                 }
@@ -405,7 +421,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                     try await service.verifyMuMuDisplay(display, app: app, on: self.device)
                 }
                 try await service.launchInstance(app, on: self.device, display: display, restart: restart,
-                                                 followMuMuIntents: self.projection?.screen == .muMuVirtual || self.projection?.screen == .muMuNative)
+                                                 followMuMuIntents: self.projection?.screen == .muMuVirtual || self.projection?.screen == .muMuNative,
+                                                 freeform: self.projection?.desktop?.mode == .native)
                 guard self.isCurrent else { return }
                 if self.projection?.screen == .muMuVirtual, self.displayWatch == nil {
                     self.watchMuMuDisplay(display, app: app)
@@ -441,31 +458,42 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
-    private func watchDesktop(display: Int, user: Int) {
+    private func watchDesktop(user: Int) {
         displayWatch?.cancel()
-        displayWatch = Task { [weak self, device, adb] in
-            while !Task.isCancelled {
-                do {
-                    let next = try await adb.desktopActivities(on: device, display: display, user: user)
-                    guard !Task.isCancelled, let self, isCurrent else { return }
-                    if next != desktopActivities || foregroundCheckFailed {
-                        foregroundCheckFailed = false
-                        desktopActivities = next
-                        refreshAppPreferences()
-                        mirrorWindowController?.updateDeviceName(title)
-                        owner?.objectWillChange.send()
-                    }
-                } catch {
-                    guard !Task.isCancelled, let self, isCurrent else { return }
-                    if case ADBError.appUserChanged = error {
-                        owner?.appUserChanged(on: device)
-                        return
-                    }
-                    foregroundCheckFailed = true
-                    applyAppInput(false)
-                }
+        displayWatch = Task { [weak self] in
+            while !Task.isCancelled, self?.isCurrent == true {
+                await self?.pollDesktop(user: user)
                 try? await Task.sleep(for: .seconds(1))
             }
+        }
+    }
+
+    private func pollDesktop(user: Int) async {
+        let panes = desktopPanes.filter { $0.isCurrent && $0.instanceTask == nil && $0.displayID != nil }
+        guard !panes.isEmpty else { return }
+        var states = [Int: DesktopActivities]()
+        do {
+            states = try await adb.desktopActivities(on: device, displays: Set(panes.compactMap(\.displayID)), user: user)
+        } catch ADBError.appUserChanged {
+            if isCurrent, !Task.isCancelled { owner?.appUserChanged(on: device) }
+            return
+        } catch {
+            // Unknown foreground: keep the display, but withhold manual clipboard input.
+        }
+        guard isCurrent, !Task.isCancelled else { return }
+        for pane in panes where pane.isCurrent && pane.instanceTask == nil {
+            guard let display = pane.displayID, let next = states[display] else {
+                pane.foregroundCheckFailed = true
+                pane.applyAppInput(false)
+                continue
+            }
+            guard next != pane.desktopActivities || pane.foregroundCheckFailed else { continue }
+            pane.foregroundCheckFailed = false
+            pane.desktopActivities = next
+            pane.refreshAppPreferences()
+            if pane !== self { objectWillChange.send() }
+            owner?.objectWillChange.send()
+            canvas?.refreshTitles()
         }
     }
 
@@ -480,6 +508,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     func refreshAppPreferences() {
         guard let owner, let projection else { return }
         if isDesktop {
+            desktopChildren.forEach { $0.refreshAppPreferences() }
             let base = owner.appOptions(for: device)
             let allow = foregroundApp.map { owner.appOptions(for: device, app: $0).allowClipboardPaste } ?? false
             applyAppInput(base.allowClipboardPaste && allow && !foregroundCheckFailed)
@@ -743,7 +772,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 height: isDesktop ? (options.appDisplay?.oriented.height ?? 1080) : 1600,
                 isReadOnly: options.readOnlyMode,
                 isAudioEnabled: options.isAudioEnabled,
-                layout: options.layout ?? .init()
+                layout: options.layout ?? .init(),
+                embedded: desktopParent != nil
             )
             self.mirrorWindowController = winController
             winController.bind(to: self)
@@ -1021,6 +1051,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         phase = .streaming
         if isDesktop { mirrorWindowController?.scheduleDesktopResize() }
         updateStreamingStatus()
+        if desktopParent != nil { activateDesktopPane() }
         if presentWindow, let owner {
             let frames = owner.sessions.values.compactMap { other in
                 other !== self && other.isStreaming ? other.mirrorWindowController?.window?.frame : nil
@@ -1049,6 +1080,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func focus() {
+        if let desktopParent { activateDesktopPane(); desktopParent.focus(); return }
         guard isStreaming, let window = mirrorWindowController?.window else { return }
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
@@ -1122,6 +1154,9 @@ final class MirrorSession: ObservableObject, Identifiable {
             }
         }
         phase = .stopping
+        let panes = desktopChildren
+        for pane in panes { pane.stop() }
+        desktopParent?.canvas?.detach(self)
         hasControlChannel = false
         let launch = launchTask
         launchTask = nil
@@ -1152,6 +1187,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         cleanupTask = Task { [self] in
             await launch?.value
             await instance?.value
+            for pane in panes { await pane.cleanupTask?.value }
             var finalFailure = failure
             if let task = appStopTask {
                 let timeout = Task {

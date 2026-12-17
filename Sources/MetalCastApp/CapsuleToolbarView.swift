@@ -34,8 +34,6 @@ public final class DockToolbarView: NSVisualEffectView {
     private var isReadOnly = false
     private var appDisplay = false
     private var muMu = false
-    private var desktop = false
-    var onDesktopApps: (() -> Void)?
     private weak var switchButton: ToolBarButton?
     var appSwitchAvailable = false {
         didSet { switchButton?.activeTone = appSwitchAvailable ? .accent : .none }
@@ -116,11 +114,10 @@ public final class DockToolbarView: NSVisualEffectView {
         delegate?.toolbarDidToggleScreenPower(nextState)
     }
 
-    public init(position: DockToolbarPosition = .right, appDisplay: Bool = false, muMu: Bool = false, desktop: Bool = false) {
+    public init(position: DockToolbarPosition = .right, appDisplay: Bool = false, muMu: Bool = false) {
         self.position = position
         self.appDisplay = appDisplay
         self.muMu = muMu
-        self.desktop = desktop
         super.init(frame: .zero)
         setupUI()
     }
@@ -365,18 +362,6 @@ public final class DockToolbarView: NSVisualEffectView {
         }
         pinButton = pinBtn
         setPinned(pinned)
-
-        if desktop {
-            let apps = createButton(systemName: "square.grid.2x2.fill", fallbackText: "应用", tooltip: "打开或切换桌面应用 (⌘K)") { [weak self] in
-                self?.onDesktopApps?()
-            }
-            apps.activeTone = .accent
-            controlButtons = [apps, backBtn]
-            applyReadOnlyState()
-            let items: [NSView] = [apps, backBtn, sep1, snapBtn, pinBtn, sep2, posBtn, hideBtn]
-            items.forEach { stackView.addArrangedSubview($0) }
-            return
-        }
 
         if appDisplay {
             let reopen = createButton(systemName: "rectangle.portrait.and.arrow.right", fallbackText: "↗", tooltip: muMu ? "回到原投屏应用" : "重新打开所选应用") { [weak self] in

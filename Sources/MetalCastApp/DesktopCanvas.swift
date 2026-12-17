@@ -1,0 +1,292 @@
+import AppKit
+
+/// Geometry in the Mac canvas is independent of both backing scale and Android density.
+enum DesktopGeometry {
+    static let gap: CGFloat = 6
+    static let title: CGFloat = 30
+
+    static func fit(_ proposed: CGRect, in area: CGRect) -> CGRect {
+        let w = min(area.width, max(210, proposed.width))
+        let h = min(area.height, max(142, proposed.height))
+        let x = max(area.minX, min(proposed.minX, area.maxX - w))
+        let y = max(area.minY, min(proposed.minY, area.maxY - h))
+        return CGRect(x: x, y: y, width: w, height: h).integral
+    }
+
+    static func tile(_ index: Int, count: Int, in area: CGRect) -> CGRect {
+        guard count > 0, index >= 0, index < count else { return .zero }
+        let cols = Int(ceil(sqrt(Double(count))))
+        let rows = (count + cols - 1) / cols
+        let row = index / cols, column = index % cols
+        let inRow = min(cols, count - row * cols)
+        let w = floor((area.width + gap) / CGFloat(inRow))
+        let h = floor((area.height + gap) / CGFloat(rows))
+        return fit(CGRect(x: area.minX + CGFloat(column) * w, y: area.minY + CGFloat(row) * h,
+                          width: w - gap, height: h - gap), in: area)
+    }
+}
+
+final class DesktopCanvas: NSView {
+    static let barHeight: CGFloat = 48
+    static func extraHeight(for mode: DesktopConfiguration.Mode) -> CGFloat {
+        barHeight + (mode == .windows ? 42 + DesktopGeometry.title + 2 * DesktopGeometry.gap + 2 : 0)
+    }
+    private weak var root: MirrorSession?
+    private var panes: [DesktopPane] = []
+    private var tiled = true
+    override var isFlipped: Bool { true }
+    private var workArea: CGRect { bounds.insetBy(dx: DesktopGeometry.gap, dy: DesktopGeometry.gap) }
+
+    init(root: MirrorSession) {
+        self.root = root
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor(srgbRed: 0.075, green: 0.09, blue: 0.124, alpha: 1).cgColor
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func attach(_ session: MirrorSession, video: MirrorMTKView) {
+        guard session.isCurrent, session.desktopRoot === root else { return }
+        let pane = DesktopPane(session: session, video: video)
+        panes.append(pane)
+        addSubview(pane)
+        if session.usesPanes { tile() } else { relayout() }
+        refreshTitles()
+    }
+
+    func detach(_ session: MirrorSession) {
+        guard let pane = pane(for: session) else { return }
+        pane.removeFromSuperview()
+        panes.removeAll { $0 === pane }
+        guard let root, root.isCurrent else { return }
+        if root.selectedPaneID == session.id { activate(root) }
+        relayout()
+    }
+
+    func pane(for session: MirrorSession) -> DesktopPane? { panes.first { $0.session === session } }
+
+    func activate(_ session: MirrorSession) {
+        guard let root, root.isCurrent, session.isCurrent, let pane = pane(for: session) else { return }
+        if root.activePane !== session { root.activePane.mirrorWindowController?.mtkView.endManualInput() }
+        if root.selectedPaneID != session.id { root.selectedPaneID = session.id }
+        if subviews.last !== pane { addSubview(pane, positioned: .above, relativeTo: nil) }
+        if window?.attachedSheet == nil { window?.makeFirstResponder(pane.video) }
+        refreshTitles()
+    }
+
+    func refreshTitles() {
+        for pane in panes { pane.refresh(active: root?.activePane === pane.session) }
+        if let root, let controller = root.mirrorWindowController, controller.deviceName != root.title {
+            controller.updateDeviceName(root.title)
+        }
+    }
+
+    func tile() {
+        tiled = true
+        for pane in panes { pane.restoreFrame = nil }
+        relayout()
+    }
+
+    func zoom(_ session: MirrorSession) {
+        guard let pane = pane(for: session), session.usesPanes else { return }
+        activate(session)
+        tiled = false
+        if pane.restoreFrame != nil || pane.frame == workArea {
+            let old = pane.restoreFrame ?? workArea.insetBy(dx: workArea.width * 0.12, dy: workArea.height * 0.12)
+            pane.restoreFrame = nil
+            pane.place(DesktopGeometry.fit(old, in: workArea))
+        } else {
+            pane.restoreFrame = pane.frame
+            pane.place(workArea)
+        }
+    }
+
+    func move(_ pane: DesktopPane, to proposed: CGRect, resizing: Bool) {
+        guard panes.contains(where: { $0 === pane }) else { return }
+        tiled = false
+        pane.restoreFrame = nil
+        var rect = proposed
+        if resizing {
+            rect.size.width = min(workArea.maxX - rect.minX, max(210, rect.size.width))
+            rect.size.height = min(workArea.maxY - rect.minY, max(142, rect.size.height))
+        }
+        pane.place(DesktopGeometry.fit(rect, in: workArea))
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        relayout()
+    }
+
+    private func relayout() {
+        guard bounds.width > 20, bounds.height > 50 else { return }
+        for (index, pane) in panes.enumerated() {
+            let rect: CGRect
+            if root?.usesPanes != true { rect = bounds }
+            else if tiled { rect = DesktopGeometry.tile(index, count: panes.count, in: workArea) }
+            else if pane.restoreFrame != nil { rect = workArea }
+            else { rect = DesktopGeometry.fit(pane.frame, in: workArea) }
+            pane.place(rect)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "打开或切换应用…", action: #selector(openApps), keyEquivalent: "").target = self
+        if root?.usesPanes == true {
+            menu.addItem(withTitle: "平铺所有窗口", action: #selector(tileAll), keyEquivalent: "").target = self
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func openApps() { root?.mirrorWindowController?.showDesktopApps() }
+    @objc private func tileAll() { tile() }
+
+    func resizeStreams() {
+        for pane in panes { pane.session?.mirrorWindowController?.scheduleDesktopResize() }
+    }
+}
+
+final class DesktopPane: NSView {
+    weak var session: MirrorSession?
+    let video: MirrorMTKView
+    private let caption = NSTextField(labelWithString: "")
+    private let zoomButton = NSButton()
+    private let grip = NSImageView()
+    private var gesture: (point: CGPoint, frame: CGRect, resize: Bool)?
+    private var canvas: DesktopCanvas? { superview as? DesktopCanvas }
+    private var resizeZone: CGRect { CGRect(x: bounds.width - 21, y: bounds.height - 21, width: 21, height: 21) }
+    override var isFlipped: Bool { true }
+    var restoreFrame: CGRect? {
+        didSet {
+            zoomButton.image = NSImage(systemSymbolName: restoreFrame == nil ? "arrow.up.left.and.arrow.down.right" :
+                                        "arrow.down.right.and.arrow.up.left", accessibilityDescription: "最大化或还原")
+        }
+    }
+
+    init(session: MirrorSession, video: MirrorMTKView) {
+        self.session = session
+        self.video = video
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        video.translatesAutoresizingMaskIntoConstraints = true
+        video.autoresizingMask = []
+        addSubview(video)
+        guard session.usesPanes else { return }
+        layer?.cornerRadius = 9
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+        caption.font = .systemFont(ofSize: 12, weight: .medium)
+        caption.textColor = .white
+        caption.lineBreakMode = .byTruncatingTail
+        caption.maximumNumberOfLines = 1
+        addSubview(caption)
+        zoomButton.isBordered = false
+        zoomButton.contentTintColor = .white
+        zoomButton.toolTip = "最大化或还原 · 也可双击标题栏"
+        zoomButton.target = self
+        zoomButton.action = #selector(toggleZoom)
+        addSubview(zoomButton)
+        grip.image = NSImage(systemSymbolName: "arrow.down.right", accessibilityDescription: "拖动调整窗口大小")
+        grip.wantsLayer = true
+        grip.layer?.cornerRadius = 4
+        grip.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
+        grip.contentTintColor = .white
+        grip.toolTip = "拖动右下角调整窗口大小"
+        addSubview(grip)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func refresh(active: Bool) {
+        guard let session, session.usesPanes else { return }
+        let name = session.foregroundApp?.name ?? session.projection?.app.name ?? "应用"
+        caption.stringValue = session.isStreaming ? name : "\(name) · \(session.phase.rawValue)"
+        layer?.backgroundColor = NSColor(srgbRed: 0.14, green: 0.17, blue: 0.215, alpha: 1).cgColor
+        layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.white.withAlphaComponent(0.17)).cgColor
+    }
+
+    func place(_ rect: CGRect) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let resized = frame.size != rect.size
+        frame = rect
+        guard resized else { return }
+        let h = DesktopGeometry.title
+        if session?.usesPanes == true {
+            caption.frame = CGRect(x: 12, y: 6, width: max(1, bounds.width - 54), height: 18)
+            zoomButton.frame = CGRect(x: bounds.width - 32, y: 3, width: 26, height: 24)
+            grip.frame = resizeZone.insetBy(dx: 2, dy: 2)
+            video.frame = CGRect(x: 1, y: h, width: max(1, rect.width - 2), height: max(1, rect.height - h - 2))
+        } else { video.frame = bounds }
+        session?.mirrorWindowController?.scheduleDesktopResize()
+    }
+
+    @objc private func toggleZoom() { if let session { canvas?.zoom(session) } }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard session?.usesPanes == true else { return }
+        addCursorRect(CGRect(x: 0, y: 0, width: max(1, bounds.width - 34), height: DesktopGeometry.title), cursor: .openHand)
+        addCursorRect(resizeZone, cursor: .crosshair)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let p = convert(point, from: superview)
+        if session?.usesPanes == true, bounds.contains(p) {
+            if zoomButton.frame.contains(p) { return zoomButton }
+            if p.y < DesktopGeometry.title || resizeZone.contains(p) { return self }
+        }
+        return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let session, session.usesPanes, let canvas else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        canvas.activate(session)
+        if event.clickCount == 2 { toggleZoom(); return }
+        gesture = (canvas.convert(event.locationInWindow, from: nil), frame, resizeZone.contains(p))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let gesture, let canvas else { return }
+        let p = canvas.convert(event.locationInWindow, from: nil)
+        var frame = gesture.frame
+        let dx = p.x - gesture.point.x, dy = p.y - gesture.point.y
+        if gesture.resize {
+            frame.size.width += dx
+            frame.size.height += dy
+        } else {
+            if frame.width >= canvas.bounds.width - 2 * DesktopGeometry.gap {
+                let pointerRatio = (gesture.point.x - frame.minX) / frame.width
+                frame.size = restoreFrame?.size ?? CGSize(width: frame.width * 0.76, height: frame.height * 0.76)
+                frame.origin.x = gesture.point.x - frame.width * pointerRatio
+                self.gesture = (gesture.point, frame, false)
+            }
+            frame.origin.x += dx
+            frame.origin.y += dy
+        }
+        canvas.move(self, to: frame, resizing: gesture.resize)
+    }
+
+    override func mouseUp(with event: NSEvent) { gesture = nil }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let session else { return }
+        canvas?.activate(session)
+        let menu = NSMenu()
+        for (title, action) in [(restoreFrame == nil ? "最大化" : "还原", #selector(toggleZoom)),
+                                ("平铺所有窗口", #selector(tile)), ("返回", #selector(back))] {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        if session.desktopParent != nil {
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "关闭此窗口", action: #selector(closePane), keyEquivalent: "").target = self
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func tile() { canvas?.tile() }
+    @objc private func back() { if session?.canControl == true { video.inputController.sendBack() } }
+    @objc private func closePane() { session?.requestUserStop() }
+}

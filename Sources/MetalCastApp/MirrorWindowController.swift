@@ -15,6 +15,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var resizeTask: Task<Void, Never>?
     private var lastResize: DisplaySize?
     private var desktopSheet: NSWindow?
+    private(set) var desktopCanvas: DesktopCanvas?
+    private var desktopBar: NSView?
+    private var focusedVideo: MirrorMTKView { mirror?.activePane.mirrorWindowController?.mtkView ?? mtkView }
 
     func applyAppInput(_ allowed: Bool) {
         mtkView.inputController.projection?.allowClipboardPaste = allowed
@@ -30,7 +33,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     func setAudioUnavailable() {
         isAudioEnabled = false
-        toolbarView.setAudioEnabled(false)
+        toolbarView?.setAudioEnabled(false)
         mtkView.showFeedback("设备音频不可用，视频投屏继续")
     }
     private var initialWidth: CGFloat
@@ -88,7 +91,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         height: Int = 1600,
         isReadOnly: Bool = false,
         isAudioEnabled: Bool = true,
-        layout: WindowDefaults = .init()
+        layout: WindowDefaults = .init(),
+        embedded: Bool = false
     ) {
         self.serial = serial
         self.desktop = projection?.desktop
@@ -103,6 +107,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         self.initialWidth = CGFloat(width)
         self.initialHeight = CGFloat(height)
 
+        if embedded {
+            // A pane owns its decoder and input, but never creates another Mac window or key monitor.
+            super.init(window: nil)
+            setupVideo(projection)
+            return
+        }
+
         let defaults = UserDefaults.standard
         func stored(_ key: String) -> Any? {
             defaults.object(forKey: key + "." + geometryKey) ?? defaults.object(forKey: key)
@@ -114,7 +125,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         self.isToolbarHidden = initialToolbarHidden
 
         let extraW: CGFloat = (initialToolbarPosition == .right && !initialToolbarHidden) ? rightToolbarWidth : 0
-        let extraH: CGFloat = (initialToolbarPosition == .bottom && !initialToolbarHidden) ? bottomToolbarHeight : 0
+        let extraH: CGFloat = desktop.map { DesktopCanvas.extraHeight(for: $0.mode) } ??
+            ((initialToolbarPosition == .bottom && !initialToolbarHidden) ? bottomToolbarHeight : 0)
         let rawVideoHeight: CGFloat
         switch layout.size {
         case .remembered: rawVideoHeight = CGFloat(stored(PrefKey.videoHeight) as? Double ?? 780)
@@ -178,7 +190,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             defer: false
         )
 
-        if desktop != nil { window.minSize = NSSize(width: 520, height: 360) }
+        if desktop != nil { window.minSize = NSSize(width: 560, height: 400) }
         window.title = "\(deviceName) - MetalCast"
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.isOpaque = false
@@ -210,38 +222,17 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    private func setupContent(videoWidth: CGFloat, videoHeight: CGFloat, projection: AppProjection?) {
-        guard let window = self.window else { return }
-
-        containerView = NSView(frame: window.contentView?.bounds ?? .zero)
-        containerView.wantsLayer = true
-        containerView.layer?.backgroundColor = NSColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1.0).cgColor
-        containerView.layer?.cornerRadius = windowCornerRadius
-        containerView.layer?.cornerCurve = .continuous
-        containerView.layer?.masksToBounds = true
-        window.contentView = containerView
-
-        // 1. Mirror MTKView - Pure Phone Video Surface
+    private func setupVideo(_ projection: AppProjection?) {
         mtkView = MirrorMTKView(frame: .zero)
-        mtkView.isReadOnly = self.isReadOnly
+        mtkView.isReadOnly = isReadOnly
         mtkView.inputController.projection = projection
-        window.initialFirstResponder = mtkView
         mtkView.inputController.deviceSize = CGSize(width: initialWidth, height: initialHeight)
-        mtkView.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(mtkView)
+        renderer = MetalRenderer(metalView: mtkView)
+    }
 
-        if let r = MetalRenderer(metalView: mtkView) {
-            self.renderer = r
-            print("✅ [MirrorWindow] MetalRenderer 初始化就绪")
-        } else {
-            print("❌ [MirrorWindow] MetalRenderer 初始化失败！")
-        }
-
-        // 2. Dock Toolbar View - Completely Outside MTKView
+    private func setupDock(_ projection: AppProjection?) {
         toolbarView = DockToolbarView(position: toolbarPosition, appDisplay: projection != nil,
-                                      muMu: projection?.screen == .muMuNative || projection?.screen == .muMuVirtual,
-                                      desktop: desktop != nil)
-        toolbarView.onDesktopApps = { [weak self] in self?.showDesktopApps() }
+                                      muMu: projection?.screen == .muMuNative || projection?.screen == .muMuVirtual)
         toolbarView.appMenu = { [weak self] in self?.appSwitchMenu() }
         toolbarView.onReopenApp = { [weak self] in
             self?.mirror?.openProjectedApp(restart: false)
@@ -265,6 +256,27 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.setReadOnlyMode(self.isReadOnly)
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(toolbarView)
+    }
+
+    private func setupContent(videoWidth: CGFloat, videoHeight: CGFloat, projection: AppProjection?) {
+        guard let window = self.window else { return }
+
+        containerView = NSView(frame: window.contentView?.bounds ?? .zero)
+        containerView.wantsLayer = true
+        containerView.layer?.backgroundColor = NSColor(red: 0.08, green: 0.08, blue: 0.1, alpha: 1.0).cgColor
+        containerView.layer?.cornerRadius = windowCornerRadius
+        containerView.layer?.cornerCurve = .continuous
+        containerView.layer?.masksToBounds = true
+        window.contentView = containerView
+
+        setupVideo(projection)
+        window.initialFirstResponder = mtkView
+        if desktop == nil {
+            mtkView.translatesAutoresizingMaskIntoConstraints = false
+            containerView.addSubview(mtkView)
+        }
+
+        if desktop == nil { setupDock(projection) }
 
         windowControls = MirrorWindowControls(window: window, title: deviceName, deviceKey: geometryKey) { [weak self] in
             guard let self else { return false }
@@ -274,15 +286,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         windowControls.setWindowActive(window.isKeyWindow)
         windowControls.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(windowControls)
+        let headerAnchor: NSView = desktop == nil ? mtkView : containerView
         NSLayoutConstraint.activate([
-            windowControls.leadingAnchor.constraint(equalTo: mtkView.leadingAnchor),
-            windowControls.trailingAnchor.constraint(equalTo: mtkView.trailingAnchor),
-            windowControls.topAnchor.constraint(equalTo: mtkView.topAnchor),
+            windowControls.leadingAnchor.constraint(equalTo: headerAnchor.leadingAnchor),
+            windowControls.trailingAnchor.constraint(equalTo: headerAnchor.trailingAnchor),
+            windowControls.topAnchor.constraint(equalTo: headerAnchor.topAnchor),
             windowControls.heightAnchor.constraint(equalToConstant: 42)
         ])
 
         mtkView.gameInputController.onGameModeStateChanged = { [weak self] isActive in
-            self?.toolbarView.setGameModeActive(isActive)
+            self?.toolbarView?.setGameModeActive(isActive)
             self?.windowControls?.refreshState()
         }
         mtkView.gameInputController.onPointerLockStateChanged = { [weak self] _ in
@@ -293,7 +306,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     func setAppSwitchAvailable(_ available: Bool) {
-        toolbarView.appSwitchAvailable = available
+        toolbarView?.appSwitchAvailable = available
     }
 
     func appSwitchMenu() -> NSMenu {
@@ -325,6 +338,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private func applyLayoutConstraints() {
+        guard desktop == nil else { return }
         NSLayoutConstraint.deactivate(activeConstraints)
         activeConstraints.removeAll()
 
@@ -408,8 +422,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 }
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "v":
-                    guard !self.isReadOnly, window.firstResponder === self.mtkView else { return event }
-                    self.mtkView.pasteText(NSPasteboard.general.string(forType: .string))
+                    guard !self.focusedVideo.isReadOnly, window.firstResponder === self.focusedVideo else { return event }
+                    self.focusedVideo.pasteText(NSPasteboard.general.string(forType: .string))
                     return nil
                 case "b":
                     guard !self.isReadOnly else { return event }
@@ -476,13 +490,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             Task { @MainActor [weak self] in
                 guard let self = self, self.mtkView.gameInputController.isGameModeActive else { return }
                 self.mtkView.gameInputController.deactivateGameMode()
-                self.toolbarView.setGameModeActive(false)
+                self.toolbarView?.setGameModeActive(false)
             }
         }
     }
 
     public func toggleToolbarVisibility() {
-        guard let window = self.window else { return }
+        guard desktop == nil, let window = self.window else { return }
 
         isToolbarHidden.toggle()
         applyLayoutConstraints()
@@ -506,6 +520,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     func updateDeviceName(_ name: String) {
         deviceName = name
+        if let parent = mirror?.desktopParent { parent.canvas?.refreshTitles(); return }
         window?.title = "\(name) - MetalCast"
         windowControls.updateTitle(name)
         windowControls.toolTip = "\(name) · \(serial)"
@@ -514,7 +529,33 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     func bind(to session: MirrorSession) {
         mirror = session
         mtkView.mirror = session
-        toolbarView.setAudioMuted(session.initiallyMuted)
+        if let parent = session.desktopParent {
+            parent.canvas?.attach(session, video: mtkView)
+            return
+        }
+        if let desktop, let owner = session.desktopOwner {
+            let canvas = DesktopCanvas(root: session)
+            desktopCanvas = canvas
+            let bar = NSHostingView(rootView: DesktopTaskbar(root: session, owner: owner))
+            desktopBar = bar
+            for view in [canvas as NSView, bar] {
+                view.translatesAutoresizingMaskIntoConstraints = false
+                containerView.addSubview(view, positioned: .below, relativeTo: windowControls)
+            }
+            NSLayoutConstraint.activate([
+                canvas.topAnchor.constraint(equalTo: containerView.topAnchor, constant: desktop.mode == .windows ? 42 : 0),
+                canvas.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+                canvas.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+                canvas.bottomAnchor.constraint(equalTo: bar.topAnchor),
+                bar.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+                bar.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+                bar.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+                bar.heightAnchor.constraint(equalToConstant: DesktopCanvas.barHeight)
+            ])
+            containerView.layoutSubtreeIfNeeded()
+            canvas.attach(session, video: mtkView)
+        }
+        toolbarView?.setAudioMuted(session.initiallyMuted)
         windowControls.toolTip = "\(deviceName) · \(serial)"
     }
 
@@ -569,16 +610,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func setKeyMapProfile(_ profile: KeyMapProfile?, name: String) {
         guard !isReadOnly else { return }
         mtkView.gameInputController.setProfile(profile, name: name)
-        toolbarView.setGameModeActive(mtkView.gameInputController.isGameModeActive)
+        toolbarView?.setGameModeActive(mtkView.gameInputController.isGameModeActive)
     }
 
     public func setScreenPowerVisual(isOff: Bool) {
-        toolbarView.setScreenOff(isOff)
+        toolbarView?.setScreenOff(isOff)
         mirror?.updateScreenOffState(isOff)
     }
 
     public func syncAudioMutedUI(_ muted: Bool) {
-        toolbarView.setAudioMuted(muted)
+        toolbarView?.setAudioMuted(muted)
     }
 
     public func applyLiveInputPreferences(rightClickAction: MirrorRightClickAction, invertScroll: Bool) {
@@ -588,7 +629,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func setAlwaysOnTop(_ enabled: Bool) {
         isAlwaysOnTop = enabled
-        toolbarView.setPinned(enabled)
+        toolbarView?.setPinned(enabled)
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         window.level = enabled ? .floating : .normal
     }
@@ -596,7 +637,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     func showDesktopApps() {
         guard let mirror, mirror.isDesktop, mirror.isCurrent, mirror.isStreaming,
               let window, window.attachedSheet == nil, let model = mirror.desktopModel else { return }
-        mtkView.endManualInput()
+        focusedVideo.endManualInput()
         let picker = DesktopAppPicker(model: model, desktop: mirror) { [weak self] in
             guard let self, let sheet = self.desktopSheet else { return }
             self.window?.endSheet(sheet)
@@ -606,13 +647,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         desktopSheet = sheet
         window.beginSheet(sheet) { [weak self] _ in
             self?.desktopSheet = nil
-            self?.window?.makeFirstResponder(self?.mtkView)
+            self?.window?.makeFirstResponder(self?.focusedVideo)
         }
     }
 
     func desktopResolution() -> DisplaySize? {
-        guard let desktop, !isTornDown, let window, !window.isMiniaturized else { return nil }
-        containerView.layoutSubtreeIfNeeded()
+        guard let desktop, !isTornDown, let window = mtkView.window, !window.isMiniaturized else { return nil }
+        window.contentView?.layoutSubtreeIfNeeded()
         return desktop.resolution(for: mtkView.convertToBacking(mtkView.bounds).size)
     }
 
@@ -643,8 +684,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    public func windowDidChangeBackingProperties(_ notification: Notification) { scheduleDesktopResize() }
-    public func windowDidDeminiaturize(_ notification: Notification) { scheduleDesktopResize() }
+    public func windowDidChangeBackingProperties(_ notification: Notification) { desktopCanvas?.resizeStreams() }
+    public func windowDidDeminiaturize(_ notification: Notification) { desktopCanvas?.resizeStreams() }
 
     public func updateResolution(width: Int, height: Int) {
         guard width > 0, height > 0 else { return }
@@ -842,6 +883,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         isTornDown = true
         resizeTask?.cancel()
         if let desktopSheet { window?.endSheet(desktopSheet) }
+        desktopBar?.removeFromSuperview()
+        desktopBar = nil
+        desktopCanvas?.removeFromSuperview()
+        desktopCanvas = nil
         endAutoClickSession(); autoPanel?.close(); autoPanel = nil
         onClose = nil
         mtkView?.isReadOnly = true
@@ -889,19 +934,19 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func windowDidResignKey(_ notification: Notification) {
         windowControls?.setWindowActive(false)
         mirror?.focusChanged(isKey: false)
-        mtkView.endManualInput()
+        focusedVideo.endManualInput()
         if mtkView.gameInputController.isGameModeActive {
             mtkView.gameInputController.deactivateGameMode()
-            toolbarView.setGameModeActive(false)
+            toolbarView?.setGameModeActive(false)
         }
     }
 
     public func windowDidMiniaturize(_ notification: Notification) {
         mirror?.focusChanged(isKey: false)
-        mtkView.endManualInput()
+        focusedVideo.endManualInput()
         if mtkView.gameInputController.isGameModeActive {
             mtkView.gameInputController.deactivateGameMode()
-            toolbarView.setGameModeActive(false)
+            toolbarView?.setGameModeActive(false)
         }
     }
 
@@ -1008,12 +1053,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func toolbarDidToggleGameKeyMap() {
         guard !isReadOnly, window?.isKeyWindow == true else { return }
         mtkView.gameInputController.toggleGameMode()
-        toolbarView.setGameModeActive(mtkView.gameInputController.isGameModeActive)
+        toolbarView?.setGameModeActive(mtkView.gameInputController.isGameModeActive)
     }
 
     public func toolbarDidClickBack() {
-        guard !isReadOnly else { return }
-        mtkView.inputController.sendBack()
+        guard !focusedVideo.isReadOnly else { return }
+        focusedVideo.inputController.sendBack()
     }
 
     public func toolbarDidClickHome() {
@@ -1083,6 +1128,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func toolbarDidClickScreenshot() {
+        if let target = mirror?.activePane.mirrorWindowController, target !== self {
+            target.toolbarDidClickScreenshot()
+            return
+        }
         let copyOnly = SessionManager.shared.screenshotCopyOnly
         let targetDir = SessionManager.shared.resolvedScreenshotDirectoryURL
         let pixelBuffer = renderer?.latestFrame()

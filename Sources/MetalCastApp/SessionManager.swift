@@ -107,6 +107,7 @@ public final class SessionManager: ObservableObject {
     private var loadingOptions = false
     let preferences: MirrorPreferenceStore
     let appService: ADBManager
+    let desktopIcons = DesktopIcons()
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
     private(set) var generation: UInt64?
@@ -388,7 +389,7 @@ public final class SessionManager: ObservableObject {
     /// Only before the first frame. The outgoing session retains the slot and owns
     /// the retry until its process, reverse tunnel and display have been cleaned up.
     func retryWithH264(_ mirror: MirrorSession, reason: VideoEncoderFailure) -> Bool {
-        guard mirror.isCurrent, mirror.phase == .starting, !mirror.hasReceivedFirstFrame,
+        guard mirror.desktopParent == nil, mirror.isCurrent, mirror.phase == .starting, !mirror.hasReceivedFirstFrame,
               mirror.options.selectedCodec == "h265", mirror.retryReason == nil,
               videoEncoders[mirror.device.id]?.h264 != false, !terminating else { return false }
         mirror.stop()
@@ -710,7 +711,10 @@ public final class SessionManager: ObservableObject {
     }
 
     func isBound(_ mirror: MirrorSession) -> Bool {
-        sessions[mirror.key] === mirror && mirror.generation == generation && isOnline(mirror.device)
+        if let parent = mirror.desktopParent {
+            return isBound(parent) && parent.desktopChildren.contains { $0 === mirror }
+        }
+        return sessions[mirror.key] === mirror && mirror.generation == generation && isOnline(mirror.device)
     }
 
     func mayTakeFocus(_ mirror: MirrorSession) -> Bool {
@@ -729,7 +733,8 @@ public final class SessionManager: ObservableObject {
     }
 
     func sessionChanged(_ mirror: MirrorSession) {
-        guard sessions[mirror.key] === mirror else { return }
+        guard sessions[mirror.key] === mirror.desktopRoot else { return }
+        mirror.desktopParent?.objectWillChange.send()
         if mirror.isStreaming, let app = mirror.projection?.app {
             let recent = [app.id] + recentAppIDs(for: mirror.device).filter { $0 != app.id }
             preferences.defaults.set(Array(recent.prefix(6)), forKey: MirrorPreferenceStore.recentPrefix + mirror.device.serial)
@@ -754,6 +759,11 @@ public final class SessionManager: ObservableObject {
     }
 
     func didFinish(_ mirror: MirrorSession, failure: String?) {
+        if let parent = mirror.desktopParent {
+            parent.desktopChildren.removeAll { $0 === mirror }
+            if parent.isCurrent, let failure { parent.showDesktopFailure(failure) }
+            return
+        }
         let restart = pendingRestarts.removeValue(forKey: mirror.id)
         guard sessions[mirror.key] === mirror else { return }
         if focusedID == mirror.id { focusedID = nil }

@@ -1,11 +1,13 @@
 import AppKit
 import MetalCastCore
 
-/// A desktop owns one scrcpy display for its lifetime. The selected app can
-/// change without changing the key, transport, user, window or video settings.
+/// Shared and native desktops switch tasks on a single display. The Mac layout
+/// groups independently resizable displays under one device and desktop window.
 struct DesktopConfiguration: Equatable, Sendable {
     var longEdge = 2560
     var dpi = 240
+    enum Mode: Sendable { case shared, windows, native }
+    var mode: Mode = .shared
 
     var isValid: Bool { (960...4096).contains(longEdge) && (120...480).contains(dpi) }
 
@@ -47,5 +49,53 @@ extension SessionManager {
               cachedCatalog(for: device)?.desktopApps().contains(app) == true else { return false }
         startOrFocus(device: device, projection: AppProjection(app: app, screen: .desktop(configuration)))
         return desktop(for: device)?.isCurrent == true
+    }
+}
+extension MirrorSession {
+    var desktopPanes: [MirrorSession] { [self] + desktopChildren.filter { $0.phase != .stopping } }
+    var desktopPackages: Set<String> {
+        desktopPanes.reduce(into: Set<String>()) { result, pane in
+            result.formUnion(pane.desktopActivities?.packages ?? [])
+            if let package = pane.projection?.app.packageName { result.insert(package) }
+        }
+    }
+
+    var desktopTasks: [AndroidApp] {
+        guard let catalog = desktopOwner?.cachedCatalog(for: device) else { return [projection?.app].compactMap { $0 } }
+        let packages = desktopPackages
+        return catalog.desktopApps(user: projection?.app.space.user).filter { packages.contains($0.packageName) }
+    }
+
+    func activateDesktopPane() {
+        guard isDesktop, isCurrent else { return }
+        canvas?.activate(self)
+    }
+
+    func showDesktopFailure(_ message: String) {
+        activePane.mirrorWindowController?.mtkView.showFeedback(message)
+    }
+
+    func openDesktopPane(_ app: AndroidApp) -> Bool {
+        guard desktopParent == nil, let owner = desktopOwner, var target = projection, let canvas else { return false }
+        if let existing = desktopPanes.first(where: {
+            $0.projection?.app.id == app.id || $0.desktopActivities?.packages.contains(app.packageName) == true
+        }) {
+            guard existing.canControl, let display = existing.displayID else { return false }
+            canvas.activate(existing)
+            if existing.foregroundApp?.id != app.id {
+                existing.launchInPane(app, display: display)
+            }
+            return true
+        }
+        guard !desktopChildren.contains(where: { $0.projection?.app.id == app.id }) else { return false }
+        target.app = app
+        target.allowClipboardPaste = owner.appOptions(for: device).allowClipboardPaste &&
+            owner.appOptions(for: device, app: app).allowClipboardPaste
+        let pane = MirrorSession(device: device, generation: generation, options: options,
+                                 projection: target, initiallyMuted: true, owner: owner)
+        pane.desktopParent = self
+        desktopChildren.append(pane)
+        pane.start { await $0.launch(presentWindow: false, powerOn: false) }
+        return true
     }
 }

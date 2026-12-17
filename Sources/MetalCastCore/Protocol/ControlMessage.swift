@@ -4,6 +4,7 @@ public enum ControlMessage: Sendable {
     case injectKeycode(action: KeyAction, keycode: UInt32, metaState: UInt32 = 0)
     case injectText(text: String)
     case injectTouch(action: TouchAction, pointerId: UInt64, position: Point, resolution: Size)
+    case injectMouse(action: MouseAction, position: Point, resolution: Size)
     case injectScroll(position: Point, resolution: Size, hScroll: Int16, vScroll: Int16)
     case backOrScreenOn(action: KeyAction)
     case expandNotificationPanel
@@ -19,6 +20,13 @@ public enum ControlMessage: Sendable {
     public enum KeyAction: UInt8, Sendable {
         case down = 0
         case up = 1
+    }
+
+    public enum MouseAction: UInt8, Sendable {
+        case secondaryDown = 0
+        case secondaryUp = 1
+        case secondaryDrag = 2
+        case hover = 7
     }
 
     public enum TouchAction: UInt8, Sendable {
@@ -81,6 +89,20 @@ public enum ControlMessage: Sendable {
             data.appendBigEndian(pressure) // (2 bytes)
             data.appendBigEndian(actionButton) // action button (4 bytes)
             data.appendBigEndian(buttons) // buttons state (4 bytes)
+
+        case .injectMouse(let action, let point, let size):
+            // scrcpy uses POINTER_ID_MOUSE (-1) and BUTTON_SECONDARY (2).
+            let pressed = action == .secondaryDown || action == .secondaryDrag
+            data.append(2)
+            data.append(action.rawValue)
+            data.appendBigEndian(UInt64.max)
+            data.appendBigEndian(point.x)
+            data.appendBigEndian(point.y)
+            data.appendBigEndian(size.width)
+            data.appendBigEndian(size.height)
+            data.appendBigEndian(UInt16(pressed ? 0xffff : 0))
+            data.appendBigEndian(UInt32(action == .secondaryDown || action == .secondaryUp ? 2 : 0))
+            data.appendBigEndian(UInt32(pressed ? 2 : 0))
 
         case .injectScroll(let position, let resolution, let hScroll, let vScroll):
             data.append(3) // TYPE_INJECT_SCROLL_EVENT (1 byte)

@@ -259,7 +259,9 @@ extension AppProjectionSmokeTests {
         let packages = Set([settings.packageName, clock.packageName])
         try #require(before.main != nil && before.used.isDisjoint(with: packages), "Use a test device with idle Settings and Clock")
         do {
-            try #require(manager.startDesktop(on: device, app: settings, configuration: .init(longEdge: 1920)))
+            let native = ProcessInfo.processInfo.environment["METALCAST_DESKTOP_NATIVE"] == "1"
+            let config = DesktopConfiguration(longEdge: 1920, mode: native ? .native : .shared)
+            try #require(manager.startDesktop(on: device, app: settings, configuration: config))
             let mirror = try #require(manager.desktop(for: device))
             let deadline = ContinuousClock.now + .seconds(40)
             while !mirror.canControl && mirror.isCurrent && ContinuousClock.now < deadline {
@@ -315,6 +317,9 @@ extension AppProjectionSmokeTests {
                 #expect(manager.sessions.count == 1 && manager.desktop(for: device) === mirror)
                 #expect(mirror.connection === connection && controller.window === window)
                 #expect(!mirror.canStopProjectedApp && manager.clipboardOwnerID == nil)
+                if native {
+                    print("[Desktop] Android freeform response: \(String(describing: mirror.desktopActivities?.freeform))")
+                }
                 print("[Desktop] switched to \(app.packageName) on #\(display), main unchanged")
             }
             mirror.requestUserStop()
@@ -331,5 +336,105 @@ extension AppProjectionSmokeTests {
             after = try await displays(device)
         }
         #expect(after.main == before.main && after.used.isDisjoint(with: packages))
+    }
+}
+extension AppProjectionSmokeTests {
+    @Test("Two live desktop panes, icons, tiling, dragging, resizing, and cleanup",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_PANES_TRANSPORT"] != nil))
+    func liveDesktopPanes() async throws {
+        _ = NSApplication.shared
+        let id = try #require(ProcessInfo.processInfo.environment["METALCAST_PANES_TRANSPORT"])
+        let suite = "MetalCast.Panes.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        await manager.refreshDevices(includeWirelessScan: false)
+        let device = try #require(manager.devices.first { $0.transportId == id && $0.state == .device })
+        let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
+        let settings = try #require(apps.first { $0.packageName == "com.android.settings" && $0.isSystem })
+        let clock = try #require(apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem })
+        let before = try await displays(device)
+        let packages = Set([settings.packageName, clock.packageName])
+        try #require(before.main != nil && before.used.isDisjoint(with: packages))
+        let helper = URL(fileURLWithPath: try #require(MirrorSession.resolveServerPath()))
+            .deletingLastPathComponent().appendingPathComponent("desktop-icons.jar")
+        let icons = try await manager.appService.desktopIcons([settings, clock], on: device, helper: helper.path)
+        #expect(Set(icons.keys) == packages)
+        #expect(icons.values.allSatisfy { NSImage(data: $0)?.size.width == 96 })
+        print("[Panes] \(icons.count) application icons")
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(32)
+            while !condition() && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            try #require(condition(), "Timed out waiting for desktop. \(manager.failures)")
+        }
+        do {
+            try #require(manager.startDesktop(on: device, app: settings, configuration: .init(longEdge: 1600, mode: .windows)))
+            let root = try #require(manager.desktop(for: device))
+            try await waitUntil { root.canControl }
+            let canvas = try #require(root.canvas)
+            let window = try #require(root.mirrorWindowController?.window)
+            window.setContentSize(.init(width: 1100, height: 692))
+            try #require(root.openDesktopApp(clock))
+            let child = try #require(root.desktopChildren.first)
+            try await waitUntil { child.canControl && root.canControl }
+            let a = try #require(canvas.pane(for: root))
+            let b = try #require(canvas.pane(for: child))
+            try #require(a.video.window === window && b.video.window === window)
+            try #require(!a.frame.intersects(b.frame))
+            let state = try await displays(device)
+            let first = try #require(root.displayID), second = try #require(child.displayID)
+            #expect(first > 0 && second > 0 && first != second && state.main == before.main)
+            #expect(state.displayIDs[settings.packageName] == first && state.displayIDs[clock.packageName] == second)
+            print("[Panes] #\(first) and #\(second), tiled \(a.frame) \(b.frame)")
+            try #require(root.openDesktopApp(settings))
+            #expect(root.activePane === root && root.desktopChildren.count == 1 && manager.sessions.count == 1)
+            let start = b.frame
+            func drag(_ point: CGPoint, _ dx: CGFloat, _ dy: CGFloat) throws {
+                let pos = canvas.convert(point, to: nil)
+                let hit = canvas.hitTest(canvas.convert(point, to: canvas.superview))
+                try #require(hit === b)
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+                    let location = type == .leftMouseDown ? pos : CGPoint(x: pos.x + dx, y: pos.y - dy)
+                    let event = try #require(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                        timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                    if type == .leftMouseDown { b.mouseDown(with: event) }
+                    else if type == .leftMouseDragged { b.mouseDragged(with: event) }
+                    else { b.mouseUp(with: event) }
+                }
+            }
+            try drag(.init(x: start.maxX - 9, y: start.maxY - 9), -96, -120)
+            try drag(.init(x: b.frame.midX, y: b.frame.minY + 12), -160, 45)
+            #expect(b.frame.minX == start.minX - 160 && b.frame.width == start.width - 96)
+            #expect(b.frame.minY == start.minY + 45 && b.frame.height == start.height - 120)
+            #expect(root.activePane === child && canvas.subviews.last === b)
+            let target = try #require(child.mirrorWindowController?.desktopResolution())
+            try await waitUntil {
+                let size = b.video.inputController.deviceSize
+                return abs(Int(size.width) - target.width) <= 8 && abs(Int(size.height) - target.height) <= 8
+            }
+            print("[Panes] dragged to \(b.frame), video \(b.video.inputController.deviceSize)")
+            b.video.inputController.desktopMouse(.hover, at: CGPoint(x: 30, y: 40), in: b.video.bounds.size)
+            canvas.zoom(child)
+            #expect(b.frame.width > start.width)
+            canvas.zoom(child)
+            #expect(b.frame.width == start.width - 96)
+            canvas.tile()
+            #expect(b.frame == start && !a.frame.intersects(b.frame))
+            root.requestUserStop()
+            await root.cleanupTask?.value
+            #expect(root.desktopChildren.isEmpty && child.connection == nil && manager.sessions.isEmpty)
+            var after = try await displays(device)
+            let limit = ContinuousClock.now + .seconds(6)
+            while !after.used.isDisjoint(with: packages) && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(200))
+                after = try await displays(device)
+            }
+            #expect(after.main == before.main && after.used.isDisjoint(with: packages))
+        } catch {
+            await manager.stopAllAndAwaitCleanup(timeout: 15)
+            throw error
+        }
     }
 }

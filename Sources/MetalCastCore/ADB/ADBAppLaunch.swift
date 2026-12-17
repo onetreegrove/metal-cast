@@ -247,7 +247,8 @@ extension ADBManager {
         try await forceStop(app, on: device)
     }
 
-    func startLauncher(_ launcher: AppLauncher, app: AndroidApp, device: ADBDevice, display: Int?, restart: Bool) async throws {
+    func startLauncher(_ launcher: AppLauncher, app: AndroidApp, device: ADBDevice, display: Int?, restart: Bool,
+                       freeform: Bool = false) async throws {
         let user = String(app.space.user)
         try await verifyAppUser(device, expected: app.space.parent)
         try Task.checkCancellation()
@@ -255,7 +256,8 @@ extension ADBManager {
         try Task.checkCancellation()
         // Quote the validated component to preserve '$' in nested activity names.
         if restart { try await verifyAppUser(device, expected: app.space.parent) }
-        let screen = display.map { ["--display", String($0)] } ?? []
+        var screen = display.map { ["--display", String($0)] } ?? []
+        if freeform, let display, display > 0 { screen += ["--windowingMode", "5"] }
         try await startActivity(device, args: ["--user", user] + screen
             + AppLauncher.intent(launcher.category) + ["-f", "0x10200000", "-n", "'\(launcher.component)'"])
     }
@@ -283,10 +285,10 @@ extension ADBManager {
 
     /// Always address the user's own display, including personal user zero.
     public func launchInstance(_ app: AndroidApp, on device: ADBDevice, display: Int, restart: Bool,
-                               followMuMuIntents: Bool = false) async throws {
+                               followMuMuIntents: Bool = false, freeform: Bool = false) async throws {
         guard display > 0 else { throw ADBError.commandFailed("无法确认应用投屏的目标虚拟屏") }
         let launcher = try await prepareLauncher(app, on: device)
-        try await startLauncher(launcher, app: app, device: device, display: display, restart: restart)
+        try await startLauncher(launcher, app: app, device: device, display: display, restart: restart, freeform: freeform)
         let deadline = ContinuousClock.now + .seconds(6)
         repeat {
             try Task.checkCancellation()
@@ -314,25 +316,57 @@ public struct DesktopActivities: Equatable, Sendable {
     public let foreground: String?
     public let packages: Set<String>
 
+    public let freeform: Bool?
+
     init(summary: String, display: Int, user: Int) throws {
-        guard display > 0, user >= 0, let first = summary.split(whereSeparator: \.isNewline).first,
-              let current = Int(first) else {
-            throw ADBError.commandFailed("无法确认远程桌面的 Android 用户")
-        }
-        // Switching users may remove the old user's display from the activity list.
-        guard current == user else { throw ADBError.appUserChanged }
-        guard let local = DisplayActivities.parse(summary)[display] else {
+        guard let local = try Self.snapshot(summary, displays: [display], user: user)[display] else {
             throw ADBError.commandFailed("无法确认远程桌面的显示编号")
         }
+        self = local
+    }
+
+    private init(local: DisplayActivities, user: Int, modes: [Int: Bool]) throws {
         if let top = local.top, top.user != user { throw ADBError.appUserChanged }
         foreground = local.top?.package
         packages = Set(local.records.filter { $0.user == user && !$0.isPermissionDialog }.map(\.package))
+        freeform = local.top.flatMap { modes[$0.task] }
+    }
+
+    /// A single activity dump serves all surfaces, even when the Mac hosts several streams.
+    static func snapshot(_ summary: String, displays: Set<Int>, user: Int) throws -> [Int: Self] {
+        let lines = summary.split(whereSeparator: \.isNewline)
+        guard user >= 0, let first = lines.first, let current = Int(first) else {
+            throw ADBError.commandFailed("无法确认远程桌面的 Android 用户")
+        }
+        guard current == user else { throw ADBError.appUserChanged }
+        let parsed = DisplayActivities.parse(summary)
+        var modes = [Int: Bool]()
+        for line in lines where line.contains("Task{") {
+            if let match = line.firstMatch(of: #/Task\{[^}]* #(\d+) [^}]*mode=(fullscreen|freeform)\b/#),
+               let task = Int(match.1) {
+                modes[task] = match.2 == "freeform"
+            }
+        }
+        var states = [Int: Self]()
+        for display in displays where display > 0 {
+            if let local = parsed[display] { states[display] = try Self(local: local, user: user, modes: modes) }
+        }
+        return states
     }
 }
 
 extension ADBManager {
+    public func desktopActivities(on device: ADBDevice, displays: Set<Int>, user: Int) async throws -> [Int: DesktopActivities] {
+        let filter = Self.activityPattern + #"|Task\{.*mode="#
+        let command = "am get-current-user; dumpsys activity activities | grep -E '\(filter)'"
+        let summary = try await appCommand(device, ["shell", command], timeout: 5)
+        return try DesktopActivities.snapshot(summary, displays: displays, user: user)
+    }
+
     public func desktopActivities(on device: ADBDevice, display: Int, user: Int) async throws -> DesktopActivities {
-        let summary = try await appCommand(device, ["shell", "am get-current-user; \(Self.activitySummary)"], timeout: 5)
-        return try DesktopActivities(summary: summary, display: display, user: user)
+        guard let state = try await desktopActivities(on: device, displays: [display], user: user)[display] else {
+            throw ADBError.commandFailed("无法确认远程桌面的显示编号")
+        }
+        return state
     }
 }
