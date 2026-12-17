@@ -391,7 +391,10 @@ extension AppProjectionSmokeTests {
                 try #require(pane.hitTest(point) === button)
                 button.performClick(nil)
             }
+            let workspace = try #require(root.mirrorWindowController?.desktopWorkspace)
             let original = a.frame
+            #expect(a.video.frame.height > a.video.frame.width)
+            #expect(a.video.inputController.deviceSize.height > a.video.inputController.deviceSize.width)
             try click("最大化", on: a)
             #expect(primary.isPaneMaximized && a.frame.width > original.width)
             try click("最小化", on: a)
@@ -401,6 +404,8 @@ extension AppProjectionSmokeTests {
             try click("还原", on: a)
             #expect(a.frame == original && !primary.isPaneMaximized)
             canvas.tile()
+            // Both test tools accept any orientation. Exercise the landscape override from launch.
+            workspace.setWindowShape(.landscape, for: clock)
             try #require(root.openDesktopApp(clock))
             let child = try #require(root.desktopChildren.last)
             try await waitUntil { child.canControl && root.canControl }
@@ -415,6 +420,12 @@ extension AppProjectionSmokeTests {
             try #require(root.openDesktopApp(settings))
             #expect(root.activePane === primary && root.desktopChildren.count == 2 && manager.sessions.count == 1)
             let start = b.frame
+            try #require(a.video.frame.height > a.video.frame.width && b.video.frame.width > b.video.frame.height)
+            try await waitUntil {
+                let left = a.video.inputController.deviceSize, right = b.video.inputController.deviceSize
+                return left.height > left.width && right.width > right.height && right.height > 0
+            }
+            print("[Panes] portrait \(a.video.inputController.deviceSize) and landscape \(b.video.inputController.deviceSize)")
             func drag(_ point: CGPoint, _ dx: CGFloat, _ dy: CGFloat) throws {
                 let pos = canvas.convert(point, to: nil)
                 let hit = canvas.hitTest(canvas.convert(point, to: canvas.superview))
@@ -429,9 +440,11 @@ extension AppProjectionSmokeTests {
                 }
             }
             try drag(.init(x: start.maxX - 9, y: start.maxY - 9), -96, -120)
+            let resized = b.frame
+            #expect(resized.width < start.width && resized.height == start.height - 120)
+            #expect(abs(b.video.frame.width / b.video.frame.height - 16.0 / 9) < 0.01)
             try drag(.init(x: b.frame.midX, y: b.frame.minY + 12), -160, 45)
-            #expect(b.frame.minX == start.minX - 160 && b.frame.width == start.width - 96)
-            #expect(b.frame.minY == start.minY + 45 && b.frame.height == start.height - 120)
+            #expect(b.frame == resized.offsetBy(dx: -160, dy: 45))
             #expect(root.activePane === child && canvas.subviews.last === b)
             let target = try #require(child.mirrorWindowController?.desktopResolution())
             try await waitUntil {
@@ -443,10 +456,23 @@ extension AppProjectionSmokeTests {
             canvas.zoom(child)
             #expect(b.frame.width > start.width)
             canvas.zoom(child)
-            #expect(b.frame.width == start.width - 96)
+            #expect(b.frame.size == resized.size)
             canvas.tile()
             #expect(b.frame == start && !a.frame.intersects(b.frame))
-            let workspace = try #require(root.mirrorWindowController?.desktopWorkspace)
+            workspace.setWindowShape(.automatic, for: clock)
+            try await waitUntil {
+                let size = b.video.inputController.deviceSize
+                return size.height > size.width && b.video.frame.height > b.video.frame.width
+            }
+            #expect(child.displayID == second && primary.displayID == first)
+            // Simulate an explicit orientation request from an activity on the same display.
+            canvas.updateOrientation(for: child, requested: .landscape)
+            #expect(b.frame == start && !a.frame.intersects(b.frame))
+            canvas.updateOrientation(for: child, requested: nil)
+            #expect(b.video.frame.height > b.video.frame.width)
+            workspace.setWindowShape(.landscape, for: clock)
+            try await waitUntil { b.video.inputController.deviceSize.width > b.video.inputController.deviceSize.height }
+            #expect(b.frame == start && !a.frame.intersects(b.frame))
             workspace.pin(clock)
             #expect(workspace.dockApps == [clock, settings] && workspace.unread)
             workspace.toggle(.overview)
@@ -461,7 +487,8 @@ extension AppProjectionSmokeTests {
             #expect(root.activePane === child)
             canvas.snap(primary, right: true)
             canvas.snap(child, right: false)
-            #expect(a.frame == start && !a.frame.intersects(b.frame))
+            #expect(a.frame.minX > canvas.bounds.midX && b.frame.maxX < canvas.bounds.midX)
+            #expect(a.video.frame.height > a.video.frame.width && b.video.frame.width > b.video.frame.height)
             canvas.tile()
             canvas.toggleDesktop()
             #expect(canvas.showingDesktop && root.activePane == nil && a.isHidden && b.isHidden)

@@ -22,9 +22,23 @@ struct DesktopConfiguration: Equatable, Sendable {
 
     /// The input is the video surface in backing pixels, excluding the dock.
     /// Fit both axes together and quantize to avoid restarting the encoder for subpixel changes.
-    func resolution(for pixels: CGSize) -> DisplaySize? {
+    func resolution(for pixels: CGSize, paneAspect: CGFloat? = nil) -> DisplaySize? {
         guard isValid, pixels.width.isFinite, pixels.height.isFinite,
               pixels.width >= 1, pixels.height >= 1 else { return nil }
+        if mode == .windows {
+            // Quantize the short edge first. Reusing the pane's intended aspect
+            // avoids repeated resize packets caused by one-point tiling changes.
+            let aspect = paneAspect ?? (pixels.width / pixels.height)
+            guard aspect.isFinite, aspect > 0 else { return nil }
+            let ratio = max(aspect, 1 / aspect)
+            let limit = CGFloat(longEdge / 8 * 8)
+            let minimum = ceil(CGFloat(dpi) * 360 / 160 / 8) * 8
+            let short = max(minimum, floor(min(pixels.width, pixels.height) / 8) * 8)
+            let long = min(limit, (short * ratio / 8).rounded() * 8)
+            let aligned = max(8, (long / ratio / 8).rounded() * 8)
+            return aspect < 1 ? DisplaySize(width: Int(aligned), height: Int(long))
+                              : DisplaySize(width: Int(long), height: Int(aligned))
+        }
         let scale = min(1, CGFloat(longEdge) / max(pixels.width, pixels.height))
         func align(_ value: CGFloat) -> Int { max(8, Int(value * scale / 8) * 8) }
         return DisplaySize(width: align(pixels.width), height: align(pixels.height))

@@ -1,31 +1,6 @@
 import AppKit
+import MetalCastCore
 import SwiftUI
-
-/// Geometry in the Mac canvas is independent of both backing scale and Android density.
-enum DesktopGeometry {
-    static let gap: CGFloat = 6
-    static let title: CGFloat = 30
-
-    static func fit(_ proposed: CGRect, in area: CGRect) -> CGRect {
-        let w = min(area.width, max(210, proposed.width))
-        let h = min(area.height, max(142, proposed.height))
-        let x = max(area.minX, min(proposed.minX, area.maxX - w))
-        let y = max(area.minY, min(proposed.minY, area.maxY - h))
-        return CGRect(x: x, y: y, width: w, height: h).integral
-    }
-
-    static func tile(_ index: Int, count: Int, in area: CGRect) -> CGRect {
-        guard count > 0, index >= 0, index < count else { return .zero }
-        let cols = Int(ceil(sqrt(Double(count))))
-        let rows = (count + cols - 1) / cols
-        let row = index / cols, column = index % cols
-        let inRow = min(cols, count - row * cols)
-        let w = floor((area.width + gap) / CGFloat(inRow))
-        let h = floor((area.height + gap) / CGFloat(rows))
-        return fit(CGRect(x: area.minX + CGFloat(column) * w, y: area.minY + CGFloat(row) * h,
-                          width: w - gap, height: h - gap), in: area)
-    }
-}
 
 final class DesktopCanvas: NSView {
     static let barHeight: CGFloat = 48
@@ -76,17 +51,66 @@ final class DesktopCanvas: NSView {
         addSubview(pane)
         if session.usesPanes {
             pane.isHidden = session.isPaneMinimized
-            pane.place(defaultFrame)
+            pane.place(defaultFrame(for: pane))
             if tiled { relayout() }
             if !pane.isHidden && nextActivation == session.id { activate(session) }
         } else { relayout() }
         refreshTitles()
     }
 
-    private var defaultFrame: CGRect {
+    private func defaultFrame(for pane: DesktopPane) -> CGRect {
         let offset = CGFloat((max(1, visible.count) - 1) % 5) * 18
-        let proposed = workArea.insetBy(dx: workArea.width * 0.13, dy: workArea.height * 0.1)
-        return DesktopGeometry.fit(proposed.offsetBy(dx: offset, dy: offset), in: workArea)
+        let slot = workArea.insetBy(dx: floor(workArea.width * 0.08), dy: floor(workArea.height * 0.05))
+        let frame = DesktopGeometry.contained(pane.aspect, in: slot).offsetBy(dx: offset, dy: offset)
+        return DesktopGeometry.positioned(frame, aspect: pane.aspect, in: workArea)
+    }
+
+    func applicationChanged(in session: MirrorSession) {
+        guard let pane = pane(for: session) else { return }
+        pane.sizing = DesktopPane.sizing(for: session)
+        refit(pane)
+    }
+
+    func updateOrientation(for session: MirrorSession, requested: DesktopOrientation?) {
+        guard let pane = pane(for: session) else { return }
+        let old = pane.aspect
+        pane.sizing.requested = requested
+        if requested != nil { pane.sizing.rotatedFrame = nil }
+        if old != pane.aspect { refit(pane) }
+    }
+
+    func acceptRotatedFrame(for session: MirrorSession, orientation: DesktopOrientation) {
+        guard let pane = pane(for: session), pane.sizing.shape == .automatic,
+              pane.sizing.requested == nil, pane.sizing.rotatedFrame == nil else { return }
+        let old = pane.aspect
+        pane.sizing.rotatedFrame = orientation
+        if old != pane.aspect { refit(pane) }
+    }
+
+    func changeShape(_ shape: DesktopWindowShape, for session: MirrorSession) {
+        guard let pane = pane(for: session) else { return }
+        pane.sizing.shape = shape
+        pane.sizing.rotatedFrame = nil
+        refit(pane)
+    }
+
+    private func refit(_ pane: DesktopPane) {
+        guard workArea.width > 0, workArea.height > DesktopGeometry.header else { return }
+        if let old = pane.restoreFrame {
+            pane.restoreFrame = DesktopGeometry.reoriented(old, aspect: pane.aspect, in: workArea)
+        }
+        if !tiled && pane.restoreFrame == nil && pane.snappedRight == nil {
+            pane.place(DesktopGeometry.reoriented(pane.frame, aspect: pane.aspect, in: workArea))
+        } else { relayout() }
+    }
+
+    private func manualFrame(for pane: DesktopPane) -> CGRect {
+        if pane.restoreFrame != nil { return DesktopGeometry.contained(pane.aspect, in: workArea) }
+        if let right = pane.snappedRight {
+            let half = DesktopGeometry.tile(right ? 1 : 0, count: 2, in: workArea)
+            return DesktopGeometry.contained(pane.aspect, in: half)
+        }
+        return DesktopGeometry.positioned(pane.frame, aspect: pane.aspect, in: workArea)
     }
 
     func detach(_ session: MirrorSession) {
@@ -169,7 +193,10 @@ final class DesktopCanvas: NSView {
     func snap(_ session: MirrorSession, right: Bool) {
         guard let pane = pane(for: session), session.usesPanes else { return }
         activate(session)
-        move(pane, to: DesktopGeometry.tile(right ? 1 : 0, count: 2, in: workArea), resizing: false)
+        tiled = false
+        pane.restoreFrame = nil
+        pane.snappedRight = right
+        pane.place(manualFrame(for: pane))
     }
 
     func activate(_ session: MirrorSession) {
@@ -185,7 +212,7 @@ final class DesktopCanvas: NSView {
         if pane.isHidden {
             pane.isHidden = false
             if tiled { relayout() }
-            else { pane.place(pane.restoreFrame != nil ? workArea : DesktopGeometry.fit(pane.frame, in: workArea)) }
+            else { pane.place(manualFrame(for: pane)) }
             pane.video.needsDisplay = true
             session.mirrorWindowController?.scheduleDesktopResize()
         }
@@ -205,7 +232,7 @@ final class DesktopCanvas: NSView {
 
     func tile() {
         tiled = true
-        for pane in visible { pane.restoreFrame = nil }
+        for pane in panes { pane.restoreFrame = nil; pane.snappedRight = nil }
         relayout()
     }
 
@@ -215,23 +242,24 @@ final class DesktopCanvas: NSView {
         tiled = false
         if let old = pane.restoreFrame {
             pane.restoreFrame = nil
-            pane.place(DesktopGeometry.fit(old, in: workArea))
+            pane.place(DesktopGeometry.positioned(old, aspect: pane.aspect, in: workArea))
         } else {
             pane.restoreFrame = pane.frame
-            pane.place(workArea)
+            pane.place(manualFrame(for: pane))
         }
     }
 
-    func move(_ pane: DesktopPane, to proposed: CGRect, resizing: Bool) {
+    func move(_ pane: DesktopPane, to proposed: CGRect, resizingFrom original: CGRect?) {
         guard panes.contains(where: { $0 === pane }) else { return }
         tiled = false
         pane.restoreFrame = nil
-        var rect = proposed
-        if resizing {
-            rect.size.width = min(workArea.maxX - rect.minX, max(210, rect.size.width))
-            rect.size.height = min(workArea.maxY - rect.minY, max(142, rect.size.height))
+        pane.snappedRight = nil
+        if let original {
+            let delta = CGSize(width: proposed.width - original.width, height: proposed.height - original.height)
+            pane.place(DesktopGeometry.resized(original, delta: delta, aspect: pane.aspect, in: workArea))
+        } else {
+            pane.place(DesktopGeometry.positioned(proposed, aspect: pane.aspect, in: workArea))
         }
-        pane.place(DesktopGeometry.fit(rect, in: workArea))
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -242,14 +270,15 @@ final class DesktopCanvas: NSView {
     private func relayout() {
         guard bounds.width > 20, bounds.height > 50 else { return }
         let shown = visible
-        for (index, pane) in shown.enumerated() {
-            let rect: CGRect
-            if root?.usesPanes != true { rect = bounds }
-            else if pane.restoreFrame != nil { rect = workArea }
-            else if tiled && shown.count == 1 { rect = defaultFrame }
-            else if tiled { rect = DesktopGeometry.tile(index, count: shown.count, in: workArea) }
-            else { rect = DesktopGeometry.fit(pane.frame, in: workArea) }
-            pane.place(rect)
+        if root?.usesPanes != true {
+            for pane in shown { pane.place(bounds) }
+        } else if !tiled {
+            for pane in shown { pane.place(manualFrame(for: pane)) }
+        } else if shown.count == 1 {
+            shown[0].place(defaultFrame(for: shown[0]))
+        } else {
+            let frames = DesktopGeometry.arrange(shown.map(\.aspect), in: workArea)
+            for (pane, frame) in zip(shown, frames) { pane.place(frame) }
         }
     }
 
@@ -273,6 +302,9 @@ final class DesktopCanvas: NSView {
 final class DesktopPane: NSView {
     weak var session: MirrorSession?
     let video: MirrorMTKView
+    var sizing: DesktopPaneSizing
+    var aspect: CGFloat? { sizing.aspect }
+    var snappedRight: Bool?
     private let caption = NSTextField(labelWithString: "")
     private lazy var minimizeButton = TrafficLightButton.minimize(target: self, action: #selector(minimize))
     private lazy var zoomButton = TrafficLightButton.fullScreen(target: self, action: #selector(toggleZoom))
@@ -295,9 +327,18 @@ final class DesktopPane: NSView {
         }
     }
 
+    static func sizing(for session: MirrorSession) -> DesktopPaneSizing {
+        guard let app = session.projection?.app, let workspace = session.desktopParent?.mirrorWindowController?.desktopWorkspace else {
+            return DesktopPaneSizing(display: .init(), launch: nil, shape: .free)
+        }
+        let settings = workspace.owner.appOptions(for: session.device, app: app).displaySettings
+        return DesktopPaneSizing(display: settings, launch: session.desktopLaunchOrientation, shape: workspace.windowShape(for: app))
+    }
+
     init(session: MirrorSession, video: MirrorMTKView) {
         self.session = session
         self.video = video
+        sizing = Self.sizing(for: session)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
@@ -313,7 +354,6 @@ final class DesktopPane: NSView {
         caption.lineBreakMode = .byTruncatingTail
         caption.maximumNumberOfLines = 1
         addSubview(caption)
-        caption.alignment = .center
         minimizeButton.setSymbol("minus", label: "最小化 (⌘M)")
         zoomButton.setSymbol("plus", label: "最大化")
         closeButton.setSymbol("xmark", label: "关闭此窗口 (⌘W)")
@@ -355,7 +395,9 @@ final class DesktopPane: NSView {
         guard resized else { return }
         let h = DesktopGeometry.title
         if session?.usesPanes == true {
-            caption.frame = CGRect(x: 68, y: 6, width: max(1, bounds.width - 136), height: 18)
+            let narrow = bounds.width < 205
+            caption.alignment = narrow ? .left : .center
+            caption.frame = CGRect(x: 68, y: 6, width: max(1, bounds.width - (narrow ? 74 : 136)), height: 18)
             for (index, button) in lights.enumerated() {
                 button.frame = CGRect(x: 11 + CGFloat(index * 19), y: 9, width: 12, height: 12)
             }
@@ -401,7 +443,7 @@ final class DesktopPane: NSView {
             frame.size.width += dx
             frame.size.height += dy
         } else {
-            if frame.width >= canvas.bounds.width - 2 * DesktopGeometry.gap {
+            if restoreFrame != nil || frame.width >= canvas.bounds.width - 2 * DesktopGeometry.gap {
                 let pointerRatio = (gesture.point.x - frame.minX) / frame.width
                 frame.size = restoreFrame?.size ?? CGSize(width: frame.width * 0.76, height: frame.height * 0.76)
                 frame.origin.x = gesture.point.x - frame.width * pointerRatio
@@ -410,7 +452,7 @@ final class DesktopPane: NSView {
             frame.origin.x += dx
             frame.origin.y += dy
         }
-        canvas.move(self, to: frame, resizing: gesture.resize)
+        canvas.move(self, to: frame, resizingFrom: gesture.resize ? gesture.frame : nil)
     }
 
     override func mouseUp(with event: NSEvent) { gesture = nil }
@@ -423,11 +465,26 @@ final class DesktopPane: NSView {
                                 ("平铺所有窗口", #selector(tile)), ("返回", #selector(back))] {
             menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
-        if session.desktopParent != nil {
+        if let workspace = session.desktopParent?.mirrorWindowController?.desktopWorkspace,
+           let app = session.projection?.app {
+            let submenu = NSMenu()
+            for shape in DesktopWindowShape.allCases {
+                let item = submenu.addItem(withTitle: shape.title, action: #selector(setWindowShape(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = shape.rawValue
+                item.state = workspace.windowShape(for: app) == shape ? .on : .off
+            }
+            menu.addItem(withTitle: "窗口比例", action: nil, keyEquivalent: "").submenu = submenu
             menu.addItem(.separator())
             menu.addItem(withTitle: "关闭此窗口", action: #selector(closePane), keyEquivalent: "").target = self
         }
         NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func setWindowShape(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let shape = DesktopWindowShape(rawValue: raw),
+              let session, let app = session.projection?.app else { return }
+        session.desktopParent?.mirrorWindowController?.desktopWorkspace?.setWindowShape(shape, for: app)
     }
 
     @objc private func tile() { canvas?.tile() }

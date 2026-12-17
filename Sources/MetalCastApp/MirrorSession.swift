@@ -139,6 +139,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     @Published private(set) var muMuApps: MuMuAppStack?
     @Published private(set) var desktopActivities: DesktopActivities?
+    private(set) var desktopLaunchOrientation: DesktopOrientation?
     // Only the root reserves the device in SessionManager. Pane streams are owned and drained by it.
     weak var desktopParent: MirrorSession?
     @Published var desktopChildren: [MirrorSession] = [] {
@@ -449,8 +450,14 @@ final class MirrorSession: ObservableObject, Identifiable {
                     self.watchMuMuDisplay(display, app: app)
                 }
                 if self.isDesktop {
+                    let switching = self.desktopParent != nil && self.projection?.app.id != app.id
+                    if switching {
+                        self.desktopLaunchOrientation = await service.desktopLaunchOrientation(app, on: self.device)
+                        guard self.isCurrent, !Task.isCancelled else { return }
+                    }
                     self.desktopActivities = nil
                     self.projection?.app = app
+                    if switching { self.canvas?.applicationChanged(in: self) }
                     self.mirrorWindowController?.mtkView.inputController.projection = self.projection
                     self.refreshAppPreferences()
                     self.mirrorWindowController?.updateDeviceName(self.title)
@@ -511,6 +518,9 @@ final class MirrorSession: ObservableObject, Identifiable {
             guard next != pane.desktopActivities || pane.foregroundCheckFailed else { continue }
             pane.foregroundCheckFailed = false
             pane.desktopActivities = next
+            if pane.desktopParent != nil {
+                canvas?.updateOrientation(for: pane, requested: next.requestedOrientation)
+            }
             pane.refreshAppPreferences()
             if pane !== self { objectWillChange.send() }
             owner?.objectWillChange.send()
@@ -724,6 +734,11 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
+    private func lookupDesktopOrientation() async -> DesktopOrientation? {
+        guard desktopParent != nil, let app = projection?.app else { return nil }
+        return await adb.desktopLaunchOrientation(app, on: device)
+    }
+
     func launch(presentWindow: Bool = true, powerOn: Bool = true) async {
         self.presentWindow = presentWindow
         guard isCurrent, let clipboard = owner?.clipboard else { return }
@@ -744,11 +759,13 @@ final class MirrorSession: ObservableObject, Identifiable {
                 return
             }
 
+            async let orientation = lookupDesktopOrientation()
             let serverRemotePath = ADBManager.mirrorServerPath(id: id)
             didAttemptPush = true
             try await adb.pushServer(serial: device.serial, transportId: device.transportId,
                                      localPath: serverLocalPath, remotePath: serverRemotePath)
-            guard isCurrent else { return }
+            desktopLaunchOrientation = await orientation
+            guard isCurrent, !Task.isCancelled else { return }
 
             let scid = UInt32.random(in: 0x10000000...0x7FFFFFFF)
             let socketName = String(format: "scrcpy_%08x", scid)

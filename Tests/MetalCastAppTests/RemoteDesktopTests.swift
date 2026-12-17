@@ -82,6 +82,9 @@ struct RemoteDesktopTests {
         let root = try #require(manager.desktop(for: phone))
         let other = try #require(manager.desktop(for: peer))
         let desktop = DesktopWorkspace(root: root, owner: manager, user: 0)
+        desktop.setWindowShape(.landscape, for: first)
+        desktop.setWindowShape(.portrait, for: work)
+        #expect(desktop.windowShape(for: work) == .automatic)
         desktop.pin(first)
         desktop.pin(work)
         desktop.pin(second)
@@ -104,10 +107,12 @@ struct RemoteDesktopTests {
         let restored = DesktopWorkspace(root: root, owner: manager, user: 0)
         #expect(restored.pinned == desktop.pinned && restored.events.count == 1)
         #expect(restored.backdrop == .dusk && !restored.showIcons && !restored.magnify)
+        #expect(restored.windowShape(for: first) == .landscape && restored.windowShape(for: second) == .automatic)
         restored.pin(first)
         #expect(restored.pinned == [second.id])
         for isolated in [DesktopWorkspace(root: root, owner: manager, user: 1),
                          DesktopWorkspace(root: other, owner: manager, user: 0)] {
+            #expect(isolated.windowShape(for: first) == .automatic)
             #expect(isolated.pinned.isEmpty && isolated.backdrop == .coast && isolated.magnify && isolated.showIcons)
         }
         await manager.stopAllAndAwaitCleanup()
@@ -288,6 +293,90 @@ extension RemoteDesktopTests {
         }
     }
 
+    @Test("Launch hints, foreground requests and overrides resolve independently per pane")
+    func appOrientation() throws {
+        for raw in ["1", "7", "9", "12", "SCREEN_ORIENTATION_USER_PORTRAIT"] {
+            #expect(DesktopOrientation(android: raw) == .portrait)
+        }
+        for raw in ["0", "6", "8", "11", "SCREEN_ORIENTATION_SENSOR_LANDSCAPE"] {
+            #expect(DesktopOrientation(android: raw) == .landscape)
+        }
+        for raw in ["-1", "4", "14", "SCREEN_ORIENTATION_LOCKED", "SCREEN_ORIENTATION_UNSPECIFIED"] {
+            #expect(DesktopOrientation(android: raw) == nil)
+        }
+        var sizing = DesktopPaneSizing(display: .init(), launch: .landscape, shape: .automatic)
+        #expect(sizing.aspect == 16.0 / 9)
+        sizing.requested = .portrait
+        #expect(sizing.aspect == 9.0 / 16)
+        sizing.shape = .landscape
+        #expect(sizing.aspect == 16.0 / 9)
+        sizing.shape = .free
+        #expect(sizing.aspect == nil)
+        let config = AppDisplaySettings(size: .init(width: 1080, height: 2400))
+        let phone = DesktopPaneSizing(display: config, launch: nil, shape: .automatic)
+        #expect(abs((phone.aspect ?? 0) - 0.45) < 0.001)
+        let windows = DesktopConfiguration(mode: .windows)
+        let resolution = try #require(windows.resolution(for: .init(width: 180, height: 320)))
+        #expect(resolution.width == 544 && resolution.height == 968)
+        #expect(windows.resolution(for: .init(width: 267, height: 476), paneAspect: 9.0 / 16) == resolution)
+        #expect(windows.resolution(for: .init(width: 4096, height: 2304), paneAspect: 16.0 / 9) == .init(width: 2560, height: 1440))
+        #expect(DesktopConfiguration().resolution(for: .init(width: 180, height: 320))?.width == 176)
+    }
+
+    @Test("A rotated page uses only the top activity's orientation on its own display")
+    func foregroundOrientation() throws {
+        let sample = """
+        7
+        Display #0 (activities from top to bottom):
+          topResumedActivity=ActivityRecord{z u7 app.first/.Main t9}
+          * Hist #0: ActivityRecord{z u7 app.first/.Main t9}
+            requestedOrientation=SCREEN_ORIENTATION_LANDSCAPE
+        Display #12 (activities from top to bottom):
+          topResumedActivity=ActivityRecord{a u7 app.first/.Player t10}
+          * Hist #1: ActivityRecord{a u7 app.first/.Player t10}
+            overrideOrientation=SCREEN_ORIENTATION_UNSPECIFIED
+            requestedOrientation=SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+          * Hist #0: ActivityRecord{b u7 app.first/.Main t10}
+            requestedOrientation=SCREEN_ORIENTATION_PORTRAIT
+        Display #13 (activities from top to bottom):
+          topResumedActivity=ActivityRecord{c u7 app.second/.Reader t11}
+          * Hist #0: ActivityRecord{c u7 app.second/.Reader t11}
+            mRequestedOrientation=7
+        Display #14 (activities from top to bottom):
+          topResumedActivity=ActivityRecord{d u7 app.second/.Unknown t12}
+          * Hist #0: ActivityRecord{e u7 app.second/.Old t12}
+            requestedOrientation=SCREEN_ORIENTATION_PORTRAIT
+        """
+        let states = try DesktopActivities.snapshot(sample, displays: [0, 12, 13, 14], user: 7)
+        #expect(states[0] == nil && states[12]?.requestedOrientation == .landscape)
+        #expect(states[13]?.requestedOrientation == .portrait && states[14]?.requestedOrientation == nil)
+    }
+
+    @Test("Portrait and landscape panes fit, tile, rotate and resize without stretching the video")
+    func proportionalLayout() throws {
+        let phone: CGFloat = 9.0 / 16, wide: CGFloat = 16.0 / 9
+        for area in [CGRect(x: 6, y: 6, width: 548, height: 272), CGRect(x: 6, y: 6, width: 1088, height: 564)] {
+            for ratios: [CGFloat?] in [[phone, wide], [phone, phone], [wide, wide], [phone, nil, wide],
+                                       [wide, phone, phone, wide, phone, phone]] {
+                let frames = DesktopGeometry.arrange(ratios, in: area)
+                try #require(frames.count == ratios.count)
+                for (index, rect) in frames.enumerated() {
+                    #expect(area.contains(rect))
+                    #expect(!frames.prefix(index).contains { rect.intersects($0) })
+                    if let ratio = ratios[index] {
+                        #expect(abs((rect.width - 2) - ratio * (rect.height - 32)) <= 1)
+                    }
+                }
+            }
+            let mixed = DesktopGeometry.arrange([phone, wide], in: area)
+            #expect(mixed[0].width < mixed[1].width)
+            let rotated = DesktopGeometry.reoriented(mixed[1], aspect: phone, in: area)
+            #expect(area.contains(rotated) && rotated.height > rotated.width)
+            let bigger = DesktopGeometry.resized(rotated, delta: .init(width: 500, height: 10), aspect: phone, in: area)
+            #expect(area.contains(bigger) && abs(bigger.width - 2 - (bigger.height - 32) * phone) <= 1)
+        }
+    }
+
     @Test("Tile two to six panes without overlap and constrain dragged frames")
     func layout() {
         let area = CGRect(x: 6, y: 6, width: 1188, height: 708)
@@ -350,6 +439,7 @@ extension RemoteDesktopTests {
           "-t 42 shell pm list packages -3 "*) echo 'package:app.first versionCode:1' ;;
           "-t 42 shell pm list packages -s "*) echo 'package:app.second versionCode:2' ;;
           "-t 42 shell cmd package query-activities "*) echo 'app.first/.Main'; echo 'app.second/.Clock' ;;
+          *"screenOrientation="*) echo 'screenOrientation=6 configChanges=0x10' ;;
           *"cmd notification list"*) echo 7; echo '2 app.first'; echo '1 app.unknown'; echo 7 ;;
           *) exit 1 ;;
         esac
@@ -400,6 +490,7 @@ extension RemoteDesktopTests {
         }
         let apps = try #require(model.catalog?.desktopApps(user: 7))
         try #require(apps.count == 2)
+        #expect(await adb.desktopLaunchOrientation(apps[0], on: phone) == .landscape)
         #expect(!workspace.drop(DesktopAppDrag(desktop: UUID(), appID: apps[0].id)))
         #expect(!workspace.drop(workspace.drag(work)))
         #expect(workspace.drop(workspace.drag(apps[1])))

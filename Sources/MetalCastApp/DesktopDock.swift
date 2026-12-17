@@ -19,6 +19,7 @@ struct DesktopAppMenu: View {
         } else {
             Button("打开「\(app.name)」") { workspace.open(app) }
         }
+        DesktopShapeMenu(workspace: workspace, app: app)
         Divider()
         if let index = workspace.pinned.firstIndex(of: app.id) {
             Button("从程序坞移除") { workspace.pin(app) }
@@ -28,6 +29,18 @@ struct DesktopAppMenu: View {
             Button("保留在程序坞") { workspace.pin(app) }
         }
         Button("应用管理…") { workspace.manageApps() }
+    }
+}
+
+struct DesktopShapeMenu: View {
+    @ObservedObject var workspace: DesktopWorkspace
+    let app: AndroidApp
+
+    var body: some View {
+        Picker("窗口比例", selection: Binding(get: { workspace.windowShape(for: app) },
+                                           set: { workspace.setWindowShape($0, for: app) })) {
+            ForEach(DesktopWindowShape.allCases, id: \.self) { Text($0.title) }
+        }.pickerStyle(.menu)
     }
 }
 

@@ -50,6 +50,7 @@ struct ActivityRecord: Hashable, Sendable {
     let task: Int
     var caller: String?
     var callerUser: Int?
+    var requestedOrientation: DesktopOrientation?
 
     init?(_ line: Substring) {
         guard let start = line.range(of: "ActivityRecord{") else { return nil }
@@ -120,6 +121,13 @@ struct DisplayActivities {
                 } else if line.contains("Task{"), let match = line.firstMatch(of: #/Task\{[^}]* #(\d+) .*type=(?:home|recents|assistant|dream)\b/#),
                           let task = Int(match.1) {
                     stack.systemTasks.insert(task)
+                } else if let index = pending,
+                          let match = line.firstMatch(of: #/^\s*(requestedOrientation|mRequestedOrientation|overrideOrientation)=([A-Z_0-9-]+)/#) {
+                    // These fields belong to the preceding Hist entry, not necessarily the resumed one.
+                    let direction = DesktopOrientation(android: String(match.2))
+                    if match.1 != "overrideOrientation" || stack.history[index].requestedOrientation == nil {
+                        stack.history[index].requestedOrientation = direction
+                    }
                 } else if let index = pending, line.contains("launchedFromPackage=") {
                     pending = nil
                     let fields = line.split(whereSeparator: \.isWhitespace)
@@ -310,6 +318,22 @@ extension ADBManager {
     }
 }
 
+/// Android ActivityInfo constants and their dumpsys equivalents. Unspecified,
+/// sensor and locked modes give no reliable information about the preferred axis.
+public enum DesktopOrientation: String, Sendable {
+    case portrait, landscape
+
+    init?(android value: String) {
+        switch value {
+        case "1", "7", "9", "12", "SCREEN_ORIENTATION_PORTRAIT", "SCREEN_ORIENTATION_SENSOR_PORTRAIT",
+             "SCREEN_ORIENTATION_REVERSE_PORTRAIT", "SCREEN_ORIENTATION_USER_PORTRAIT": self = .portrait
+        case "0", "6", "8", "11", "SCREEN_ORIENTATION_LANDSCAPE", "SCREEN_ORIENTATION_SENSOR_LANDSCAPE",
+             "SCREEN_ORIENTATION_REVERSE_LANDSCAPE", "SCREEN_ORIENTATION_USER_LANDSCAPE": self = .landscape
+        default: return nil
+        }
+    }
+}
+
 /// Only describe this session's own display. Never offer a task from the
 /// physical screen or a different profile as an existing desktop window.
 public struct DesktopActivities: Equatable, Sendable {
@@ -317,6 +341,7 @@ public struct DesktopActivities: Equatable, Sendable {
     public let packages: Set<String>
 
     public let freeform: Bool?
+    public let requestedOrientation: DesktopOrientation?
 
     init(summary: String, display: Int, user: Int) throws {
         guard let local = try Self.snapshot(summary, displays: [display], user: user)[display] else {
@@ -328,6 +353,10 @@ public struct DesktopActivities: Equatable, Sendable {
     private init(local: DisplayActivities, user: Int, modes: [Int: Bool]) throws {
         if let top = local.top, top.user != user { throw ADBError.appUserChanged }
         foreground = local.top?.package
+        requestedOrientation = local.top.flatMap { top in
+            guard !top.isPermissionDialog else { return nil }
+            return local.history.first { $0.identifies(top) }?.requestedOrientation
+        }
         packages = Set(local.records.filter { $0.user == user && !$0.isPermissionDialog }.map(\.package))
         freeform = local.top.flatMap { modes[$0.task] }
     }
@@ -356,8 +385,25 @@ public struct DesktopActivities: Equatable, Sendable {
 }
 
 extension ADBManager {
+    /// One optional, read-only lookup before creating the virtual display. Use the
+    /// same categories as launchers(), without transferring the package dump.
+    public func desktopLaunchOrientation(_ app: AndroidApp, on device: ADBDevice) async -> DesktopOrientation? {
+        let user = app.space.user
+        guard app.space == .personal(user), app.canLaunch else { return nil }
+        let categories = AppLauncher.categories.joined(separator: " ")
+        let command = """
+        for c in \(categories); do
+          info=$(cmd package query-activities --user \(user) -a android.intent.action.MAIN -c android.intent.category.$c -p \(app.packageName) | grep -m 1 'screenOrientation=')
+          if [ -n "$info" ]; then echo "$info"; break; fi
+        done
+        """
+        guard let output = try? await appCommand(device, ["shell", command], timeout: 3),
+              let match = output.firstMatch(of: #/\bscreenOrientation=([A-Z_0-9-]+)/#) else { return nil }
+        return DesktopOrientation(android: String(match.1))
+    }
+
     public func desktopActivities(on device: ADBDevice, displays: Set<Int>, user: Int) async throws -> [Int: DesktopActivities] {
-        let filter = Self.activityPattern + #"|Task\{.*mode="#
+        let filter = Self.activityPattern + #"|Task\{.*mode=|^[[:space:]]*(requestedOrientation|mRequestedOrientation|overrideOrientation)="#
         let command = "am get-current-user; dumpsys activity activities | grep -E '\(filter)'"
         let summary = try await appCommand(device, ["shell", command], timeout: 5)
         return try DesktopActivities.snapshot(summary, displays: displays, user: user)

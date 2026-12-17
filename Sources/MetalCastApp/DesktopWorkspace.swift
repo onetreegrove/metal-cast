@@ -107,6 +107,21 @@ final class DesktopWorkspace: ObservableObject {
         controller?.displayPanel(nil, workspace: self)
     }
 
+    func windowShape(for app: AndroidApp) -> DesktopWindowShape {
+        guard app.space == .personal(user),
+              let raw = defaults.string(forKey: prefix + "shape." + app.id) else { return .automatic }
+        return DesktopWindowShape(rawValue: raw) ?? .automatic
+    }
+
+    func setWindowShape(_ shape: DesktopWindowShape, for app: AndroidApp) {
+        guard app.space == .personal(user), shape != windowShape(for: app) else { return }
+        objectWillChange.send()
+        let key = prefix + "shape." + app.id
+        if shape == .automatic { defaults.removeObject(forKey: key) }
+        else { defaults.set(shape.rawValue, forKey: key) }
+        if let pane = pane(for: app) { root.canvas?.changeShape(shape, for: pane) }
+    }
+
     func pin(_ app: AndroidApp) {
         guard app.space == .personal(user), app.canLaunch else { return }
         if pinned.contains(app.id) { pinned.removeAll { $0 == app.id } }

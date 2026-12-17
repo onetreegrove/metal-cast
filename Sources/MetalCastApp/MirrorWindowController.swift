@@ -739,14 +739,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    func desktopResolution() -> DisplaySize? {
-        guard let desktop, !isTornDown, let mtkView, let window = mtkView.window, !window.isMiniaturized else { return nil }
+    func desktopResolution(initial: Bool = false) -> DisplaySize? {
+        guard let desktop, !isTornDown, let mtkView, let window = mtkView.window,
+              initial || !window.isMiniaturized else { return nil }
         window.contentView?.layoutSubtreeIfNeeded()
-        return desktop.resolution(for: mtkView.convertToBacking(mtkView.bounds).size)
+        let aspect = (mtkView.superview as? DesktopPane)?.aspect
+        return desktop.resolution(for: mtkView.convertToBacking(mtkView.bounds).size, paneAspect: aspect)
     }
 
     func initialDesktopResolution() -> DisplaySize? {
-        lastResize = desktopResolution()
+        lastResize = desktopResolution(initial: true)
         return lastResize
     }
 
@@ -778,13 +780,20 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func updateResolution(width: Int, height: Int) {
         guard width > 0, height > 0 else { return }
 
-        // The desktop window drives Android's layout. Never resize it back from a video frame.
+        // Window geometry drives resolution. A transposed frame is a rotation
+        // hint only when it matches the last request on both axes.
         if desktop != nil {
             guard !isTornDown else { return }
             let size = CGSize(width: width, height: height)
             if mtkView.inputController.deviceSize != size {
                 mtkView.endManualInput()
                 mtkView.inputController.deviceSize = size
+                if let pane = mirror, pane.desktopParent != nil, pane.isStreaming,
+                   let target = lastResize, abs(target.width - target.height) > 16,
+                   abs(target.width - height) <= 8, abs(target.height - width) <= 8,
+                   target == desktopResolution() {
+                    pane.canvas?.acceptRotatedFrame(for: pane, orientation: width > height ? .landscape : .portrait)
+                }
             }
             return
         }

@@ -83,6 +83,7 @@ struct DesktopMenuBar: View {
                 Divider()
                 Button("最小化       ⌘M") { workspace.dismiss(); root.canvas?.minimize(active) }
                 Button(active.isPaneMaximized ? "还原窗口" : "最大化") { workspace.dismiss(); root.canvas?.zoom(active) }
+                if let app = active.projection?.app { DesktopShapeMenu(workspace: workspace, app: app) }
                 Button("移到左半屏") { workspace.dismiss(); root.canvas?.snap(active, right: false) }
                 Button("移到右半屏") { workspace.dismiss(); root.canvas?.snap(active, right: true) }
                 Button("关闭此窗口       ⌘W") { workspace.dismiss(); active.requestUserStop() }
