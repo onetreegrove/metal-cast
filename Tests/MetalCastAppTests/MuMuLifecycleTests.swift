@@ -53,7 +53,9 @@ struct MuMuLifecycleTests {
             if [ -f partial ]; then exit 0; fi
             echo 'UserInfo{10:nemu_multi_user_10:410} serialNo=10 isPrimary=false'
             echo 'Type: android.os.usertype.full.SECONDARY' ;;
-          "-t 9 shell pm list packages -3 --show-versioncode --user 0"*) echo 'package:com.demo.client versionCode:2' ;;
+          "-t 9 shell pm list packages -3 --show-versioncode --user 0"*)
+            echo 'package:com.demo.client versionCode:2'
+            echo 'package:com.demo.web versionCode:1' ;;
           "-t 9 shell pm list packages -s --show-versioncode --user 0"*) echo 'package:android versionCode:34' ;;
           "-t 9 shell pm list packages -3 --show-versioncode --user 10"*)
             if [ -f failed ]; then echo retry >> attempts; exit 1; fi
@@ -61,10 +63,43 @@ struct MuMuLifecycleTests {
           "-t 9 shell dumpsys package com.demo.client"*)
             if [ -f replaced ]; then inode=200; else inode=100; fi
             echo "    User 10: ceDataInode=$inode installed=true" ;;
-          "-t 9 shell cmd package query-activities "*) echo 'com.demo.client/.Main' ;;
+          "-t 9 shell cmd package query-activities "*)
+            echo 'com.demo.client/.Main'
+            echo 'com.demo.web/.Browser' ;;
           "-t 9 shell pm uninstall "*) touch uninstalled; echo Success ;;
           "-t 9 shell am get-current-user;"*)
             echo 0
+            if [ -f external ] || [ -f primary ]; then
+              if [ -f primary ]; then
+                echo 'Display #0 (activities from top to bottom):'
+              else
+                echo '  mBaseDisplayInfo=DisplayInfo{HDMI, displayId 17", type EXTERNAL, uniqueId "local:124", DeviceProductInfo{name=mumuscreen003, data}}'
+                echo 'Display #17 (activities from top to bottom):'
+              fi
+              echo '  topResumedActivity=ActivityRecord{def u0 com.demo.web/.Browser t18}'
+              echo '  * Hist  #0: ActivityRecord{def u0 com.demo.web/.Browser t18}'
+              if [ ! -f unknown ]; then
+                if [ -f opened ]; then uid=10001; else uid=1010001; fi
+                echo "    launchedFromUid=$uid launchedFromPackage=com.demo.client userId=0"
+              fi
+            fi
+            echo 'Display #12 (activities from top to bottom):'
+            if [ -f recycled ]; then
+              echo '  topResumedActivity=ActivityRecord{xyz u0 com.demo.other/.Main t18}'
+              echo '  mBaseDisplayInfo=DisplayInfo{HDMI, displayId 17", type EXTERNAL, uniqueId "local:124", DeviceProductInfo{name=mumuscreen003, data}}'
+            elif [ -f imported ]; then
+              echo '  topResumedActivity=ActivityRecord{def u0 com.demo.web/.Browser t18}'
+              echo '  * Hist  #0: ActivityRecord{def u0 com.demo.web/.Browser t18}'
+              if [ -f joint ]; then task=18; else task=9; fi
+              echo "  * Hist  #0: ActivityRecord{abc u10 com.demo.client/.Main t$task}"
+              echo '  mBaseDisplayInfo=DisplayInfo{HDMI, displayId 17", type EXTERNAL, uniqueId "local:124", DeviceProductInfo{name=mumuscreen003, data}}'
+            elif [ -f shared ]; then
+              echo '  topResumedActivity=ActivityRecord{def u10 com.demo.web/.Browser t9}'
+              echo '  * Hist  #1: ActivityRecord{def u10 com.demo.web/.Browser t9}'
+              echo '  * Hist  #0: ActivityRecord{abc u10 com.demo.client/.Main t9}'
+            else
+              echo '  topResumedActivity=ActivityRecord{abc u10 com.demo.client/.Main t9}'
+            fi
             if [ ! -f opened ] || [ -f transition ]; then
               echo 'Display #0 (activities from top to bottom):'
               if [ -f transition ]; then mv transition transitioned; fi
@@ -73,10 +108,38 @@ struct MuMuLifecycleTests {
             if [ -f transitioned ]; then id=15; else id=11; fi
             echo "  mBaseDisplayInfo=DisplayInfo{HDMI, displayId $id\", type EXTERNAL, uniqueId \"local:123\", DeviceProductInfo{name=mumuscreen002, data}}"
             echo "Display #$id (activities from top to bottom):"
+            if [ -f gap ]; then mv gap child; exit 0; fi
+            if [ -f child ]; then
+              echo '  topResumedActivity=ActivityRecord{def u0 com.demo.web/.Browser t18}'
+              echo '  * Hist  #0: ActivityRecord{def u0 com.demo.web/.Browser t18}'
+              echo '    launchedFromUid=10001 launchedFromPackage=com.demo.client userId=0'
+              if [ ! -f finished ]; then echo '  * Hist  #0: ActivityRecord{abc u0 com.demo.client/.Main t8}'; fi
+              exit 0
+            fi
+            if [ -f home ]; then
+              echo '  topResumedActivity=ActivityRecord{abc u0 com.demo.client/.Main t8}'
+              echo '  * Hist  #0: ActivityRecord{abc u0 com.demo.client/.Main t8}'
+              echo '  * Hist  #0: ActivityRecord{def u0 com.demo.web/.Browser t18}'
+              echo '    launchedFromUid=10001 launchedFromPackage=com.demo.client userId=0'
+              exit 0
+            fi
             if [ -f changed ]; then user=10; else user=0; fi
             echo "  topResumedActivity=ActivityRecord{abc u$user com.demo.client/.Main t8}" ;;
+          "-t 9 shell am display move-stack 18 11"|"-t 9 shell am display move-stack 18 12")
+            if [ -f primary ]; then src=primary; else src=external; fi
+            echo "$*" >> moves
+            if [ -f refuse ]; then exit 1; fi
+            if [ -f opened ]; then mv "$src" child; else mv "$src" imported; fi ;;
+          "-t 9 shell am display move-stack 18 17")
+            echo "$*" >> moves; mv imported external; touch closed10 ;;
+          "-t 9 shell am task focus 8")
+            if [ -f refuse ]; then mv refuse refused; exit 1; fi
+            mv child home ;;
+          "-t 9 shell am task focus 18") mv home child ;;
+          "-t 9 shell am start --user 0 --display 11 -a "*) mv child home; echo 'Starting: Intent' ;;
           "-t 9 shell am force-stop --user 0 com.demo.client") echo "$*" >> stopped; touch transition closed0 ;;
           "-t 9 shell am force-stop --user 10 com.demo.client") echo "$*" >> stopped; touch closed10 ;;
+          "-t 9 shell am start --user 0 -a "*"com.demo.web"*) touch relaunched; exit 1 ;;
           "-t 9 shell am start --user 0 -a "*) touch opened; echo 'Starting: Intent' ;;
           *) exit 1 ;;
         esac
@@ -95,6 +158,197 @@ struct MuMuLifecycleTests {
         }
         try Data().write(to: dir.appendingPathComponent("finish"))
         await session.stopAllAndAwaitCleanup()
+    }
+
+    @Test("Follow an intent through a gap, switch both ways and reject a stale task without closing the window",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func followAndSwitch() async throws {
+        try await withDevice { manager, dir, _ in
+            let mirror = try await simulateStream(manager, app: main, screen: .muMuNative)
+            let connection = try #require(mirror.connection)
+            let controller = try #require(mirror.mirrorWindowController)
+            @MainActor func waitFor(_ condition: () -> Bool) async throws {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while !condition() && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try #require(condition(), "\(manager.failures)")
+            }
+            let web = "com.demo.web"
+            try Data().write(to: dir.appendingPathComponent("gap"))
+            try await waitFor { mirror.muMuApps?.foreground == nil }
+            #expect(mirror.isCurrent && connection.inputAllowed)
+            try await waitFor { mirror.foregroundApp?.packageName == web && mirror.canControl }
+            #expect(mirror.title.contains(web) && controller.deviceName == mirror.title)
+            #expect(mirror.projection?.app == main && manager.session(for: phone, app: main) === mirror)
+            #expect(mirror.switchableApps.map(\.packageName) == [main.packageName, web])
+            let menu = controller.appSwitchMenu()
+            #expect(menu.items.map(\.state) == [.off, .on])
+            #expect(menu.items.first?.isEnabled == true)
+            #expect(manager.recentAppIDs(for: phone) == [main.id])
+            mirror.openConfirmedInstance(restart: true)
+            #expect(!mirror.restartPending && mirror.isStreaming)
+            menu.performActionForItem(at: 0)
+            #expect(!connection.inputAllowed)
+            try await waitFor { mirror.foregroundApp == main && mirror.canControl }
+            #expect(controller.deviceName == mirror.title && !mirror.title.contains(web))
+            mirror.switchMuMuApp(to: try #require(mirror.muMuApps?.targets.last))
+            try await waitFor { mirror.foregroundApp?.packageName == web && mirror.canControl }
+            try Data().write(to: dir.appendingPathComponent("refuse"))
+            mirror.openProjectedApp(restart: false)
+            try await waitFor { mirror.canControl && FileManager.default.fileExists(atPath: dir.appendingPathComponent("refused").path) }
+            #expect(mirror.foregroundApp?.packageName == web)
+            #expect(mirror.connection === connection && mirror.mirrorWindowController === controller)
+            #expect(manager.failures.isEmpty && mirror.isStreaming)
+            try FileManager.default.removeItem(at: dir.appendingPathComponent("child"))
+            try await waitFor { mirror.foregroundApp == main && mirror.switchableApps == [main] }
+            try Data().write(to: dir.appendingPathComponent("changed"))
+            try await waitFor { !mirror.isCurrent }
+            #expect(!connection.inputAllowed && !FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
+    }
+
+    @Test("An app remains foreground while the browser opens on another display",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"),
+          arguments: ["native", "virtual", "primary", "manual", "clicked", "denied", "recycled", "joint"])
+    func crossDisplay(mode: String) async throws {
+        try await withDevice { manager, dir, _ in
+            let virtual = ["virtual", "recycled", "joint"].contains(mode)
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let clone = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let original = virtual ? clone : main
+            let mirror = try await simulateStream(manager, app: original, screen: virtual ? .muMuVirtual : .muMuNative)
+            let connection = try #require(mirror.connection)
+            let controller = try #require(mirror.mirrorWindowController)
+            @MainActor func waitFor(_ condition: () -> Bool) async throws {
+                let deadline = ContinuousClock.now + .seconds(6)
+                while !condition() && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                try #require(condition(), "\(manager.failures)")
+            }
+            try await waitFor { mirror.muMuApps?.foreground?.id == original.id }
+            let moves = dir.appendingPathComponent("moves")
+            if mode == "manual" || mode == "clicked" { try Data().write(to: dir.appendingPathComponent("unknown")) }
+            if mode == "clicked" { mirror.recordMuMuInput() }
+            if mode == "denied" { try Data().write(to: dir.appendingPathComponent("refuse")) }
+            if mode == "joint" { try Data().write(to: dir.appendingPathComponent("joint")) }
+            try Data().write(to: dir.appendingPathComponent(mode == "primary" ? "primary" : "external"))
+            if mode == "manual" {
+                try await waitFor { mirror.switchableApps.count == 2 }
+                #expect(mirror.foregroundApp == main && !FileManager.default.fileExists(atPath: moves.path))
+                let menu = controller.appSwitchMenu()
+                #expect(menu.items.last?.title.contains("#17") == true)
+                menu.performActionForItem(at: 1)
+            }
+            try await waitFor { FileManager.default.fileExists(atPath: moves.path) && mirror.canControl }
+            if mode == "denied" {
+                try await Task.sleep(for: .seconds(1))
+                #expect(mirror.foregroundApp == main && mirror.switchableApps.count == 2)
+                #expect(manager.sessions.count == 1)
+                let target = try #require(mirror.muMuApps?.targets.last)
+                controller.appSwitchMenu().performActionForItem(at: 1)
+                try await waitFor { manager.sessions.count == 2 }
+                let peer = try #require(manager.session(for: phone, app: target.app))
+                await peer.launch(presentWindow: false, powerOn: false)
+                #expect(peer.displayID == 17 && peer.projection?.app.id == "com.demo.web")
+                #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("relaunched").path))
+                try FileManager.default.removeItem(at: dir.appendingPathComponent("external"))
+                await #expect(throws: MuMuDisplayMismatch.self) {
+                    try await manager.appService.existingMuMuDisplay(for: target, on: phone)
+                }
+            } else {
+                #expect(mirror.foregroundApp?.id == "com.demo.web")
+                #expect(controller.appSwitchMenu().items.map(\.state) == [.off, .on])
+                #expect(mirror.switchableApps.map(\.id) == [original.id, "com.demo.web"])
+            }
+            let log = try String(contentsOf: moves, encoding: .utf8)
+            let command = "-t 9 shell am display move-stack 18 \(virtual ? 12 : 11)\n"
+            #expect(log == (mode == "denied" ? command + command : command))
+            #expect(mirror.connection === connection && mirror.mirrorWindowController === controller)
+            #expect(mirror.projection?.app == original && mirror.isStreaming)
+            if virtual {
+                if mode == "recycled" {
+                    try Data().write(to: dir.appendingPathComponent("recycled"))
+                }
+                if mode != "virtual" {
+                    try Data().write(to: dir.appendingPathComponent("closed10"))
+                }
+                mirror.stop()
+                await mirror.cleanupTask?.value
+                let final = try String(contentsOf: moves, encoding: .utf8)
+                #expect(final == (mode == "virtual" ? log + "-t 9 shell am display move-stack 18 17\n" : log))
+            }
+            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
+    }
+
+    @Test("A menu from a previous display assignment cannot focus a task or authorize a force-stop")
+    func staleSwitcher() async throws {
+        try await withDevice { manager, dir, _ in
+            let service = manager.appService
+            let display = try await service.openMuMuDisplay(main, on: phone, restartDisplay: nil)
+            try Data().write(to: dir.appendingPathComponent("child"))
+            let live = try await service.muMuAppStack(main, on: phone, display: display, native: true)
+            #expect(live.foreground?.packageName == "com.demo.web")
+            await #expect(throws: MuMuDisplayMismatch.self) {
+                try await service.stopProjectedInstance(main, on: phone, display: display, muMuNative: true, installation: nil)
+            }
+            try FileManager.default.removeItem(at: dir.appendingPathComponent("child"))
+            try Data().write(to: dir.appendingPathComponent("changed"))
+            await #expect(throws: MuMuDisplayMismatch.self) {
+                _ = try await service.switchMuMuApp(to: live.targets[0], in: live, on: phone)
+            }
+            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
+    }
+
+    @Test("The original can be reopened on its display after finishing its own activity")
+    func finishedCaller() async throws {
+        try await withDevice { manager, dir, _ in
+            let service = manager.appService
+            let display = try await service.openMuMuDisplay(main, on: phone, restartDisplay: nil)
+            try Data().write(to: dir.appendingPathComponent("finished"))
+            try Data().write(to: dir.appendingPathComponent("child"))
+            let live = try await service.muMuAppStack(main, on: phone, display: display, native: true)
+            #expect(live.targets.map(\.app.packageName) == [main.packageName, "com.demo.web"])
+            _ = try await service.switchMuMuApp(to: live.targets[0], in: live, on: phone)
+            try await service.verifyMuMuDisplay(display, app: main, on: phone)
+            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
+    }
+
+    @Test("An immediate redirect can complete launch, but cannot authorize a restart")
+    func redirectDuringLaunch() async throws {
+        try await withDevice { manager, dir, _ in
+            let service = manager.appService
+            try Data().write(to: dir.appendingPathComponent("child"))
+            let display = try await service.openMuMuDisplay(main, on: phone, restartDisplay: nil)
+            #expect(display == 11)
+            await #expect(throws: ADBError.self) {
+                try await service.openMuMuDisplay(main, on: phone, restartDisplay: display)
+            }
+            #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("stopped").path))
+        }
+    }
+
+    @Test("A virtual MuMu copy follows only its own activity and never takes over the original",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"))
+    func virtualHandoff() async throws {
+        try await withDevice { manager, dir, _ in
+            let list = try await manager.catalog(for: phone, refresh: true)
+            let copy = try #require(list.apps.first { $0.space == .muMu(user: 10) })
+            let original = try await simulateStream(manager, app: main, screen: .muMuNative)
+            let clone = try await simulateStream(manager, app: copy, screen: .muMuVirtual)
+            try Data().write(to: dir.appendingPathComponent("shared"))
+            let deadline = ContinuousClock.now + .seconds(5)
+            while clone.foregroundApp?.id != "u10:com.demo.web" && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            #expect(clone.switchableApps.map(\.id) == [copy.id, "u10:com.demo.web", main.id])
+            #expect(original.switchableApps == [main] && original.foregroundApp == main)
+            #expect(clone.canControl && original.canControl)
+        }
     }
 
     private func simulateStream(_ manager: SessionManager, app: AndroidApp,

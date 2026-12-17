@@ -130,6 +130,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return
         }
         let location = convert(event.locationInWindow, from: nil)
+        mirror?.recordMuMuInput()
         inputController.handleMouseDown(at: location, in: bounds.size)
     }
 
@@ -258,6 +259,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         // 4. Hardware / navigation keys when NOT composing in IME
         switch event.keyCode {
         case 36: // Enter / Return
+            mirror?.recordMuMuInput()
             inputController.sendKeycode(66) // AKEYCODE_ENTER
         case 51: // Delete / Backspace
             inputController.sendKeycode(67) // AKEYCODE_DEL

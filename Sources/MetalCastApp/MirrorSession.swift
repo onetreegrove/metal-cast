@@ -129,7 +129,23 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard let badge = app.space.badge, let alias = owner?.copyAlias(for: app, on: device) else { return app.title }
         return "\(alias) · \(badge)"
     }
-    var title: String { (appTitle.map { $0 + " · " } ?? "") + device.mirrorTitle }
+    @Published private(set) var muMuApps: MuMuAppStack?
+
+    private var lastMuMuInput: ContinuousClock.Instant?
+    private var borrowedTasks: [MuMuAppStack.Target] = []
+
+    func windowApp(_ app: AndroidApp) -> AndroidApp {
+        if app.id == projection?.app.id { return app }
+        return owner?.cachedCatalog(for: device)?.apps.first { $0.id == app.id } ?? app
+    }
+
+    var foregroundApp: AndroidApp? { muMuApps?.foreground.map(windowApp) ?? projection?.app }
+    var switchableApps: [AndroidApp] { muMuApps?.targets.map { windowApp($0.app) } ?? [] }
+    var visibleAppTitle: String? {
+        guard let appTitle, let current = foregroundApp, current.id != projection?.app.id else { return appTitle }
+        return "\(current.name) · 来自 \(appTitle)"
+    }
+    var title: String { (visibleAppTitle.map { $0 + " · " } ?? "") + device.mirrorTitle }
     let generation: UInt64?
     private(set) var options: MirrorLaunchOptions
     let initiallyMuted: Bool
@@ -236,6 +252,16 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func openProjectedApp(restart: Bool) {
         guard canControl, let app = projection?.app else { return }
+        if let muMuApps, let current = muMuApps.foreground, current.id != app.id {
+            if restart {
+                mirrorWindowController?.mtkView.showFeedback("请先切回「\(appTitle ?? app.title)」再重启")
+            } else if !muMuApps.canSwitch {
+                mirrorWindowController?.mtkView.showFeedback("请先处理当前权限请求")
+            } else if let original = muMuApps.targets.first {
+                switchMuMuApp(to: original)
+            }
+            return
+        }
         if restart {
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -251,6 +277,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func openConfirmedInstance(restart: Bool) {
         guard canControl, owner?.packageOperations.contains(device.id) == false, let app = projection?.app else { return }
+        guard foregroundApp?.id == app.id else { return }
         guard let displayID else {
             mirrorWindowController?.mtkView.showFeedback("未确认虚拟屏编号，请重新投屏")
             return
@@ -260,6 +287,68 @@ final class MirrorSession: ObservableObject, Identifiable {
             return
         }
         launchInstance(app, display: displayID, restart: restart)
+    }
+
+    func switchMuMuApp(to target: MuMuAppStack.Target, automatic: Bool = false) {
+        guard canControl, let owner, owner.canChooseApp(on: device), let app = projection?.app,
+              let stack = muMuApps, stack.canSwitch, stack.foreground?.id != target.app.id,
+              stack.targets.contains(target), let displayID else { return }
+
+        // A second MetalCast window may already own the destination task.
+        // Do not pull the task off its screen or disrupt a parallel launch.
+        if target.display != displayID, let peer = owner.sessions(for: device).first(where: {
+            $0 !== self && ($0.displayID == target.display || $0.projection?.app.id == target.app.id)
+        }) {
+            if !automatic || mirrorWindowController?.window?.isKeyWindow == true { peer.focus() }
+            return
+        }
+
+        lastMuMuInput = nil
+        if projection?.screen == .muMuVirtual, target.display != displayID, !borrowedTasks.contains(target) {
+            // Record before awaiting adb: the command may succeed just as this window closes.
+            borrowedTasks.append(target)
+        }
+        displayWatch?.cancel()
+        mirrorWindowController?.mtkView.endManualInput()
+        displayLease?.invalidate()
+        mirrorWindowController?.mtkView.isReadOnly = true
+        instanceTask = Task { [weak self] in
+            guard let self, self.isCurrent else { return }
+            defer {
+                self.instanceTask = nil
+                if self.isCurrent {
+                    self.mirrorWindowController?.mtkView.isReadOnly = self.options.readOnlyMode
+                    self.watchMuMuDisplay(displayID, app: app)
+                }
+            }
+            do {
+                let updated = try await adb.switchMuMuApp(to: target, in: stack, on: device, automatic: automatic)
+                guard isCurrent else { return }
+                updateMuMuApps(updated)
+            } catch {
+                guard isCurrent else { return }
+                if case ADBError.appUserChanged = error {
+                    owner.appUserChanged(on: device)
+                } else if !automatic, target.display > 0, target.display != displayID,
+                          let live = try? await adb.muMuAppStack(app, on: device, display: displayID, native: projection?.screen == .muMuNative),
+                          live.targets.contains(target), live.foreground?.id == stack.foreground?.id,
+                          isCurrent, owner.canChooseApp(on: device), windowApp(target.app).canLaunch {
+                    // Some builds forbid moving tasks. A manual choice can
+                    // instead connect to the original tab without relaunching it.
+                    mirrorWindowController?.mtkView.showFeedback("无法移动任务，正在新窗口连接目标独立屏")
+                    let destination = AppProjection(app: windowApp(target.app), screen: .muMuNative, existingMuMuTarget: target)
+                    owner.startOrFocus(device: device, projection: destination)
+                } else {
+                    let message = automatic ? "未能自动跳转，请在「切换应用」中选择目标应用" : "切换失败，\(error.localizedDescription)"
+                    mirrorWindowController?.mtkView.showFeedback(message)
+                }
+            }
+        }
+    }
+
+    func recordMuMuInput() {
+        guard muMuApps != nil, canControl else { return }
+        lastMuMuInput = .now
     }
 
     private func launchInstance(_ app: AndroidApp, display: Int, restart: Bool) {
@@ -281,8 +370,12 @@ final class MirrorSession: ObservableObject, Identifiable {
                 if self.projection?.screen == .muMuNative {
                     try await service.verifyMuMuDisplay(display, app: app, on: self.device)
                 }
-                try await service.launchInstance(app, on: self.device, display: display, restart: restart)
+                try await service.launchInstance(app, on: self.device, display: display, restart: restart,
+                                                 followMuMuIntents: self.projection?.screen != .virtual)
                 guard self.isCurrent else { return }
+                if self.projection?.screen == .muMuVirtual, self.displayWatch == nil {
+                    self.watchMuMuDisplay(display, app: app)
+                }
                 if self.isStreaming {
                     self.mirrorWindowController?.mtkView.showFeedback(restart ? "应用已重启" : "应用已打开")
                 } else {
@@ -293,6 +386,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 guard self.isCurrent else { return }
                 if case ADBError.appUserChanged = error {
                     self.owner?.appUserChanged(on: self.device)
+                } else if self.isStreaming, self.projection?.screen != .virtual, !restart {
+                    self.mirrorWindowController?.mtkView.showFeedback("未能重新打开原投屏应用")
                 } else {
                     self.stop(failure: error.localizedDescription)
                 }
@@ -624,12 +719,18 @@ final class MirrorSession: ObservableObject, Identifiable {
             if let projection, projection.screen == .muMuNative {
                 guard let service = owner?.appService else { return }
                 statusMessage = "正在连接 MuMu 独立屏…"
-                let display = try await service.openMuMuDisplay(projection.app, on: device,
-                                                              restartDisplay: projection.restartDisplay)
+                let display: Int
+                if let target = projection.existingMuMuTarget {
+                    guard target.app.id == projection.app.id else { throw ADBError.commandFailed("独立屏目标已变化") }
+                    display = try await service.existingMuMuDisplay(for: target, on: device)
+                } else {
+                    display = try await service.openMuMuDisplay(projection.app, on: device,
+                                                               restartDisplay: projection.restartDisplay)
+                }
                 guard isCurrent else { return }
                 displayID = display
                 appLaunchSent = true
-                watchMuMuDisplay(display, app: projection.app, service: service)
+                watchMuMuDisplay(display, app: projection.app)
             }
             connection.armChannelTimeout()
             statusMessage = "正在等待视频首帧和设备连接…"
@@ -727,34 +828,60 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
-    private func watchMuMuDisplay(_ display: Int, app: AndroidApp, service: ADBManager) {
-        guard let displayLease else { return }
-        displayWatch = Task { [weak self, device] in
-            var errors = 0
+    private func updateMuMuApps(_ stack: MuMuAppStack?) {
+        guard muMuApps != stack else { return }
+        let changed = muMuApps?.foreground?.id != stack?.foreground?.id
+        muMuApps = stack
+        mirrorWindowController?.setAppSwitchAvailable(stack?.canSwitch == true)
+        if changed {
+            displayLease?.invalidate()
+            mirrorWindowController?.mtkView.endManualInput()
+            mirrorWindowController?.updateDeviceName(title)
+            owner?.objectWillChange.send()
+        }
+    }
+
+    private func watchMuMuDisplay(_ display: Int, app: AndroidApp) {
+        let native = projection?.screen == .muMuNative
+        displayWatch = Task { [weak self, device, adb, displayLease] in
+            var missingDisplay = 0
             while !Task.isCancelled {
                 let started = ContinuousClock.now
                 do {
-                    try await service.verifyMuMuDisplay(display, app: app, on: device)
+                    let stack = try await adb.muMuAppStack(app, on: device, display: display, native: native)
                     guard !Task.isCancelled, let self, self.isCurrent else { return }
-                    errors = 0
+                    missingDisplay = 0
                     if self.instanceTask == nil {
-                        displayLease.confirm(checkedAt: started)
+                        let previous = self.muMuApps
+                        self.updateMuMuApps(stack)
+                        displayLease?.confirm(checkedAt: started)
                         self.finishStartupIfReady()
+                        let recentInput = self.lastMuMuInput.map { $0 >= started - .seconds(4) } ?? false
+                        if let previous, let redirect = stack.redirect(from: previous, recentInput: recentInput) {
+                            self.switchMuMuApp(to: redirect, automatic: true)
+                        } else if recentInput, let input = self.lastMuMuInput, let previous,
+                                  stack.foreground?.id == previous.foreground?.id,
+                                  let target = try? await adb.reusedMuMuTarget(in: stack, after: input, on: device),
+                                  !Task.isCancelled, self.lastMuMuInput == input, previous.targets.contains(target) {
+                            self.switchMuMuApp(to: target, automatic: true)
+                        }
                     }
                 } catch {
                     guard !Task.isCancelled, let self, self.isCurrent else { return }
-                    displayLease.invalidate()
+                    displayLease?.invalidate()
                     if case ADBError.appUserChanged = error {
                         owner?.appUserChanged(on: device)
                         return
                     }
-                    errors += 1
-                    if error is MuMuDisplayMismatch || errors >= 3 {
+                    // A transient read error or a missing resumed activity does
+                    // not mean Android closed the window.
+                    missingDisplay = error is MuMuDisplayMismatch ? missingDisplay + 1 : 0
+                    if native && missingDisplay >= 3 {
                         stop(failure: error.localizedDescription)
                         return
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(450))
+                try? await Task.sleep(for: .milliseconds(native ? 450 : 800))
             }
         }
     }
@@ -883,7 +1010,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
         // The remote display must still exist while checking its owner. The Mac
         // window and input are already detached, and the session still owns its slot.
-        if appStopTask == nil { closeStream() }
+        if appStopTask == nil && borrowedTasks.isEmpty { closeStream() }
         let process = activeProcess
         if projection == nil, let process, process.isRunning { process.terminate() }
         activeProcess = nil
@@ -908,8 +1035,15 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
                 timeout.cancel()
                 appStopTask = nil
-                closeStream()
             }
+            if !borrowedTasks.isEmpty, let displayID, let original = projection?.app, owner?.isBound(self) == true {
+                do {
+                    try await adb.returnMuMuTasks(borrowedTasks, from: displayID, original: original, on: device)
+                } catch {
+                    print("[Mirror] 无法将移入虚拟屏的任务送回原屏幕，\(error.localizedDescription)")
+                }
+            }
+            if connection != nil { closeStream() }
             // Closing the control socket asks scrcpy to release this virtual display.
             // A killed host adb process may exit before Android finishes that release.
             if projection != nil, let process, process.isRunning {

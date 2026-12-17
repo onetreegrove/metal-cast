@@ -148,6 +148,7 @@ struct AppProjection: Equatable, Sendable {
     var allowClipboardPaste = AppMirrorOptions.defaultClipboardPaste
     var screen: Screen = .virtual
     var restartDisplay: Int?
+    var existingMuMuTarget: MuMuAppStack.Target?
 }
 
 enum AppWindowClosePolicy: String, Codable, CaseIterable, Sendable {

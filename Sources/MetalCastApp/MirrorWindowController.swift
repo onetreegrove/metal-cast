@@ -214,7 +214,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
 
         // 2. Dock Toolbar View - Completely Outside MTKView
-        toolbarView = DockToolbarView(position: toolbarPosition, appDisplay: projection != nil)
+        toolbarView = DockToolbarView(position: toolbarPosition, appDisplay: projection != nil,
+                                      muMu: projection?.screen == .muMuNative || projection?.screen == .muMuVirtual)
+        toolbarView.appMenu = { [weak self] in self?.appSwitchMenu() }
         toolbarView.onReopenApp = { [weak self] in
             self?.mirror?.openProjectedApp(restart: false)
         }
@@ -262,6 +264,38 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
 
         applyLayoutConstraints()
+    }
+
+    func setAppSwitchAvailable(_ available: Bool) {
+        toolbarView.appSwitchAvailable = available
+    }
+
+    func appSwitchMenu() -> NSMenu {
+        let menu = NSMenu(title: "切换应用")
+        menu.autoenablesItems = false
+        guard let mirror, let original = mirror.projection?.app else { return menu }
+        for target in mirror.muMuApps?.targets ?? [] {
+            let app = mirror.windowApp(target.app)
+            var label = app.id == original.id ? "\(mirror.appTitle ?? app.title)（原投屏应用）" : app.title
+            if target.display != mirror.displayID {
+                label += target.display == 0 ? " · 主屏" : " · 屏幕 #\(target.display)"
+            }
+            let item = menu.addItem(withTitle: label, action: #selector(switchApp(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = target
+            item.toolTip = target.display == mirror.displayID ? app.packageName : "切换到此任务 · \(app.packageName)"
+            item.state = app.id == mirror.foregroundApp?.id ? .on : .off
+            item.isEnabled = item.state == .off && mirror.canControl && mirror.muMuApps?.canSwitch == true
+        }
+        if menu.items.count < 2 {
+            menu.addItem(withTitle: "暂无可切换的应用", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        return menu
+    }
+
+    @objc private func switchApp(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? MuMuAppStack.Target else { return }
+        mirror?.switchMuMuApp(to: target)
     }
 
     private func applyLayoutConstraints() {

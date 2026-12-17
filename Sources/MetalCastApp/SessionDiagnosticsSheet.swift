@@ -45,7 +45,7 @@ struct SessionDiagnosticsSheet: View {
             let next: Probe
             do {
                 let info = try await session.appService.inspectProjection(
-                    on: mirror.device, app: mirror.projection?.app, display: display
+                    on: mirror.device, app: mirror.foregroundApp, display: display
                 )
                 next = .result(user: info.user, unlocked: info.unlocked, visible: info.targetVisible)
             } catch ADBError.appUserChanged {
@@ -64,7 +64,7 @@ struct SessionDiagnosticsSheet: View {
         let online = session.isBound(mirror)
         let active = mirror.isCurrent
         let transport = "\(mirror.device.serial) · \(mirror.device.isWifi ? "Wi-Fi" : "USB")\(mirror.device.transportId.map { " · tid:\($0)" } ?? "")"
-        let app = mirror.projection?.app
+        let app = mirror.foregroundApp
         var spaceText = "待检测"
         var spaceTone = MCPillTone.neutral
         var displayText = mirror.displayModeDescription
@@ -192,7 +192,7 @@ struct SessionDiagnosticsSheet: View {
                     .frame(width: 38, height: 38)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(mirror.appTitle ?? "\(mirror.device.model ?? "Android") · 整机主屏")
+                        Text(mirror.visibleAppTitle ?? "\(mirror.device.model ?? "Android") · 整机主屏")
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(MCTheme.textPrimary)
                         Text("\(mirror.device.mirrorTitle) · \(mirror.device.serial)")
@@ -317,7 +317,10 @@ struct SessionDiagnosticsSheet: View {
             .padding(.vertical, 12)
             .background(MCTheme.cardSubtle)
         }
-        .task(id: mirror.id) { await checkTarget() }
+        .task(id: mirror.foregroundApp?.id) {
+            probe = .checking
+            await checkTarget()
+        }
         .frame(width: 640)
         .background(MCTheme.windowBackground)
     }

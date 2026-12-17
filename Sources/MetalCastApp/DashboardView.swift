@@ -1094,7 +1094,7 @@ public struct DashboardView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(mirror.appTitle ?? "整机主屏")
+                        Text(mirror.visibleAppTitle ?? "整机主屏")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                             .lineLimit(1)

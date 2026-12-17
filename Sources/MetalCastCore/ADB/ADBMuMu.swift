@@ -1,7 +1,7 @@
 import Foundation
 
 public struct MuMuDisplayMismatch: LocalizedError, Sendable {
-    public var errorDescription: String? { "MuMu 独立屏已关闭或切换应用，已停止该窗口" }
+    public var errorDescription: String? { "MuMu 独立屏已关闭或无法确认前台应用归属" }
 }
 
 /// MuMu can immediately reuse both a user number and a directory inode.
@@ -158,9 +158,9 @@ extension MuMu {
 }
 
 extension ADBManager {
-    private func muMuDisplayState(_ device: ADBDevice) async throws -> String {
+    func muMuDisplayState(_ device: ADBDevice) async throws -> String {
         let displays = "dumpsys display | grep 'mBaseDisplayInfo=DisplayInfo.*type EXTERNAL.*mumuscreen'"
-        let state = try await appCommand(device, ["shell", "am get-current-user; \(displays); \(Self.activitySummary)"], timeout: 6)
+        let state = try await appCommand(device, ["shell", "am get-current-user; \(displays); \(Self.muMuActivities)"], timeout: 6)
         guard let first = state.split(whereSeparator: \.isNewline).first, let current = Int(first), current >= 0 else {
             throw ADBError.commandFailed("无法确认 MuMu 当前用户")
         }
@@ -183,7 +183,12 @@ extension ADBManager {
         }
         var found: Int?
         for display in displays {
-            if try await matchesInstance(state, app: app, display: display, device: device) {
+            // Before launch, particularly before a force-stop, match only the
+            // original foreground. After launch it may have already redirected.
+            let matches = beforeLaunch
+                ? try await matchesInstance(state, app: app, display: display, device: device)
+                : matchesMuMuLaunch(state, app: app, display: display)
+            if matches {
                 guard found == nil else { throw ADBError.commandFailed("多个 MuMu 屏幕显示此应用，请关闭多余窗口再试") }
                 found = display
             }

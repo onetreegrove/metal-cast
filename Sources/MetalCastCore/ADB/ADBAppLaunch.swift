@@ -28,31 +28,44 @@ struct AppLauncher {
         ["-a", "android.intent.action.MAIN", "-c", "android.intent.category." + category]
     }
 
+    static func isValidComponent(_ value: String) -> Bool {
+        value.range(of: #"\A[A-Za-z][A-Za-z0-9_.]+/\.?[A-Za-z_$][A-Za-z0-9_$.]*\z"#,
+                    options: .regularExpression) != nil
+    }
+
     init?(_ line: Substring, category: String) {
         let value = line.trimmingCharacters(in: .whitespaces)
-        guard value.range(of: #"\A[A-Za-z][A-Za-z0-9_.]+/\.?[A-Za-z_$][A-Za-z0-9_$.]*\z"#,
-                          options: .regularExpression) != nil, let slash = value.firstIndex(of: "/") else { return nil }
+        guard Self.isValidComponent(value), let slash = value.firstIndex(of: "/") else { return nil }
         self.package = String(value[..<slash])
         self.component = value
         self.category = category
     }
 }
 
-private struct ActivityRecord {
-    let user: String
+struct ActivityRecord: Hashable, Sendable {
+    let token: String
+    let user: Int
     let package: String
     let activity: String
-    let task: String
+    let task: Int
+    var caller: String?
+    var callerUser: Int?
 
     init?(_ line: Substring) {
         guard let start = line.range(of: "ActivityRecord{") else { return nil }
         let fields = line[start.upperBound...].prefix { $0 != "}" }.split(whereSeparator: \.isWhitespace)
         guard fields.count >= 4, let slash = fields[2].firstIndex(of: "/"),
-              fields[3].first == "t", Int(fields[3].dropFirst()) != nil else { return nil }
-        user = String(fields[1])
+              fields[1].first == "u", let user = Int(fields[1].dropFirst()), user >= 0,
+              fields[3].first == "t", let task = Int(fields[3].dropFirst()), task > 0 else { return nil }
+        token = String(fields[0])
+        self.user = user
         package = String(fields[2][..<slash])
         activity = String(fields[2][fields[2].index(after: slash)...])
-        task = String(fields[3])
+        self.task = task
+    }
+
+    func identifies(_ other: Self) -> Bool {
+        token == other.token && user == other.user && task == other.task && package == other.package
     }
 
     var isPermissionDialog: Bool {
@@ -61,6 +74,72 @@ private struct ActivityRecord {
         return controllers.contains(package) &&
             (activity == ".permission.ui.GrantPermissionsActivity" ||
              controllers.contains { activity == $0 + ".permission.ui.GrantPermissionsActivity" })
+    }
+}
+
+/// Parse one snapshot for all displays. An activity's caller is printed
+/// below its Hist entry, not on the resumed line.
+struct DisplayActivities {
+    private(set) var resumed: ActivityRecord?
+    private var focused: ActivityRecord?
+    private(set) var history: [ActivityRecord] = []
+    private(set) var systemTasks = Set<Int>()
+
+    var top: ActivityRecord? { resumed ?? focused }
+
+    static func parse(_ output: String) -> [Int: Self] {
+        var displays: [Int: Self] = [:]
+        var display: Int?
+        var stack = Self()
+        var pending: Int?
+        for line in output.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("Display #") {
+                if let display { displays[display] = stack }
+                display = Int(line.dropFirst("Display #".count).prefix(while: \.isNumber))
+                stack = Self()
+                pending = nil
+            } else if let header = line.range(of: "Display: mDisplayId=") {
+                // MuMu Android 12 prints focus in a separate per-display
+                // section after all the activity histories, including empty tabs.
+                if let display { displays[display] = stack }
+                display = Int(line[header.upperBound...].prefix(while: \.isNumber))
+                stack = display.flatMap { displays[$0] } ?? Self()
+                pending = nil
+            } else if display != nil {
+                if line.contains("Hist ") {
+                    pending = nil
+                    if let record = ActivityRecord(line) {
+                        pending = stack.history.count
+                        stack.history.append(record)
+                    }
+                } else if line.contains("topResumedActivity=") || (stack.resumed == nil &&
+                           (line.contains("mResumedActivity:") || line.contains("mResumedActivity="))) {
+                    stack.resumed = ActivityRecord(line)
+                } else if line.contains("mFocusedApp=") {
+                    stack.focused = ActivityRecord(line)
+                } else if line.contains("Task{"), let match = line.firstMatch(of: #/Task\{[^}]* #(\d+) .*type=(?:home|recents|assistant|dream)\b/#),
+                          let task = Int(match.1) {
+                    stack.systemTasks.insert(task)
+                } else if let index = pending, line.contains("launchedFromPackage=") {
+                    pending = nil
+                    let fields = line.split(whereSeparator: \.isWhitespace)
+                    if let uidField = fields.first(where: { $0.hasPrefix("launchedFromUid=") }) {
+                        guard let uid = Int(uidField.dropFirst("launchedFromUid=".count)), uid >= 0 else { continue }
+                        stack.history[index].callerUser = uid / 100_000
+                    }
+                    if let source = fields.first(where: { $0.hasPrefix("launchedFromPackage=") }) {
+                        stack.history[index].caller = String(source.dropFirst("launchedFromPackage=".count))
+                    }
+                }
+            }
+        }
+        if let display { displays[display] = stack }
+        return displays
+    }
+
+    var records: [ActivityRecord] {
+        guard let top, !history.contains(where: { $0.identifies(top) }) else { return history }
+        return [top] + history
     }
 }
 
@@ -86,28 +165,12 @@ extension ADBManager {
     }
 
     static func displayMatch(_ output: String, app: AndroidApp, display: Int) -> DisplayMatch {
-        guard display > 0 else { return .missing }
-        var inDisplay = false
-        var top: ActivityRecord?
-        var targetTasks = Set<String>()
-        let user = "u\(app.space.user)"
-        for line in output.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("Display #") {
-                if inDisplay { break }
-                inDisplay = Int(line.dropFirst("Display #".count).prefix(while: \.isNumber)) == display
-            } else if inDisplay, let record = ActivityRecord(line) {
-                if line.contains("topResumedActivity=") {
-                    top = record
-                } else if line.contains("mResumedActivity:") {
-                    if top == nil { top = record }
-                } else if line.contains("Hist "), record.user == user, record.package == app.packageName {
-                    targetTasks.insert(record.task)
-                }
-            }
-        }
-        guard let top, top.user == user else { return .missing }
+        guard display > 0, let stack = DisplayActivities.parse(output)[display],
+              let top = stack.resumed, top.user == app.space.user else { return .missing }
         if top.package == app.packageName { return .target }
-        if top.isPermissionDialog && targetTasks.contains(top.task) { return .permissionController(top.package) }
+        if top.isPermissionDialog, stack.history.contains(where: {
+            $0.user == top.user && $0.task == top.task && $0.package == app.packageName
+        }) { return .permissionController(top.package) }
         return .missing
     }
 
@@ -197,32 +260,45 @@ extension ADBManager {
             + AppLauncher.intent(launcher.category) + ["-f", "0x10200000", "-n", "'\(launcher.component)'"])
     }
 
-    static let activitySummary =
-        "dumpsys activity activities | grep -E '^Display #|topResumedActivity=|mResumedActivity:|Hist +#[0-9]+: ActivityRecord'"
+    private static let activityPattern = "^Display #|topResumedActivity=|mResumedActivity[:=]|Hist +#[0-9]+: ActivityRecord"
+    static let activitySummary = "dumpsys activity activities | grep -E '\(activityPattern)'"
+    static let muMuActivities = "dumpsys activity activities | grep -E '\(activityPattern)|launchedFromPackage=|Display: mDisplayId=|mFocusedApp=ActivityRecord|topDisplayFocusedRootTask=Task|Task\\{.*type=(home|recents|assistant|dream)'"
 
     func matchesInstance(_ summary: String, app: AndroidApp, display: Int, device: ADBDevice) async throws -> Bool {
         switch Self.displayMatch(summary, app: app, display: display) {
         case .target: return true
         case .permissionController(let package):
             // Only expose an Android-owned dialog with the target app underneath it in the same task.
-            let systems = try await packages(on: device, user: app.space.user, system: true, filter: package)
-            return systems.split(whereSeparator: \.isNewline).contains {
-                $0.split(whereSeparator: \.isWhitespace).first == "package:\(package)"
-            }
+            return try await isSystemPackage(package, user: app.space.user, device: device)
         case .missing: return false
         }
     }
 
+    func isSystemPackage(_ package: String, user: Int, device: ADBDevice) async throws -> Bool {
+        let systems = try await packages(on: device, user: user, system: true, filter: package)
+        return systems.split(whereSeparator: \.isNewline).contains {
+            $0.split(whereSeparator: \.isWhitespace).first == "package:\(package)"
+        }
+    }
+
     /// Always address the user's own display, including personal user zero.
-    public func launchInstance(_ app: AndroidApp, on device: ADBDevice, display: Int, restart: Bool) async throws {
+    public func launchInstance(_ app: AndroidApp, on device: ADBDevice, display: Int, restart: Bool,
+                               followMuMuIntents: Bool = false) async throws {
         guard display > 0 else { throw ADBError.commandFailed("无法确认应用投屏的目标虚拟屏") }
         let launcher = try await prepareLauncher(app, on: device)
         try await startLauncher(launcher, app: app, device: device, display: display, restart: restart)
         let deadline = ContinuousClock.now + .seconds(6)
         repeat {
             try Task.checkCancellation()
-            let summary = try await appCommand(device, ["shell", Self.activitySummary], timeout: 6)
-            if try await matchesInstance(summary, app: app, display: display, device: device) {
+            let summary = try await appCommand(device, ["shell", followMuMuIntents ? Self.muMuActivities : Self.activitySummary], timeout: 6)
+            // scrcpy allocated this display for us, so an immediate redirect
+            // need not leave the original activity in its history.
+            let matches = followMuMuIntents
+                ? DisplayActivities.parse(summary)[display]?.records.contains {
+                    $0.user == app.space.user || $0.user == app.space.parent
+                } == true
+                : try await matchesInstance(summary, app: app, display: display, device: device)
+            if matches {
                 try await verifyAppUser(device, expected: app.space.parent)
                 return
             }

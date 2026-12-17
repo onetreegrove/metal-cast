@@ -314,6 +314,7 @@ public final class SessionManager: ObservableObject {
         guard mirror.isCurrent, display > 0, var projection = mirror.projection,
               projection.screen == .muMuNative, canChooseApp(on: mirror.device) else { return }
         projection.restartDisplay = display
+        projection.existingMuMuTarget = nil
         mirror.stop()
         pendingRestarts[mirror.id] = .app(projection)
         mirror.objectWillChange.send()
@@ -326,6 +327,7 @@ public final class SessionManager: ObservableObject {
         guard mirror.isCurrent else { return }
         if var projection = mirror.projection {
             projection.restartDisplay = nil
+            projection.existingMuMuTarget = nil
             if projection.screen != .virtual {
                 let useNative = !fallbackToVirtualDisplay && appOptions(for: mirror.device, app: projection.app).preferMuMuNativeDisplay
                 projection.screen = useNative ? .muMuNative : .muMuVirtual

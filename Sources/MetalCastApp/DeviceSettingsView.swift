@@ -32,8 +32,11 @@ struct DeviceSettingsView: View {
         Binding(get: { session.appOptions }, set: { session.updateAppOptions($0, for: device) })
     }
 
+    private var isMuMu: Bool {
+        session.cachedCatalog(for: device).map { $0.profile == .muMu } ?? detectedMuMu
+    }
+
     var body: some View {
-        let isMuMu = session.cachedCatalog(for: device).map { $0.profile == .muMu } ?? detectedMuMu
         let isAppConfig = settingsMode == .appMirror
         let activePreset = isAppConfig ? session.appOptions.qualityPreset : session.options.qualityPreset
         let hasCustom = isAppConfig ? session.hasCustomAppOptionsForSelectedDevice : session.hasCustomFullOptionsForSelectedDevice
@@ -155,6 +158,10 @@ struct DeviceSettingsView: View {
                                         selection: app.preferMuMuNativeDisplay
                                     )
                                 }
+                                Text("两种屏幕都支持跳转。点工具栏「切换应用」可选择其他屏幕上的任务，或切回原应用。")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MCTheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
 
                             VStack(alignment: .leading, spacing: 6) {
@@ -299,7 +306,7 @@ struct DeviceSettingsView: View {
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(MCTheme.textPrimary)
                 Spacer()
-                MCPillBadge("自动隔离", tone: .accent)
+                MCPillBadge(isMuMu ? "按窗口管理" : "自动隔离", tone: .accent)
             }
 
             VStack(alignment: .leading, spacing: 8) {
