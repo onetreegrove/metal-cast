@@ -404,6 +404,8 @@ extension AppProjectionSmokeTests {
             try click("还原", on: a)
             #expect(a.frame == original && !primary.isPaneMaximized)
             canvas.tile()
+            let beforeLaunch = a.frame
+            let beforeResolution = primary.mirrorWindowController?.desktopResolution()
             // Both test tools accept any orientation. Exercise the landscape override from launch.
             workspace.setWindowShape(.landscape, for: clock)
             try #require(root.openDesktopApp(clock))
@@ -411,6 +413,10 @@ extension AppProjectionSmokeTests {
             try await waitUntil { child.canControl && root.canControl }
             let b = try #require(canvas.pane(for: child))
             try #require(a.video.window === window && b.video.window === window)
+            #expect(a.frame == beforeLaunch && primary.mirrorWindowController?.desktopResolution() == beforeResolution)
+            #expect(root.activePane === child)
+            // Tiling must be an explicit, one-shot operation even if used before opening another app.
+            canvas.tile()
             try #require(!a.frame.intersects(b.frame))
             let state = try await displays(device)
             let first = try #require(primary.displayID), second = try #require(child.displayID)
@@ -459,12 +465,13 @@ extension AppProjectionSmokeTests {
             #expect(b.frame.size == resized.size)
             canvas.tile()
             #expect(b.frame == start && !a.frame.intersects(b.frame))
+            let tiledPrimary = a.frame
             workspace.setWindowShape(.automatic, for: clock)
             try await waitUntil {
                 let size = b.video.inputController.deviceSize
                 return size.height > size.width && b.video.frame.height > b.video.frame.width
             }
-            #expect(child.displayID == second && primary.displayID == first)
+            #expect(child.displayID == second && primary.displayID == first && a.frame == tiledPrimary)
             // Simulate an explicit orientation request from an activity on the same display.
             canvas.updateOrientation(for: child, requested: .landscape)
             #expect(b.frame == start && !a.frame.intersects(b.frame))
@@ -496,19 +503,30 @@ extension AppProjectionSmokeTests {
             #expect(!canvas.showingDesktop && root.activePane === child && !a.isHidden && !b.isHidden)
             #expect(b.frame == start && !a.frame.intersects(b.frame))
             try click("最小化", on: b)
-            #expect(root.activePane === primary && b.isHidden)
+            #expect(root.activePane === primary && b.isHidden && a.frame == tiledPrimary)
             canvas.toggleDesktop()
             canvas.toggleDesktop()
             #expect(root.activePane === primary && b.isHidden && !a.isHidden)
             try click("最小化", on: a)
             #expect(root.activePane == nil && root.desktopPanes.count == 2)
             try #require(root.openDesktopApp(clock))
-            #expect(!b.isHidden && a.isHidden && root.activePane === child)
+            #expect(!b.isHidden && a.isHidden && root.activePane === child && b.frame == start)
             primary.activateDesktopPane()
+            #expect(a.frame == tiledPrimary && b.frame == start)
+            try drag(.init(x: b.frame.maxX - 9, y: b.frame.maxY - 9), -96, -120)
+            try drag(.init(x: b.frame.midX, y: b.frame.minY + 12), -60, 64)
+            let savedClock = b.frame
+            #expect(workspace.windowPlacement(for: clock, aspect: b.aspect)?.frame == savedClock)
+            #expect(a.frame == tiledPrimary)
+            primary.activateDesktopPane()
+            canvas.move(a, to: a.frame.offsetBy(dx: 59, dy: -16), resizingFrom: nil)
+            let savedSettings = a.frame
+            #expect(b.frame == savedClock && savedSettings != tiledPrimary)
             try click("关闭", on: a)
             await primary.cleanupTask?.value
             try #require(root.activePane === child && root.isCurrent && child.canControl)
             #expect(primary.connection == nil && child.displayID == second && root.desktopChildren.count == 1)
+            #expect(b.frame == savedClock)
             print("[Desktop] closed first app, second still on #\(second)")
             try click("关闭", on: b)
             await child.cleanupTask?.value
@@ -526,10 +544,52 @@ extension AppProjectionSmokeTests {
             try await waitUntil { reopened.canControl }
             #expect(root.activePane === reopened && reopened !== primary && root.canvas === canvas)
             #expect(reopened.mirrorWindowController?.mtkView.window === window)
-            print("[Desktop] reopened on #\(reopened.displayID ?? -1) in original desktop")
+            let restoredSettings = try #require(canvas.pane(for: reopened))
+            #expect(restoredSettings.frame == savedSettings)
+            try #require(root.openDesktopApp(clock))
+            let reopenedClock = try #require(root.desktopChildren.last)
+            try await waitUntil { reopenedClock.canControl }
+            let restoredClock = try #require(canvas.pane(for: reopenedClock))
+            #expect(restoredClock.frame == savedClock && restoredSettings.frame == savedSettings)
+            print("[Desktop] restored independent frames \(restoredSettings.frame), \(restoredClock.frame)")
+            window.setContentSize(.init(width: 560, height: 400))
+            window.contentView?.layoutSubtreeIfNeeded()
+            #expect(canvas.bounds.contains(restoredSettings.frame) && canvas.bounds.contains(restoredClock.frame))
+            window.setContentSize(.init(width: 1100, height: 692))
+            window.contentView?.layoutSubtreeIfNeeded()
+            #expect(restoredClock.frame == savedClock && restoredSettings.frame == savedSettings)
+            // Recreate the entire host and open in reverse order. These states
+            // belong to the apps, independent of their launch order and focus.
+            canvas.snap(reopened, right: false)
+            canvas.zoom(reopenedClock)
+            let snapped = restoredSettings.frame, maximized = restoredClock.frame
+            canvas.minimize(reopenedClock)
             root.requestUserStop()
             await root.cleanupTask?.value
             #expect(root.desktopChildren.isEmpty && child.connection == nil && manager.sessions.isEmpty)
+            try #require(manager.startDesktop(on: device, configuration: .init(longEdge: 1600, mode: .windows)))
+            let nextRoot = try #require(manager.desktop(for: device))
+            try await waitUntil { nextRoot.canControl }
+            let nextCanvas = try #require(nextRoot.canvas)
+            let nextWindow = try #require(nextRoot.mirrorWindowController?.window)
+            nextWindow.setContentSize(.init(width: 1100, height: 692))
+            nextWindow.contentView?.layoutSubtreeIfNeeded()
+            try #require(nextRoot.openDesktopApp(clock))
+            let nextClock = try #require(nextRoot.desktopChildren.first)
+            try await waitUntil { nextClock.canControl }
+            let zoomed = try #require(nextCanvas.pane(for: nextClock))
+            #expect(nextClock.isPaneMaximized && !nextClock.isPaneMinimized && !zoomed.isHidden)
+            #expect(zoomed.frame == maximized)
+            try #require(nextRoot.openDesktopApp(settings))
+            let nextSettings = try #require(nextRoot.desktopChildren.last)
+            try await waitUntil { nextSettings.canControl }
+            #expect(nextCanvas.pane(for: nextSettings)?.frame == snapped && zoomed.frame == maximized)
+            nextCanvas.zoom(nextClock)
+            #expect(zoomed.frame == savedClock)
+            print("[Desktop] restored snap, zoom and normal frame after restarting the desktop")
+            nextRoot.requestUserStop()
+            await nextRoot.cleanupTask?.value
+            #expect(manager.sessions.isEmpty)
             var after = try await displays(device)
             let limit = ContinuousClock.now + .seconds(6)
             while !after.used.isDisjoint(with: packages) && ContinuousClock.now < limit {

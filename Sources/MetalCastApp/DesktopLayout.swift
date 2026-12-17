@@ -44,6 +44,36 @@ struct DesktopPaneSizing {
     }
 }
 
+/// The preferred rectangle stays in desktop points. Fitting a smaller Mac
+/// window is temporary and must never replace the user's saved rectangle.
+struct DesktopWindowPlacement: Codable, Equatable {
+    var frame: CGRect
+    var snappedRight: Bool?
+    var maximized = false
+
+    var isValid: Bool {
+        frame.origin.x.isFinite && frame.origin.y.isFinite &&
+            frame.width.isFinite && frame.height.isFinite &&
+            frame.width > DesktopGeometry.border && frame.height > DesktopGeometry.header
+    }
+
+    func displayedFrame(aspect: CGFloat?, in area: CGRect) -> CGRect {
+        if maximized { return DesktopGeometry.contained(aspect, in: area) }
+        if let snappedRight {
+            let half = DesktopGeometry.tile(snappedRight ? 1 : 0, count: 2, in: area)
+            return DesktopGeometry.contained(aspect, in: half)
+        }
+        // A tile may be smaller than the minimum for a manual resize.
+        // Preserve exact, already-rounded geometry as long as it still fits.
+        if area.contains(frame) {
+            guard let aspect else { return frame }
+            let error = abs(frame.width - DesktopGeometry.border - (frame.height - DesktopGeometry.header) * aspect)
+            if error <= max(1, aspect) / 2 { return frame }
+        }
+        return DesktopGeometry.positioned(frame, aspect: aspect, in: area)
+    }
+}
+
 /// Geometry in the Mac canvas is independent of both backing scale and Android density.
 enum DesktopGeometry {
     static let gap: CGFloat = 6
@@ -80,6 +110,20 @@ enum DesktopGeometry {
         let w = min(slot.width, (height * aspect).rounded() + border)
         let h = min(slot.height, height.rounded() + header)
         return CGRect(x: floor(slot.midX - w / 2), y: floor(slot.midY - h / 2), width: w, height: h)
+    }
+
+    /// Cascade only a new, unremembered window. Keep existing panes untouched.
+    static func initialFrame(aspect: CGFloat?, in area: CGRect, occupied: [CGRect]) -> CGRect {
+        let slot = area.insetBy(dx: floor(area.width * 0.08), dy: floor(area.height * 0.05))
+        let centered = contained(aspect, in: slot)
+        for index in (0...occupied.count).reversed() {
+            let offset = CGFloat((index + 1) / 2) * (index.isMultiple(of: 2) ? -24 : 24)
+            let frame = positioned(centered.offsetBy(dx: offset, dy: offset), aspect: aspect, in: area)
+            if !occupied.contains(where: { abs($0.minX - frame.minX) < 12 && abs($0.minY - frame.minY) < 12 }) {
+                return frame
+            }
+        }
+        return centered
     }
 
     static func positioned(_ frame: CGRect, aspect: CGFloat?, in area: CGRect) -> CGRect {

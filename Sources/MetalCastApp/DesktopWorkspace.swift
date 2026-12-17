@@ -122,6 +122,25 @@ final class DesktopWorkspace: ObservableObject {
         if let pane = pane(for: app) { root.canvas?.changeShape(shape, for: pane) }
     }
 
+    private func placementKey(for app: AndroidApp, aspect: CGFloat?) -> String {
+        let layout = aspect.map { $0 < 1 ? "portrait" : "landscape" } ?? "free"
+        return prefix + "placement." + layout + "." + app.id
+    }
+
+    func windowPlacement(for app: AndroidApp, aspect: CGFloat?) -> DesktopWindowPlacement? {
+        guard app.space == .personal(user),
+              let data = defaults.data(forKey: placementKey(for: app, aspect: aspect)),
+              let placement = try? JSONDecoder().decode(DesktopWindowPlacement.self, from: data),
+              placement.isValid else { return nil }
+        return placement
+    }
+
+    func savePlacement(_ placement: DesktopWindowPlacement, for app: AndroidApp, aspect: CGFloat?) {
+        guard app.space == .personal(user), placement.isValid,
+              let data = try? JSONEncoder().encode(placement) else { return }
+        defaults.set(data, forKey: placementKey(for: app, aspect: aspect))
+    }
+
     func pin(_ app: AndroidApp) {
         guard app.space == .personal(user), app.canLaunch else { return }
         if pinned.contains(app.id) { pinned.removeAll { $0 == app.id } }

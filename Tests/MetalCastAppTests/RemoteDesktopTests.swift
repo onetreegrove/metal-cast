@@ -118,6 +118,69 @@ struct RemoteDesktopTests {
         await manager.stopAllAndAwaitCleanup()
     }
 
+    @Test("App frames survive a fresh desktop and stay scoped to device, Android user and orientation")
+    func savedDesktopFrames() async throws {
+        let suite = "MetalCast.SavedFrames.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let peer = ADBDevice(serial: "other", state: .device, transportId: "55")
+        let manager = SessionManager(defaults: defaults) { _ in }
+        manager.applyDeviceList([phone, peer], generation: 1)
+        try #require(manager.startDesktop(on: phone))
+        let root = try #require(manager.desktop(for: phone))
+        let workspace = DesktopWorkspace(root: root, owner: manager, user: 0)
+        let portrait = DesktopWindowPlacement(frame: CGRect(x: 58, y: 82, width: 227, height: 432))
+        let wide = DesktopWindowPlacement(frame: CGRect(x: 32, y: 20, width: 642, height: 392), maximized: true)
+        let free = DesktopWindowPlacement(frame: CGRect(x: 85, y: 127, width: 520, height: 420), snappedRight: false)
+        workspace.savePlacement(portrait, for: first, aspect: 9.0 / 16)
+        workspace.savePlacement(wide, for: first, aspect: 16.0 / 9)
+        workspace.savePlacement(free, for: second, aspect: nil)
+        workspace.savePlacement(.init(frame: .zero), for: first, aspect: 9.0 / 16)
+        workspace.savePlacement(free, for: work, aspect: nil)
+        await manager.stopAllAndAwaitCleanup()
+        let nextManager = SessionManager(defaults: try #require(UserDefaults(suiteName: suite))) { _ in }
+        nextManager.applyDeviceList([phone, peer], generation: 1)
+        try #require(nextManager.startDesktop(on: phone) && nextManager.startDesktop(on: peer))
+        let nextRoot = try #require(nextManager.desktop(for: phone))
+        let otherRoot = try #require(nextManager.desktop(for: peer))
+        let restored = DesktopWorkspace(root: nextRoot, owner: nextManager, user: 0)
+        #expect(restored.windowPlacement(for: first, aspect: 9.0 / 16) == portrait)
+        #expect(restored.windowPlacement(for: first, aspect: 16.0 / 9) == wide)
+        #expect(restored.windowPlacement(for: first, aspect: nil) == nil)
+        #expect(restored.windowPlacement(for: second, aspect: nil) == free)
+        #expect(restored.windowPlacement(for: work, aspect: nil) == nil)
+        let otherDevice = DesktopWorkspace(root: otherRoot, owner: nextManager, user: 0)
+        let otherUser = DesktopWorkspace(root: nextRoot, owner: nextManager, user: 7)
+        let samePackage = try #require(AndroidApp(packageName: first.packageName, name: "First", isSystem: false, space: .personal(7)))
+        #expect(otherDevice.windowPlacement(for: first, aspect: 9.0 / 16) == nil)
+        #expect(otherUser.windowPlacement(for: samePackage, aspect: 9.0 / 16) == nil)
+        await nextManager.stopAllAndAwaitCleanup()
+    }
+
+    @Test("Clamping, maximize and snap leave the user's preferred window frame intact")
+    func preferredWindowFrame() {
+        let large = CGRect(x: 6, y: 6, width: 1130, height: 680)
+        let small = CGRect(x: 6, y: 6, width: 548, height: 272)
+        let frame = CGRect(x: 783, y: 73, width: 290, height: 544)
+        let ratio: CGFloat = 9.0 / 16
+        var placement = DesktopWindowPlacement(frame: frame)
+        #expect(small.contains(placement.displayedFrame(aspect: ratio, in: small)))
+        #expect(placement.displayedFrame(aspect: ratio, in: large) == frame)
+        placement.maximized = true
+        #expect(placement.displayedFrame(aspect: ratio, in: large).height == large.height)
+        placement.maximized = false
+        #expect(placement.displayedFrame(aspect: ratio, in: large) == frame)
+        placement.snappedRight = true
+        #expect(placement.displayedFrame(aspect: ratio, in: small).minX > small.midX)
+        #expect(placement.frame == frame)
+        var occupied = [CGRect]()
+        for _ in 0..<4 {
+            let next = DesktopGeometry.initialFrame(aspect: ratio, in: large, occupied: occupied)
+            #expect(large.contains(next) && !occupied.contains(next))
+            occupied.append(next)
+        }
+    }
+
     @Test("App switcher contains only launchable apps in the current Android user and one screen")
     func launcher() throws {
         let hidden = try #require(AndroidApp(packageName: "app.hidden", name: "", isSystem: true, canLaunch: false))
