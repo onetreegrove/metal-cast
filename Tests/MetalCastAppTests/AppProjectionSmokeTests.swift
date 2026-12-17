@@ -239,3 +239,97 @@ struct AppProjectionSmokeTests {
         print("[AppWindows] \(device.mirrorTitle) · peer teardown and main activity checked")
     }
 }
+
+extension AppProjectionSmokeTests {
+    @Test("Resize a live desktop, switch Settings → Clock → Settings and release only its display",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_DESKTOP_TRANSPORT"] != nil))
+    func liveRemoteDesktop() async throws {
+        _ = NSApplication.shared
+        let id = try #require(ProcessInfo.processInfo.environment["METALCAST_DESKTOP_TRANSPORT"])
+        let suite = "MetalCast.DesktopTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        await manager.refreshDevices(includeWirelessScan: false)
+        let device = try #require(manager.devices.first { $0.transportId == id && $0.state == .device })
+        let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
+        let settings = try #require(apps.first { $0.packageName == "com.android.settings" && $0.isSystem })
+        let clock = try #require(apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem })
+        let before = try await displays(device)
+        let packages = Set([settings.packageName, clock.packageName])
+        try #require(before.main != nil && before.used.isDisjoint(with: packages), "Use a test device with idle Settings and Clock")
+        do {
+            try #require(manager.startDesktop(on: device, app: settings, configuration: .init(longEdge: 1920)))
+            let mirror = try #require(manager.desktop(for: device))
+            let deadline = ContinuousClock.now + .seconds(40)
+            while !mirror.canControl && mirror.isCurrent && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            if !mirror.isCurrent { await mirror.cleanupTask?.value }
+            try #require(mirror.canControl, "Desktop startup failed: \(manager.failures)")
+            let display = try #require(mirror.displayID)
+            let controller = try #require(mirror.mirrorWindowController)
+            let window = try #require(controller.window)
+            let connection = try #require(mirror.connection)
+            let input = controller.mtkView.inputController
+            let initial = try await displays(device)
+            try #require(display > 0 && initial.settingsDisplay == display && initial.main == before.main)
+            try #require(input.deviceSize.width > input.deviceSize.height)
+            print("[Desktop] display \(display), initial \(input.deviceSize)")
+            for frame in [CGSize(width: 800, height: 640), CGSize(width: 880, height: 480)] {
+                window.setContentSize(frame)
+                let target = try #require(controller.desktopResolution())
+                let limit = ContinuousClock.now + .seconds(10)
+                while (abs(Int(input.deviceSize.width) - target.width) > 8 ||
+                       abs(Int(input.deviceSize.height) - target.height) > 8 || mirror.liveTelemetry.fps == 0)
+                        && mirror.isCurrent && ContinuousClock.now < limit {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                print("[Desktop] window \(frame), expected \(target.title), received \(input.deviceSize)")
+                try #require(mirror.isStreaming && window.frame.size == frame)
+                try #require(abs(Int(input.deviceSize.width) - target.width) <= 8)
+                try #require(abs(Int(input.deviceSize.height) - target.height) <= 8)
+                try #require(mirror.liveTelemetry.fps > 0)
+                let view = controller.mtkView.bounds.size
+                let point = try #require(input.mapPoint(.init(x: view.width / 2, y: view.height / 2), in: view))
+                #expect(abs(Int(point.x) - Int(input.deviceSize.width / 2)) <= 1)
+                #expect(abs(Int(point.y) - Int(input.deviceSize.height / 2)) <= 1)
+            }
+            let unknown = try #require(AndroidApp(packageName: "com.example.notinstalled", name: "", isSystem: false))
+            #expect(!mirror.openDesktopApp(unknown))
+            for app in [clock, settings] {
+                try #require(mirror.openDesktopApp(app))
+                #expect(!mirror.openDesktopApp(app))
+                let limit = ContinuousClock.now + .seconds(12)
+                while !mirror.canControl && mirror.isCurrent && ContinuousClock.now < limit {
+                    try await Task.sleep(for: .milliseconds(80))
+                }
+                let state = try await displays(device)
+                try #require(state.main == before.main && state.displayIDs[app.packageName] == display)
+                try #require(mirror.canControl && mirror.projection?.app == app)
+                while mirror.desktopActivities?.foreground != app.packageName && ContinuousClock.now < limit {
+                    try await Task.sleep(for: .milliseconds(80))
+                }
+                #expect(mirror.desktopActivities?.foreground == app.packageName)
+                #expect(input.projection?.app == app)
+                #expect(manager.sessions.count == 1 && manager.desktop(for: device) === mirror)
+                #expect(mirror.connection === connection && controller.window === window)
+                #expect(!mirror.canStopProjectedApp && manager.clipboardOwnerID == nil)
+                print("[Desktop] switched to \(app.packageName) on #\(display), main unchanged")
+            }
+            mirror.requestUserStop()
+            await mirror.cleanupTask?.value
+        } catch {
+            await manager.stopAllAndAwaitCleanup(timeout: 15)
+            throw error
+        }
+        #expect(manager.sessions.isEmpty)
+        var after = try await displays(device)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !after.used.isDisjoint(with: packages) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(150))
+            after = try await displays(device)
+        }
+        #expect(after.main == before.main && after.used.isDisjoint(with: packages))
+    }
+}

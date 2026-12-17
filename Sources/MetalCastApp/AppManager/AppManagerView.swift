@@ -273,6 +273,8 @@ struct AppManagerView: View {
                 note(warning)
             } else if session.isSwitchingToFull(device) || session.session(for: device)?.phase == .stopping {
                 note("正在关闭投屏窗口…", warning: false)
+            } else if let desktop = session.desktop(for: device) {
+                note(desktop.isStreaming ? "远程桌面正在运行。在此打开应用或在桌面按 ⌘K 切换。分身请使用应用投屏。" : desktop.statusMessage, warning: false)
             } else if session.mode(for: device) == .fullDevice && session.canRequestApp(on: device) {
                 note("整机投屏中，可继续管理应用。启动应用窗口时将确认切换。", warning: false)
             } else if !session.canRequestApp(on: device) && !model.busy {
@@ -301,7 +303,8 @@ struct AppManagerView: View {
 
     @ViewBuilder
     private func contents(_ rows: [AndroidApp]) -> some View {
-        let canStart = session.canRequestApp(on: device) && !model.busy
+        let desktop = session.desktop(for: device)
+        let canStart = session.canRequestApp(on: device) && !model.busy && desktop?.canControl != false
         let recentIDs = Set(recent)
         if !model.isConnected {
             empty("连接已变化，请刷新或重新选择设备", symbol: "cable.connector.slash")
@@ -321,7 +324,8 @@ struct AppManagerView: View {
                                 phase: mirror?.phase,
                                 recent: recentIDs.contains(app.id),
                                 onDiagnose: { diagnostics = $0 },
-                                canStart: canStart,
+                                canStart: canStart && (desktop == nil || app.space == desktop?.projection?.app.space),
+                                onDesktop: desktop != nil,
                                 unavailable: model.catalog?.isUnavailable(app) == true,
                                 onLaunch: { model.launch(app) },
                                 customized: !session.overrides(for: app, on: device).isEmpty,
@@ -366,6 +370,7 @@ private struct AppManagerRow: View {
     let recent: Bool
     let onDiagnose: (MirrorSession) -> Void
     let canStart: Bool
+    let onDesktop: Bool
     let unavailable: Bool
     let onLaunch: () -> Void
     let customized: Bool
@@ -414,11 +419,11 @@ private struct AppManagerRow: View {
                         .help(mirror.userStopTitle)
                         .accessibilityLabel(mirror.userStopTitle)
                 } else if !unavailable {
-                    Button("投屏", action: onLaunch)
+                    Button(onDesktop ? "在桌面打开" : "投屏", action: onLaunch)
                         .buttonStyle(MCButtonStyle(.primary, compact: true))
                         .fixedSize()
                         .disabled(!canStart || !app.canLaunch)
-                        .help(app.canLaunch ? "按已保存的设置开始投屏" : "此应用没有可用的启动入口")
+                        .help(onDesktop ? "在当前远程桌面打开此应用" : (app.canLaunch ? "按已保存的设置开始投屏" : "此应用没有可用的启动入口"))
                     Button(action: onSettings) { Image(systemName: "slider.horizontal.3") }
                         .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
                         .disabled(!model.canChange || !app.canLaunch)
@@ -504,7 +509,7 @@ private struct AppManagerRow: View {
                 Button(mirror.userStopTitle) { mirror.stop() }.disabled(!mirror.canStop)
             }
         } else if app.canLaunch && !unavailable {
-            Button("开始投屏") { onLaunch() }.disabled(!canStart)
+            Button(onDesktop ? "在桌面打开" : "开始投屏") { onLaunch() }.disabled(!canStart)
         }
         if app.space.badge != nil {
             Button("修改分身别名…") { model.renameCopy(app) }.disabled(!model.canChange)

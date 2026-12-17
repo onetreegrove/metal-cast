@@ -304,6 +304,35 @@ extension ADBManager {
             }
             try await Task.sleep(for: .milliseconds(350))
         } while ContinuousClock.now < deadline
-        throw ADBError.commandFailed("未在指定虚拟屏确认「\(app.title)」的用户和包名，已停止该窗口")
+        throw ADBError.commandFailed("未在指定虚拟屏确认「\(app.title)」的用户和包名")
+    }
+}
+
+/// Only describe this session's own display. Never offer a task from the
+/// physical screen or a different profile as an existing desktop window.
+public struct DesktopActivities: Equatable, Sendable {
+    public let foreground: String?
+    public let packages: Set<String>
+
+    init(summary: String, display: Int, user: Int) throws {
+        guard display > 0, user >= 0, let first = summary.split(whereSeparator: \.isNewline).first,
+              let current = Int(first) else {
+            throw ADBError.commandFailed("无法确认远程桌面的 Android 用户")
+        }
+        // Switching users may remove the old user's display from the activity list.
+        guard current == user else { throw ADBError.appUserChanged }
+        guard let local = DisplayActivities.parse(summary)[display] else {
+            throw ADBError.commandFailed("无法确认远程桌面的显示编号")
+        }
+        if let top = local.top, top.user != user { throw ADBError.appUserChanged }
+        foreground = local.top?.package
+        packages = Set(local.records.filter { $0.user == user && !$0.isPermissionDialog }.map(\.package))
+    }
+}
+
+extension ADBManager {
+    public func desktopActivities(on device: ADBDevice, display: Int, user: Int) async throws -> DesktopActivities {
+        let summary = try await appCommand(device, ["shell", "am get-current-user; \(Self.activitySummary)"], timeout: 5)
+        return try DesktopActivities(summary: summary, display: display, user: user)
     }
 }

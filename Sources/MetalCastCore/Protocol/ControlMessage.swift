@@ -14,6 +14,7 @@ public enum ControlMessage: Sendable {
     case setScreenPower(on: Bool)
     case rotateDevice
     case startApp(AndroidApp, forceStop: Bool = false)
+    case resizeDisplay(Size)
 
     public enum KeyAction: UInt8, Sendable {
         case down = 0
@@ -125,6 +126,12 @@ public enum ControlMessage: Sendable {
 
         case .rotateDevice:
             data.append(11) // TYPE_ROTATE_DEVICE
+
+        case .resizeDisplay(let size):
+            guard size.width > 0, size.height > 0 else { return Data() }
+            data.append(21) // scrcpy 4.1 TYPE_RESIZE_DISPLAY
+            data.appendBigEndian(size.width)
+            data.appendBigEndian(size.height)
 
         case .startApp(let app, let forceStop):
             guard app.space.user == 0 else { return Data() }

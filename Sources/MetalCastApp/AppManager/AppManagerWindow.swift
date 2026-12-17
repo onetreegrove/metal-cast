@@ -180,6 +180,11 @@ final class AppManagerModel: ObservableObject {
         guard canChange, let catalog,
               let selected = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
               !catalog.isUnavailable(selected), selected.canLaunch, session.canRequestApp(on: device) else { return false }
+        if let desktop = session.desktop(for: device) {
+            guard desktop.openDesktopApp(selected) else { return false }
+            desktop.focus()
+            return true
+        }
         var projection = AppProjection(app: selected)
         if catalog.profile == .muMu {
             let native = session.appOptions(for: device, app: selected).preferMuMuNativeDisplay

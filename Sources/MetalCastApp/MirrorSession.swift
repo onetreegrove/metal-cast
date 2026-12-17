@@ -123,13 +123,17 @@ final class MirrorSession: ObservableObject, Identifiable {
     let id = UUID()
     let device: ADBDevice
     @Published private(set) var projection: AppProjection?
-    var key: MirrorSessionKey { MirrorSessionKey(device, app: projection?.app) }
+    var key: MirrorSessionKey { MirrorSessionKey(device, projection: projection) }
+    var isDesktop: Bool { projection?.desktop != nil }
+    var desktopModel: AppManagerModel? { isDesktop ? owner?.appManager(for: device) : nil }
     var appTitle: String? {
         guard let app = projection?.app else { return nil }
+        if isDesktop { return "远程桌面 · \(app.name)" }
         guard let badge = app.space.badge, let alias = owner?.copyAlias(for: app, on: device) else { return app.title }
         return "\(alias) · \(badge)"
     }
     @Published private(set) var muMuApps: MuMuAppStack?
+    @Published private(set) var desktopActivities: DesktopActivities?
 
     private var lastMuMuInput: ContinuousClock.Instant?
     private var borrowedTasks: [MuMuAppStack.Target] = []
@@ -139,9 +143,17 @@ final class MirrorSession: ObservableObject, Identifiable {
         return owner?.cachedCatalog(for: device)?.apps.first { $0.id == app.id } ?? app
     }
 
-    var foregroundApp: AndroidApp? { muMuApps?.foreground.map(windowApp) ?? projection?.app }
+    var foregroundApp: AndroidApp? {
+        if let desktopActivities {
+            guard let package = desktopActivities.foreground, let app = projection?.app else { return nil }
+            if package == app.packageName { return app }
+            return owner?.cachedCatalog(for: device)?.apps.first { $0.space == app.space && $0.packageName == package }
+        }
+        return muMuApps?.foreground.map(windowApp) ?? projection?.app
+    }
     var switchableApps: [AndroidApp] { muMuApps?.targets.map { windowApp($0.app) } ?? [] }
     var visibleAppTitle: String? {
+        if isDesktop { return foregroundApp.map { "远程桌面 · " + $0.name } ?? "远程桌面" }
         guard let appTitle, let current = foregroundApp, current.id != projection?.app.id else { return appTitle }
         return "\(current.name) · 来自 \(appTitle)"
     }
@@ -214,6 +226,8 @@ final class MirrorSession: ObservableObject, Identifiable {
     var displayModeDescription: String {
         guard let projection else { return "主屏幕 (Display #0)" }
         switch projection.screen {
+        case .desktop:
+            return displayID.map { "远程桌面 (Display #\($0))" } ?? "远程桌面"
         case .muMuNative:
             return displayID.map { "MuMu 独立屏 (Display #\($0))" } ?? "MuMu 独立屏"
         case .muMuVirtual, .virtual:
@@ -250,8 +264,17 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func stopAutoClick() { mirrorWindowController?.stopAutoClick() }
 
+    @discardableResult
+    func openDesktopApp(_ app: AndroidApp) -> Bool {
+        guard isDesktop, canControl, let owner, owner.canChooseApp(on: device),
+              let displayID, displayID > 0, let user = projection?.app.space.user,
+              owner.cachedCatalog(for: device)?.desktopApps(user: user).contains(app) == true else { return false }
+        launchInstance(app, display: displayID, restart: false)
+        return true
+    }
+
     func openProjectedApp(restart: Bool) {
-        guard canControl, let app = projection?.app else { return }
+        guard !isDesktop, canControl, let app = projection?.app else { return }
         if let muMuApps, let current = muMuApps.foreground, current.id != app.id {
             if restart {
                 mirrorWindowController?.mtkView.showFeedback("请先切回「\(appTitle ?? app.title)」再重启")
@@ -280,7 +303,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func openConfirmedInstance(restart: Bool) {
-        guard canControl, owner?.packageOperations.contains(device.id) == false, let app = projection?.app else { return }
+        guard !isDesktop, canControl, owner?.packageOperations.contains(device.id) == false, let app = projection?.app else { return }
         guard foregroundApp?.id == app.id, !restart || canStopProjectedApp else { return }
         guard let displayID else {
             mirrorWindowController?.mtkView.showFeedback("未确认虚拟屏编号，请重新投屏")
@@ -356,8 +379,9 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     private func launchInstance(_ app: AndroidApp, display: Int, restart: Bool) {
-        guard instanceTask == nil else { return }
+        guard instanceTask == nil, !isDesktop || (!restart && displayID == display) else { return }
         if isStreaming {
+            if isDesktop { displayWatch?.cancel() }
             mirrorWindowController?.mtkView.endManualInput()
             displayLease?.invalidate()
             mirrorWindowController?.mtkView.isReadOnly = true
@@ -367,7 +391,13 @@ final class MirrorSession: ObservableObject, Identifiable {
             guard let self, self.isCurrent else { return }
             defer {
                 self.instanceTask = nil
-                if self.isCurrent { self.mirrorWindowController?.mtkView.isReadOnly = self.options.readOnlyMode }
+                if self.isCurrent {
+                    self.mirrorWindowController?.mtkView.isReadOnly = self.options.readOnlyMode
+                    if self.isDesktop {
+                        self.watchDesktop(display: display, user: app.space.user)
+                        self.owner?.objectWillChange.send()
+                    }
+                }
             }
             do {
                 guard let service = self.owner?.appService else { return }
@@ -375,10 +405,18 @@ final class MirrorSession: ObservableObject, Identifiable {
                     try await service.verifyMuMuDisplay(display, app: app, on: self.device)
                 }
                 try await service.launchInstance(app, on: self.device, display: display, restart: restart,
-                                                 followMuMuIntents: self.projection?.screen != .virtual)
+                                                 followMuMuIntents: self.projection?.screen == .muMuVirtual || self.projection?.screen == .muMuNative)
                 guard self.isCurrent else { return }
                 if self.projection?.screen == .muMuVirtual, self.displayWatch == nil {
                     self.watchMuMuDisplay(display, app: app)
+                }
+                if self.isDesktop {
+                    self.desktopActivities = nil
+                    self.projection?.app = app
+                    self.mirrorWindowController?.mtkView.inputController.projection = self.projection
+                    self.refreshAppPreferences()
+                    self.mirrorWindowController?.updateDeviceName(self.title)
+                    if self.isStreaming { self.owner?.sessionChanged(self) }
                 }
                 if self.isStreaming {
                     self.mirrorWindowController?.mtkView.showFeedback(restart ? "应用已重启" : "应用已打开")
@@ -390,6 +428,10 @@ final class MirrorSession: ObservableObject, Identifiable {
                 guard self.isCurrent else { return }
                 if case ADBError.appUserChanged = error {
                     self.owner?.appUserChanged(on: self.device)
+                } else if self.isStreaming, self.isDesktop {
+                    self.foregroundCheckFailed = true
+                    self.applyAppInput(false)
+                    self.mirrorWindowController?.mtkView.showFeedback("未能在桌面打开「\(app.name)」· \(error.localizedDescription)")
                 } else if self.isStreaming, self.projection?.screen != .virtual, !restart {
                     self.mirrorWindowController?.mtkView.showFeedback("未能重新打开原投屏应用")
                 } else {
@@ -399,16 +441,51 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
+    private func watchDesktop(display: Int, user: Int) {
+        displayWatch?.cancel()
+        displayWatch = Task { [weak self, device, adb] in
+            while !Task.isCancelled {
+                do {
+                    let next = try await adb.desktopActivities(on: device, display: display, user: user)
+                    guard !Task.isCancelled, let self, isCurrent else { return }
+                    if next != desktopActivities || foregroundCheckFailed {
+                        foregroundCheckFailed = false
+                        desktopActivities = next
+                        refreshAppPreferences()
+                        mirrorWindowController?.updateDeviceName(title)
+                        owner?.objectWillChange.send()
+                    }
+                } catch {
+                    guard !Task.isCancelled, let self, isCurrent else { return }
+                    if case ADBError.appUserChanged = error {
+                        owner?.appUserChanged(on: device)
+                        return
+                    }
+                    foregroundCheckFailed = true
+                    applyAppInput(false)
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
     private var foregroundCheckFailed = false
 
     var canStopProjectedApp: Bool {
-        guard let projection, !foregroundCheckFailed, instanceTask == nil, displayLeaseValid else { return false }
+        guard !isDesktop, let projection, !foregroundCheckFailed, instanceTask == nil, displayLeaseValid else { return false }
         return projection.screen == .virtual ||
             (muMuApps?.permitsManualInput == true && muMuApps?.foreground?.id == projection.app.id)
     }
 
     func refreshAppPreferences() {
         guard let owner, let projection else { return }
+        if isDesktop {
+            let base = owner.appOptions(for: device)
+            let allow = foregroundApp.map { owner.appOptions(for: device, app: $0).allowClipboardPaste } ?? false
+            applyAppInput(base.allowClipboardPaste && allow && !foregroundCheckFailed)
+            applyLiveOptions(options.applyingAppOptions(base))
+            return
+        }
         let prefs = owner.appOptions(for: device, app: projection.app)
         var allow = prefs.allowClipboardPaste && !foregroundCheckFailed
         if let stack = muMuApps {
@@ -662,6 +739,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 serial: device.serial,
                 deviceName: title,
                 projection: projection,
+                width: isDesktop ? (options.appDisplay?.oriented.width ?? 1920) : 720,
+                height: isDesktop ? (options.appDisplay?.oriented.height ?? 1080) : 1600,
                 isReadOnly: options.readOnlyMode,
                 isAudioEnabled: options.isAudioEnabled,
                 layout: options.layout ?? .init()
@@ -687,6 +766,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
 
+            let desktop = isDesktop
             decoder.onPixelBuffer = { [weak winController] pixelBuffer in
                 winController?.renderFrame(pixelBuffer)
             }
@@ -703,6 +783,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 print("📐 [Session] 提取到视频格式描述: \(dim.width)x\(dim.height)")
                 telemetryAccumulator.recordResolution(width: Int(dim.width), height: Int(dim.height))
                 decoder?.updateFormatDescription(formatDesc)
+                guard !desktop else { return }
                 DispatchQueue.main.async {
                     winController?.updateResolution(width: Int(dim.width), height: Int(dim.height))
                 }
@@ -715,7 +796,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 telemetryAccumulator.recordResolution(width: w, height: h)
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent, w > 0, h > 0 else { return }
-                    self.mirrorWindowController?.updateResolution(width: w, height: h)
+                    if !desktop { self.mirrorWindowController?.updateResolution(width: w, height: h) }
                     self.startup.hasDisplay = true
                     self.finishStartupIfReady()
                 }
@@ -792,7 +873,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 muMuDisplayID: projection?.screen == .muMuNative ? displayID : nil,
                 localIME: projection?.screen != .muMuVirtual,
                 virtualDisplay: options.appDisplay.map {
-                    VirtualDisplaySpec(width: $0.oriented.width, height: $0.oriented.height, dpi: $0.dpi)
+                    let size = winController.initialDesktopResolution() ?? $0.oriented
+                    return VirtualDisplaySpec(width: size.width, height: size.height, dpi: $0.dpi, flexible: isDesktop)
                 },
                 maxSize: options.encodingLimit,
                 bitRate: options.selectedBitrate,
@@ -937,6 +1019,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .streaming
+        if isDesktop { mirrorWindowController?.scheduleDesktopResize() }
         updateStreamingStatus()
         if presentWindow, let owner {
             let frames = owner.sessions.values.compactMap { other in
@@ -982,6 +1065,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         if restartPending { return "取消重启" }
         if phase == .starting { return "取消连接" }
         if phase == .stopping { return "停止中" }
+        if isDesktop { return "关闭远程桌面" }
         guard let app = projection?.app, let owner else { return "停止投屏" }
         switch owner.appOptions(for: device, app: app).closePolicy {
         case .mirrorOnly: return "仅停止投屏"
@@ -994,7 +1078,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     /// (transport changes, retries, switching modes, shutdown) never consult preferences.
     func requestUserStop(confirmAppClose: Bool = false) {
         guard let owner, canStop else { return }
-        guard projection != nil, isStreaming else {
+        guard projection != nil, !isDesktop, isStreaming else {
             if !confirmAppClose { stop() }
             return
         }
@@ -1018,7 +1102,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func stopAfterUserChoice(closeApp: Bool) {
         guard canStop else { return }
-        beginStop(failure: nil, closeApp: closeApp && isStreaming && isCurrent && projection != nil)
+        beginStop(failure: nil, closeApp: closeApp && !isDesktop && isStreaming && isCurrent && projection != nil)
     }
 
     private func beginStop(failure: String?, closeApp: Bool) {

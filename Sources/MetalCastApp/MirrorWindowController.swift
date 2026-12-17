@@ -1,5 +1,6 @@
 import AppKit
 import MetalKit
+import SwiftUI
 import MetalCastCore
 import MetalCastMedia
 
@@ -8,6 +9,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private weak var mirror: MirrorSession?
     private let isAppWindow: Bool
+    nonisolated private let desktop: DesktopConfiguration?
+    // Accessed under rendererLock on the decode callback.
+    nonisolated(unsafe) private var lastDecodedSize = CGSize.zero
+    private var resizeTask: Task<Void, Never>?
+    private var lastResize: DisplaySize?
+    private var desktopSheet: NSWindow?
 
     func applyAppInput(_ allowed: Bool) {
         mtkView.inputController.projection?.allowClipboardPaste = allowed
@@ -84,7 +91,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         layout: WindowDefaults = .init()
     ) {
         self.serial = serial
-        let geometryKey = projection.map { serial + ".app." + $0.app.id } ?? serial
+        self.desktop = projection?.desktop
+        let geometryKey = projection.map {
+            $0.desktop == nil ? serial + ".app." + $0.app.id : serial + ".desktop.\($0.app.space.user)"
+        } ?? serial
         self.geometryKey = geometryKey
         self.deviceName = deviceName
         self.isAppWindow = projection != nil
@@ -168,6 +178,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             defer: false
         )
 
+        if desktop != nil { window.minSize = NSSize(width: 520, height: 360) }
         window.title = "\(deviceName) - MetalCast"
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.isOpaque = false
@@ -228,7 +239,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
         // 2. Dock Toolbar View - Completely Outside MTKView
         toolbarView = DockToolbarView(position: toolbarPosition, appDisplay: projection != nil,
-                                      muMu: projection?.screen == .muMuNative || projection?.screen == .muMuVirtual)
+                                      muMu: projection?.screen == .muMuNative || projection?.screen == .muMuVirtual,
+                                      desktop: desktop != nil)
+        toolbarView.onDesktopApps = { [weak self] in self?.showDesktopApps() }
         toolbarView.appMenu = { [weak self] in self?.appSwitchMenu() }
         toolbarView.onReopenApp = { [weak self] in
             self?.mirror?.openProjectedApp(restart: false)
@@ -368,6 +381,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if self.isAppWindow {
                 let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if flags == .command, key == "k", self.desktop != nil {
+                    if !event.isARepeat { self.showDesktopApps() }
+                    return nil
+                }
                 if flags == .command, key == "w", NSApp.modalWindow == nil {
                     window.performClose(nil)
                     return nil
@@ -469,6 +486,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
         isToolbarHidden.toggle()
         applyLayoutConstraints()
+        scheduleDesktopResize()
 
         if !window.styleMask.contains(.fullScreen) {
             var frame = window.frame
@@ -575,9 +593,72 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         window.level = enabled ? .floating : .normal
     }
 
+    func showDesktopApps() {
+        guard let mirror, mirror.isDesktop, mirror.isCurrent, mirror.isStreaming,
+              let window, window.attachedSheet == nil, let model = mirror.desktopModel else { return }
+        mtkView.endManualInput()
+        let picker = DesktopAppPicker(model: model, desktop: mirror) { [weak self] in
+            guard let self, let sheet = self.desktopSheet else { return }
+            self.window?.endSheet(sheet)
+        }
+        let sheet = NSWindow(contentViewController: NSHostingController(rootView: picker))
+        sheet.title = "桌面应用"
+        desktopSheet = sheet
+        window.beginSheet(sheet) { [weak self] _ in
+            self?.desktopSheet = nil
+            self?.window?.makeFirstResponder(self?.mtkView)
+        }
+    }
+
+    func desktopResolution() -> DisplaySize? {
+        guard let desktop, !isTornDown, let window, !window.isMiniaturized else { return nil }
+        containerView.layoutSubtreeIfNeeded()
+        return desktop.resolution(for: mtkView.convertToBacking(mtkView.bounds).size)
+    }
+
+    func initialDesktopResolution() -> DisplaySize? {
+        lastResize = desktopResolution()
+        return lastResize
+    }
+
+    func scheduleDesktopResize() {
+        guard desktop != nil, !isTornDown, mirror?.isStreaming == true else { return }
+        resizeTask?.cancel()
+        resizeTask = Task { @MainActor [weak self] in
+            // Coalesce AppKit layout, live resize, full screen and backing scale notifications.
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            guard let self, let mirror, mirror.isCurrent, mirror.isStreaming,
+                  let connection = mirror.connection, let size = desktopResolution(), size != lastResize else { return }
+            mtkView.endManualInput()
+            lastResize = size
+            let target = ControlMessage.Size(width: UInt16(size.width), height: UInt16(size.height))
+            connection.sendControlMessage(.resizeDisplay(target)) { [weak self] sent in
+                guard !sent else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown, self.lastResize == size else { return }
+                    self.lastResize = nil
+                    self.mtkView.showFeedback("调整桌面分辨率失败，请重新调整窗口")
+                }
+            }
+        }
+    }
+
+    public func windowDidChangeBackingProperties(_ notification: Notification) { scheduleDesktopResize() }
+    public func windowDidDeminiaturize(_ notification: Notification) { scheduleDesktopResize() }
+
     public func updateResolution(width: Int, height: Int) {
         guard width > 0, height > 0 else { return }
 
+        // The desktop window drives Android's layout. Never resize it back from a video frame.
+        if desktop != nil {
+            guard !isTornDown else { return }
+            let size = CGSize(width: width, height: height)
+            if mtkView.inputController.deviceSize != size {
+                mtkView.endManualInput()
+                mtkView.inputController.deviceSize = size
+            }
+            return
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isTornDown else { return }
             if (self.initialWidth > self.initialHeight) != (width > height) {
@@ -649,8 +730,23 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     nonisolated public func renderFrame(_ pixelBuffer: CVPixelBuffer) {
         rendererLock.lock()
         let activeRenderer = _renderer
+        // Android can align a resize request to the encoder's constraints.
+        // Change touch mapping only once the first frame at the new size arrives.
+        var changed: CGSize?
+        if desktop != nil {
+            let size = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
+            if size != lastDecodedSize {
+                changed = size
+                lastDecodedSize = size
+            }
+        }
         rendererLock.unlock()
         activeRenderer?.enqueueFrame(pixelBuffer)
+        if let changed {
+            DispatchQueue.main.async { [weak self] in
+                self?.updateResolution(width: Int(changed.width), height: Int(changed.height))
+            }
+        }
     }
 
     private func currentVideoWidth(windowWidth: CGFloat) -> CGFloat {
@@ -670,7 +766,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     // MARK: - Window Delegate (Aspect Ratio Maintenance & Tiling Clamping)
 
     private func constrainedWindowSize(for proposedSize: NSSize, in window: NSWindow, isLiveResize: Bool) -> NSSize {
-        guard initialWidth > 0, initialHeight > 0 else { return proposedSize }
+        guard desktop == nil, initialWidth > 0, initialHeight > 0 else { return proposedSize }
 
         let extraW: CGFloat = (toolbarPosition == .right && !isToolbarHidden) ? rightToolbarWidth : 0
         let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
@@ -744,6 +840,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        resizeTask?.cancel()
+        if let desktopSheet { window?.endSheet(desktopSheet) }
         endAutoClickSession(); autoPanel?.close(); autoPanel = nil
         onClose = nil
         mtkView?.isReadOnly = true
@@ -814,6 +912,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidEnterFullScreen(_ notification: Notification) {
+        scheduleDesktopResize()
         windowControls?.setFullScreen(true)
     }
 
@@ -822,6 +921,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidExitFullScreen(_ notification: Notification) {
+        scheduleDesktopResize()
         window?.level = isAlwaysOnTop ? .floating : .normal
         windowControls?.setFullScreen(false)
         window?.invalidateShadow()
@@ -832,6 +932,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidResize(_ notification: Notification) {
+        if desktop != nil { scheduleDesktopResize(); return }
         if let window, autoPanel?.window?.isVisible == true { autoPanel?.align(to: window) }
         if window?.inLiveResize == false { window?.invalidateShadow() }
         guard let window,
@@ -884,6 +985,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func windowDidEndLiveResize(_ notification: Notification) {
         liveResizeUsesWidth = nil
+        scheduleDesktopResize()
         window?.invalidateShadow()
         saveWindowGeometry()
     }
@@ -1054,6 +1156,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         // Update outer dock constraints before rebuilding toolbar internals so opposing axis limits never collide.
         applyLayoutConstraints()
         toolbarView.setPosition(newPosition)
+        scheduleDesktopResize()
 
         if !window.styleMask.contains(.fullScreen) {
             // Adjust window dimensions smoothly

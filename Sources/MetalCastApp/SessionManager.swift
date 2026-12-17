@@ -7,6 +7,12 @@ struct MirrorSessionKey: Hashable {
     let userID: Int?
     let packageName: String?
 
+    init(_ device: ADBDevice, projection: AppProjection?) {
+        deviceID = device.id
+        userID = projection?.app.space.user
+        packageName = projection?.desktop == nil ? projection?.app.packageName : nil
+    }
+
     init(_ device: ADBDevice, app: AndroidApp? = nil) {
         deviceID = device.id
         userID = app?.space.user
@@ -14,7 +20,7 @@ struct MirrorSessionKey: Hashable {
     }
 }
 
-enum DeviceMirrorMode { case idle, fullDevice, applications }
+enum DeviceMirrorMode { case idle, fullDevice, applications, desktop }
 
 @MainActor
 public final class SessionManager: ObservableObject {
@@ -336,6 +342,7 @@ public final class SessionManager: ObservableObject {
 
     func mode(for device: ADBDevice) -> DeviceMirrorMode {
         if session(for: device) != nil { return .fullDevice }
+        if desktop(for: device) != nil { return .desktop }
         return sessions.keys.contains { $0.deviceID == device.id } ? .applications : .idle
     }
 
@@ -364,7 +371,7 @@ public final class SessionManager: ObservableObject {
         if var projection = mirror.projection {
             projection.restartDisplay = nil
             projection.existingMuMuTarget = nil
-            if projection.screen != .virtual {
+            if projection.screen == .muMuNative || projection.screen == .muMuVirtual {
                 let useNative = !fallbackToVirtualDisplay && appOptions(for: mirror.device, app: projection.app).preferMuMuNativeDisplay
                 projection.screen = useNative ? .muMuNative : .muMuVirtual
             }
@@ -463,7 +470,8 @@ public final class SessionManager: ObservableObject {
     @discardableResult
     func requestAppProjection(_ projection: AppProjection, on device: ADBDevice,
                               confirm: (MirrorSession) -> Bool) -> Bool {
-        guard canRequestApp(on: device), projection.app.canLaunch else { return false }
+        guard canRequestApp(on: device), projection.app.canLaunch, projection.desktop == nil,
+              desktop(for: device) == nil else { return false }
         if projection.screen == .virtual, appOptions(for: device, app: projection.app).displaySettings.source == .native {
             failures[device.id] = "此设备不支持 MuMu 独立屏，请将屏幕来源改为自动或虚拟屏"
             return false
@@ -627,7 +635,7 @@ public final class SessionManager: ObservableObject {
     private func startOrFocus(device: ADBDevice, projection: AppProjection?,
                               retry: (previous: MirrorSession, reason: VideoEncoderFailure)?) {
         guard !terminating, !isSwitchingToFull(device) else { return }
-        let key = MirrorSessionKey(device, app: projection?.app)
+        let key = MirrorSessionKey(device, projection: projection)
         if let existing = sessions[key] {
             latestFocusRequest = existing.id
             existing.focus()
@@ -641,9 +649,10 @@ public final class SessionManager: ObservableObject {
         // Different packages or user spaces on the same transport may share a phone.
         if let other = sessions.values.first(where: {
             (wirelessAliases[$0.device.serial] ?? $0.device.serial) == physicalKey &&
-                ($0.device.id != device.id || projection == nil || $0.projection == nil)
+                ($0.device.id != device.id || projection == nil || $0.projection == nil || $0.isDesktop || projection?.desktop != nil)
         }) {
-            failures[device.id] = "请先停止该设备的\(other.projection == nil ? "整机投屏" : "所有应用投屏")"
+            let mode = other.isDesktop ? "远程桌面" : (other.projection == nil ? "整机投屏" : "所有应用投屏")
+            failures[device.id] = "请先停止该设备的\(mode)"
             return
         }
         var settings = preferences.load(for: device)
@@ -657,12 +666,22 @@ public final class SessionManager: ObservableObject {
                 failures[device.id] = "启动应用需要控制通道，请先关闭设备只读保护"
                 return
             }
-            let effectiveAppOptions = appOptions(for: device, app: app)
+            let effectiveAppOptions: AppMirrorOptions
+            if let desktop = projection?.desktop {
+                guard desktop.isValid, app.space == .personal(app.space.user), canChooseApp(on: device) else {
+                    failures[device.id] = "请使用当前用户的应用并检查桌面参数"
+                    return
+                }
+                effectiveAppOptions = desktop.applying(to: appOptions(for: device))
+            } else {
+                effectiveAppOptions = appOptions(for: device, app: app)
+            }
             if effectiveAppOptions.displaySettings.source == .native && projection?.screen == .virtual {
                 failures[device.id] = "此设备不支持 MuMu 独立屏，请将屏幕来源改为自动或虚拟屏"
                 return
             }
-            target?.allowClipboardPaste = effectiveAppOptions.allowClipboardPaste
+            target?.allowClipboardPaste = effectiveAppOptions.allowClipboardPaste &&
+                (projection?.desktop == nil || appOptions(for: device, app: app).allowClipboardPaste)
             settings = settings.applyingAppOptions(effectiveAppOptions)
         }
         if let previous = retry?.previous {

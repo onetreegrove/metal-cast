@@ -4,7 +4,9 @@ import Foundation
 /// Zero width and height select the physical display's size and density.
 public struct VirtualDisplaySpec: Equatable, Sendable {
     public let width, height, dpi: Int
-    public init(width: Int, height: Int, dpi: Int) {
+    public let flexible: Bool
+    public init(width: Int, height: Int, dpi: Int, flexible: Bool = false) {
+        self.flexible = flexible
         self.width = width
         self.height = height
         self.dpi = dpi
@@ -636,7 +638,7 @@ public actor ADBManager {
             if limit > 0 { args.append("max_size=\(limit)") }
         } else if appDisplay {
             if let virtualDisplay {
-                args += [virtualDisplay.argument, "flex_display=false"]
+                args += [virtualDisplay.argument, "flex_display=\(virtualDisplay.flexible)"]
                 if maxSize > 0 { args.append("max_size=\(maxSize)") }
             } else {
                 // Compatibility with callers using v1 short-edge presets.

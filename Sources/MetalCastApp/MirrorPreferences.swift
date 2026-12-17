@@ -142,9 +142,14 @@ extension ADBDevice {
 
 /// Runtime projection target. Manual paste is resolved from saved preferences on every launch.
 struct AppProjection: Equatable, Sendable {
-    enum Screen: Sendable { case virtual, muMuVirtual, muMuNative }
+    enum Screen: Equatable, Sendable { case virtual, muMuVirtual, muMuNative, desktop(DesktopConfiguration) }
 
-    let app: AndroidApp
+    var desktop: DesktopConfiguration? {
+        if case .desktop(let configuration) = screen { return configuration }
+        return nil
+    }
+
+    var app: AndroidApp
     var allowClipboardPaste = AppMirrorOptions.defaultClipboardPaste
     var screen: Screen = .virtual
     var restartDisplay: Int?
