@@ -239,6 +239,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     public override func scrollWheel(with event: NSEvent) {
         guard !isReadOnly else { return }
+        mirror?.recordDesktopInteraction()
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
             return
         }
@@ -368,7 +369,27 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     }
 
     // Check permission before reading the Mac pasteboard.
-    func pasteText(_ text: @autoclosure () -> String?) {
+    func pasteText(_ text: @autoclosure @escaping () -> String?, fromClipboard: Bool = false) {
+        guard !isReadOnly, mirror?.canControl != false else { return }
+        if let mirror, mirror.needsDesktopPasteCheck {
+            let change = fromClipboard ? NSPasteboard.general.changeCount : nil
+            Task { @MainActor [weak self, weak mirror] in
+                guard let mirror else { return }
+                let verified = await mirror.verifyDesktopPaste()
+                guard let self, self.window?.isKeyWindow == true, self.window?.firstResponder === self,
+                      self.mirror === mirror else { return }
+                guard verified, change == nil || change == NSPasteboard.general.changeCount else {
+                    self.showFeedback("未能确认前台应用或剪贴板已变化，请重新输入")
+                    return
+                }
+                self.sendPaste(text)
+            }
+            return
+        }
+        sendPaste(text)
+    }
+
+    private func sendPaste(_ text: () -> String?) {
         guard !isReadOnly, mirror?.canControl != false else { return }
         guard inputController.projection?.allowClipboardPaste != false else {
             showFeedback("请在「应用投屏设置」开启中文输入与 ⌘V 粘贴")

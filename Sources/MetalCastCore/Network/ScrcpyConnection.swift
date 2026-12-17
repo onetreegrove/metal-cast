@@ -48,6 +48,8 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.macscrcpy.connection", qos: .userInteractive)
 
     public var onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)?
+    /// Called on the receive queue before copying a complete media or codec config packet.
+    public var admitVideoPacket: (@Sendable (_ bytes: Int, _ config: Bool, _ keyFrame: Bool) -> Bool)?
     public var onVideoData: (@Sendable (Data) -> Void)?
     public var onAudioData: (@Sendable (Data) -> Void)?
     public var onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
@@ -295,9 +297,11 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
             let payloadStart = videoBuffer.startIndex + videoReadOffset + 12
             let payloadEnd = payloadStart + packetLen
-            let payload = Data(videoBuffer[payloadStart..<payloadEnd])
             videoReadOffset += 12 + packetLen
-            onVideoData?(payload)
+            let config = (ptsFlags & (1 << 62)) != 0
+            let keyFrame = (ptsFlags & (1 << 61)) != 0
+            if admitVideoPacket?(packetLen, config, keyFrame) == false { continue }
+            onVideoData?(Data(videoBuffer[payloadStart..<payloadEnd]))
         }
 
         Self.compactBufferIfNeeded(&videoBuffer, offset: &videoReadOffset)
@@ -472,6 +476,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             hasDisconnected = true
             onControlReady = nil
             onAudioUnavailable = nil
+            admitVideoPacket = nil
             onVideoData = nil
             onAudioData = nil
             onDeviceName = nil

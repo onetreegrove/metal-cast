@@ -146,8 +146,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published var desktopChildren: [MirrorSession] = [] {
         didSet {
             if desktopHost != nil && desktopChildren.isEmpty {
-                displayWatch?.cancel()
-                displayWatch = nil
+                cancelDisplayWatch()
             }
         }
     }
@@ -164,6 +163,27 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     var usesPanes: Bool { desktopHost != nil || projection?.desktop?.mode == .windows }
     var canvas: DesktopCanvas? { desktopRoot.mirrorWindowController?.desktopCanvas }
+
+    private(set) var desktopVisibility: DesktopVisibility = .foreground
+    private lazy var desktopVideoGate = DesktopVideoGate()
+
+    func setDesktopVisibility(_ visibility: DesktopVisibility) {
+        guard desktopParent != nil, desktopVisibility != visibility else { return }
+        let resuming = desktopVisibility.suspended && !visibility.suspended
+        desktopVisibility = visibility
+        guard isStreaming else { return }
+        applyDesktopVisibility()
+        if resuming { mirrorWindowController?.scheduleDesktopResize() }
+    }
+
+    private func applyDesktopVisibility() {
+        mirrorWindowController?.setDesktopFrameRate(for: desktopVisibility)
+        if desktopVideoGate.setSuspended(desktopVisibility.suspended) {
+            // Restart the encoder on the same virtual display. The Android
+            // task, input channel and last presented frame stay in place.
+            connection?.sendControlMessage(.resetVideo)
+        }
+    }
 
     private var lastMuMuInput: ContinuousClock.Instant?
     private var borrowedTasks: [MuMuAppStack.Target] = []
@@ -234,7 +254,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private(set) var currentSocketName: String?
     private var shouldRemoveServer = false
     private var desktopUpload: Task<Void, Error>?
-    private var presentWindow = true
+    private(set) var presentWindow = true
     private var currentDecoder: VTDecoder?
     private var audioPlayer: AudioPlayer?
     private(set) var connection: ScrcpyConnection?
@@ -432,7 +452,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private func launchInstance(_ app: AndroidApp, display: Int, restart: Bool) {
         guard instanceTask == nil, !isDesktop || (!restart && displayID == display) else { return }
         if isStreaming {
-            if isDesktop { displayWatch?.cancel() }
+            if isDesktop { cancelDisplayWatch() }
             mirrorWindowController?.mtkView.endManualInput()
             displayLease?.invalidate()
             mirrorWindowController?.mtkView.isReadOnly = true
@@ -472,6 +492,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                         guard self.isCurrent, !Task.isCancelled else { return }
                     }
                     self.desktopActivities = nil
+                    self.lastDesktopCheck = nil
                     self.projection?.app = app
                     if switching { self.canvas?.applicationChanged(in: self) }
                     self.mirrorWindowController?.mtkView.inputController.projection = self.projection
@@ -502,22 +523,74 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
-    private func watchDesktop(user: Int) {
-        // Sibling launches share the host's existing activity poll. Restarting
-        // it on every first frame used to cancel and repeat the same dumpsys.
-        if desktopHost != nil && displayWatch != nil { return }
+    private var desktopTimer: Task<Void, Never>?
+    private var lastInteraction = ContinuousClock.now
+    private var lastDesktopCheck: ContinuousClock.Instant?
+    private var slowPoll = false
+
+    var desktopPollInterval: Duration {
+        guard desktopHost != nil else { return .seconds(1) }
+        let visible = desktopChildren.contains { $0.isCurrent && !$0.desktopVisibility.suspended }
+        return DesktopVisibility.pollInterval(visible: visible, idle: lastInteraction.duration(to: .now))
+    }
+
+    func recordDesktopInteraction() {
+        let root = desktopRoot
+        guard root.desktopHost != nil else { return }
+        root.lastInteraction = .now
+        guard root.slowPoll, let user = root.hostUser, root.desktopPollInterval == .seconds(1) else { return }
+        root.watchDesktop(user: user)
+    }
+
+    private func cancelDisplayWatch() {
+        desktopTimer?.cancel()
+        desktopTimer = nil
+        slowPoll = false
         displayWatch?.cancel()
+        displayWatch = nil
+    }
+
+    // A sleeping timer can be interrupted without cancelling an in-flight
+    // dumpsys. All sibling streams, including paste checks, join one request.
+    private func watchDesktop(user: Int, immediate: Bool = false) {
+        guard isCurrent, displayWatch == nil, desktopTimer == nil || slowPoll || immediate else { return }
+        desktopTimer?.cancel()
+        desktopTimer = nil
+        slowPoll = false
         displayWatch = Task { [weak self] in
-            while !Task.isCancelled, self?.isCurrent == true {
-                await self?.pollDesktop(user: user)
-                try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            await self?.pollDesktop(user: user)
+            guard let self, !Task.isCancelled, isCurrent else { return }
+            displayWatch = nil
+            let interval = desktopPollInterval
+            slowPoll = interval > .seconds(1)
+            desktopTimer = Task { [weak self] in
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.desktopTimer = nil
+                self.watchDesktop(user: user)
             }
         }
+    }
+
+    var needsDesktopPasteCheck: Bool {
+        guard desktopParent != nil else { return false }
+        return lastDesktopCheck.map { $0.duration(to: .now) > .seconds(1) } ?? true
+    }
+
+    func verifyDesktopPaste() async -> Bool {
+        guard let root = desktopParent, let user = root.hostUser, root.activePane === self else { return false }
+        let app = foregroundApp?.id
+        root.watchDesktop(user: user, immediate: true)
+        await root.displayWatch?.value
+        return canControl && root.activePane === self && foregroundApp?.id == app &&
+            !foregroundCheckFailed && !needsDesktopPasteCheck
     }
 
     private func pollDesktop(user: Int) async {
         let panes = desktopPanes.filter { $0.isCurrent && $0.instanceTask == nil && $0.displayID != nil }
         guard !panes.isEmpty else { return }
+        let checkedAt = ContinuousClock.now
         var states = [Int: DesktopActivities]()
         do {
             states = try await adb.desktopActivities(on: device, displays: Set(panes.compactMap(\.displayID)), user: user)
@@ -534,6 +607,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 pane.applyAppInput(false)
                 continue
             }
+            pane.lastDesktopCheck = checkedAt
             guard next != pane.desktopActivities || pane.foregroundCheckFailed else { continue }
             pane.foregroundCheckFailed = false
             pane.desktopActivities = next
@@ -831,9 +905,17 @@ final class MirrorSession: ObservableObject, Identifiable {
                 controlEnabled: launchControl,
                 inputLease: displayLease
             )
-            connection.onVideoData = { chunk in
-                telemetryAccumulator.recordVideoBytes(chunk.count)
-                parser.parsePacket(chunk)
+            if desktopParent != nil {
+                connection.admitVideoPacket = { [desktopVideoGate] bytes, config, keyFrame in
+                    telemetryAccumulator.recordVideoBytes(bytes)
+                    return desktopVideoGate.accepts(config: config, keyFrame: keyFrame)
+                }
+                connection.onVideoData = { parser.parsePacket($0) }
+            } else {
+                connection.onVideoData = { chunk in
+                    telemetryAccumulator.recordVideoBytes(chunk.count)
+                    parser.parsePacket(chunk)
+                }
             }
 
             if let audioP = localAudioPlayer {
@@ -1167,6 +1249,8 @@ final class MirrorSession: ObservableObject, Identifiable {
         if isDesktop { mirrorWindowController?.scheduleDesktopResize() }
         updateStreamingStatus()
         if let desktopParent, let app = projection?.app {
+            // Even minimized restores need a decoded first frame to finish startup.
+            applyDesktopVisibility()
             canvas?.refreshTitles()
             desktopParent.mirrorWindowController?.desktopWorkspace?.record(app.name, "已打开窗口", symbol: "macwindow")
         }
@@ -1287,7 +1371,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         instance?.cancel()
         startupTimeout?.cancel()
         telemetryTask?.cancel()
-        displayWatch?.cancel()
+        cancelDisplayWatch()
         displayLease?.invalidate()
 
         audioPlayer?.stopAsync()

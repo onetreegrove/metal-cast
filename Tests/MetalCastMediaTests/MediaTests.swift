@@ -1,10 +1,33 @@
 import CoreMedia
 import Foundation
 import Testing
-import MetalCastMedia
+@testable import MetalCastMedia
 
 @Suite("Media")
 struct MediaTests {
+    @Test("Background redraws coalesce, deliver the trailing frame, and wake without waiting on stale work")
+    func pacing() throws {
+        var pacer = MetalFramePacer()
+        func request(_ time: UInt64) -> (ticket: UInt64, deadline: UInt64)? { pacer.request(now: time) }
+        func draw(_ time: UInt64) -> Bool { pacer.beginDraw(now: time) }
+        #expect(request(0)?.deadline == 0)
+        #expect(draw(0))
+        pacer.mode = .background
+        let trailing = try #require(request(1_000_000))
+        #expect(trailing.deadline == 1_000_000_000 / 24)
+        #expect(request(10_000_000) == nil)
+        #expect(pacer.pending == trailing.ticket)
+        #expect(draw(trailing.deadline))
+        let queued = try #require(request(50_000_000))
+        pacer.mode = .suspended
+        #expect(pacer.pending == nil)
+        #expect(request(51_000_000) == nil)
+        #expect(!draw(52_000_000))
+        pacer.mode = .unlimited
+        let resumed = try #require(request(53_000_000))
+        #expect(resumed.deadline == 53_000_000 && resumed.ticket != queued.ticket)
+    }
+
     private final class Received: @unchecked Sendable {
         var formats = 0
         var samples: [CMSampleBuffer] = []

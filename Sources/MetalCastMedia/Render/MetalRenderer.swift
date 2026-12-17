@@ -3,6 +3,31 @@ import Metal
 import MetalKit
 import CoreVideo
 
+/// One outstanding invalidation per view, even when a background frame is
+/// delayed. A final, isolated frame must still be drawn after the delay.
+struct MetalFramePacer {
+    var mode: MetalRenderer.FrameRate = .unlimited {
+        didSet { pending = nil }
+    }
+    private(set) var pending: UInt64?
+    private var sequence: UInt64 = 0
+    private var nextDraw: UInt64 = 0
+
+    mutating func request(now: UInt64) -> (ticket: UInt64, deadline: UInt64)? {
+        guard mode != .suspended, pending == nil else { return nil }
+        sequence &+= 1
+        pending = sequence
+        return (sequence, mode == .background ? max(now, nextDraw) : now)
+    }
+
+    mutating func beginDraw(now: UInt64) -> Bool {
+        pending = nil
+        guard mode != .suspended else { return false }
+        nextDraw = now + 1_000_000_000 / 24
+        return true
+    }
+}
+
 public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     public let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -14,7 +39,8 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     // Atomic latest frame slot for zero-latency drop-frame rendering
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
-    private var needsDisplayPending = false
+    public enum FrameRate: Sendable { case unlimited, background, suspended }
+    private var pacer = MetalFramePacer()
     private var drawFrameCount = 0
     private var lastPresented: ContinuousClock.Instant?
 
@@ -145,14 +171,29 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func enqueueFrame(_ pixelBuffer: CVPixelBuffer) {
         lock.lock()
         latestPixelBuffer = pixelBuffer
-        let shouldSchedule = !needsDisplayPending
-        needsDisplayPending = true
+        scheduleDrawLocked()
         lock.unlock()
+    }
 
-        if shouldSchedule {
-            DispatchQueue.main.async { [weak self] in
-                self?.metalView?.needsDisplay = true
-            }
+    public func setFrameRate(_ rate: FrameRate) {
+        lock.withLock {
+            guard pacer.mode != rate else { return }
+            pacer.mode = rate
+            if latestPixelBuffer != nil { scheduleDrawLocked() }
+        }
+    }
+
+    private func scheduleDrawLocked() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard let request = pacer.request(now: now) else { return }
+        let draw: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, self.lock.withLock({ self.pacer.pending == request.ticket }) else { return }
+            self.metalView?.needsDisplay = true
+        }
+        if request.deadline > now {
+            DispatchQueue.main.asyncAfter(deadline: .init(uptimeNanoseconds: request.deadline), execute: draw)
+        } else {
+            DispatchQueue.main.async(execute: draw)
         }
     }
 
@@ -167,7 +208,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func clear() {
         lock.lock()
         latestPixelBuffer = nil
-        needsDisplayPending = false
+        pacer.mode = .suspended
         lock.unlock()
 
         cacheLock.lock()
@@ -179,8 +220,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
 
     public func draw(in view: MTKView) {
         lock.lock()
-        let pixelBuffer = latestPixelBuffer
-        needsDisplayPending = false
+        let pixelBuffer = pacer.beginDraw(now: DispatchTime.now().uptimeNanoseconds) ? latestPixelBuffer : nil
         lock.unlock()
 
         guard let pixelBuffer,

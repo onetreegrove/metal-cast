@@ -34,6 +34,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     var rendererReady: Bool { renderer != nil }
     var lastPresentation: ContinuousClock.Instant? { renderer?.lastPresentation }
 
+    func setDesktopFrameRate(for visibility: DesktopVisibility) {
+        switch visibility {
+        case .foreground: renderer?.setFrameRate(.unlimited)
+        case .background: renderer?.setFrameRate(.background)
+        case .occluded, .minimized: renderer?.setFrameRate(.suspended)
+        }
+    }
+
     func setAudioUnavailable() {
         isAudioEnabled = false
         toolbarView?.setAudioEnabled(false)
@@ -397,6 +405,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 return event
             }
 
+            self.mirror?.recordDesktopInteraction()
             // Arrow events can include .numericPad and .function even on a laptop keyboard.
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if self.isAppWindow {
@@ -453,7 +462,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "v":
                     guard let video = self.focusedVideo, !video.isReadOnly, window.firstResponder === video else { return event }
-                    video.pasteText(NSPasteboard.general.string(forType: .string))
+                    video.pasteText(NSPasteboard.general.string(forType: .string), fromClipboard: true)
                     return nil
                 case "b":
                     guard !self.isReadOnly else { return event }
@@ -756,10 +765,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     func scheduleDesktopResize() {
         guard desktop != nil, mtkView != nil, !isTornDown, mirror?.isStreaming == true else { return }
         resizeTask?.cancel()
+        // A hidden pane will apply its final geometry once it is visible again.
+        guard mirror?.desktopVisibility.suspended != true else { return }
         resizeTask = Task { @MainActor [weak self] in
             // Coalesce AppKit layout, live resize, full screen and backing scale notifications.
             do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
-            guard let self, let mirror, mirror.isCurrent, mirror.isStreaming,
+            guard let self, let mirror, mirror.isCurrent, mirror.isStreaming, !mirror.desktopVisibility.suspended,
                   let connection = mirror.connection, let size = desktopResolution(), size != lastResize else { return }
             mtkView.endManualInput()
             lastResize = size
@@ -776,7 +787,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidChangeBackingProperties(_ notification: Notification) { desktopCanvas?.resizeStreams() }
-    public func windowDidDeminiaturize(_ notification: Notification) { desktopCanvas?.resizeStreams() }
+    public func windowDidDeminiaturize(_ notification: Notification) {
+        desktopCanvas?.updateVisibility()
+        desktopCanvas?.resizeStreams()
+    }
+
+    public func windowDidChangeOcclusionState(_ notification: Notification) {
+        desktopCanvas?.updateVisibility()
+    }
 
     public func updateResolution(width: Int, height: Int) {
         guard width > 0, height > 0 else { return }
@@ -1034,9 +1052,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         windowControls?.setWindowActive(true)
         desktopLights?.isWindowActive = true
         mirror?.focusChanged(isKey: true)
+        desktopCanvas?.updateVisibility()
+        mirror?.recordDesktopInteraction()
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        desktopCanvas?.updateVisibility()
         windowControls?.setWindowActive(false)
         desktopLights?.isWindowActive = false
         mirror?.focusChanged(isKey: false)
@@ -1048,6 +1069,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidMiniaturize(_ notification: Notification) {
+        desktopCanvas?.updateVisibility()
         mirror?.focusChanged(isKey: false)
         focusedVideo?.endManualInput()
         if mtkView?.gameInputController.isGameModeActive == true {

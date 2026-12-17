@@ -11,6 +11,64 @@ struct RemoteDesktopTests {
     private let second = AndroidApp(packageName: "app.second", name: "Second", isSystem: true)!
     private let work = AndroidApp(packageName: "app.first", name: "Work", isSystem: false, space: .work(user: 10, parent: 0))!
 
+    @Test("Fully covered content pauses, but even narrow gaps remain live")
+    func occlusion() {
+        let video = CGRect(x: 10, y: 10, width: 80, height: 80)
+        let left = CGRect(x: 0, y: 0, width: 50, height: 100)
+        let top = CGRect(x: 40, y: 0, width: 80, height: 50)
+        let bottom = CGRect(x: 50, y: 50, width: 45, height: 45)
+        #expect(!DesktopVisibility.covered(video, by: []))
+        #expect(!DesktopVisibility.covered(video, by: [left, top]))
+        #expect(!DesktopVisibility.covered(video, by: [left, top, bottom.offsetBy(dx: 1, dy: 0)]))
+        #expect(!DesktopVisibility.covered(video, by: [bottom.offsetBy(dx: 0, dy: 1), top, left]))
+        #expect(DesktopVisibility.covered(video, by: [left, top, bottom]))
+        #expect(DesktopVisibility.covered(video, by: [bottom, left, top]))
+        #expect(DesktopVisibility.covered(video, by: [video]))
+    }
+
+    @Test("Short occlusions preserve references and suspended streams only resume at a key frame")
+    func desktopDecode() {
+        let gate = DesktopVideoGate()
+        let start = ContinuousClock.now
+        func permits(_ milliseconds: Int, key: Bool = false, config: Bool = false) -> Bool {
+            gate.accepts(config: config, keyFrame: key, now: start + .milliseconds(milliseconds))
+        }
+        #expect(!gate.setSuspended(true, now: start))
+        #expect(permits(499))
+        #expect(!gate.setSuspended(false, now: start + .milliseconds(500)))
+        #expect(permits(700))
+        #expect(!gate.setSuspended(true, now: start + .seconds(1)))
+        #expect(!gate.setSuspended(true, now: start + .milliseconds(1400)))
+        #expect(permits(1500, config: true))
+        #expect(!permits(1500, key: true))
+        #expect(!permits(1600))
+        #expect(gate.setSuspended(false, now: start + .seconds(2)))
+        #expect(!gate.setSuspended(false, now: start + .seconds(2)))
+        #expect(!permits(2001))
+        #expect(permits(2002, config: true))
+        #expect(!permits(2003))
+        #expect(permits(2004, key: true))
+        #expect(permits(2005))
+        #expect(!gate.setSuspended(true, now: start + .seconds(3)))
+        #expect(!gate.setSuspended(false, now: start + .seconds(5)))
+        // A second suspension can swallow the first wake-up's key frame.
+        #expect(!gate.setSuspended(true, now: start + .seconds(6)))
+        #expect(!permits(6600))
+        #expect(gate.setSuspended(false, now: start + .seconds(7)))
+        #expect(!gate.setSuspended(true, now: start + .seconds(7)))
+        #expect(!permits(7700, key: true))
+        #expect(gate.setSuspended(false, now: start + .seconds(8)))
+        #expect(!permits(8100))
+        #expect(permits(8200, key: true))
+    }
+
+    @Test("Activity polling backs off while idle or hidden")
+    func desktopPolling() {
+        #expect(DesktopVisibility.pollInterval(visible: true, idle: .seconds(5)) == .seconds(1))
+        #expect(DesktopVisibility.pollInterval(visible: true, idle: .seconds(6)) == .seconds(4))
+        #expect(DesktopVisibility.pollInterval(visible: false, idle: .zero) == .seconds(12))
+    }
+
     @Test("Only explicit desktop displays use scrcpy 4.1 flex resize packets")
     func protocolOptions() {
         let desktop = VirtualDisplaySpec(width: 1920, height: 1080, dpi: 240, flexible: true)
@@ -26,6 +84,8 @@ struct RemoteDesktopTests {
         #expect(message.serialize() == Data([21, 0x07, 0x80, 0x04, 0x38]))
         #expect(ControlMessage.resizeDisplay(.init(width: 0, height: 720)).serialize().isEmpty)
         #expect(!AppProjection(app: first).permits(message))
+        #expect(ControlMessage.resetVideo.serialize() == Data([17]))
+        #expect(!AppProjection(app: first).permits(.resetVideo))
     }
 
     @Test("Desktop server is staged once and copied to a private classpath per pane")
@@ -279,6 +339,22 @@ struct RemoteDesktopTests {
             canvas.saveSession()
             let saved = DesktopWorkspace(root: root, owner: manager, user: 0)
             #expect(saved.pendingWindows.map(\.appID) == (manual ? [second.id, first.id] : [first.id, second.id]))
+            let other = manual ? front : back
+            let above = try #require(canvas.pane(for: expected))
+            let below = try #require(canvas.pane(for: other))
+            above.place(below.frame)
+            canvas.updateVisibility()
+            #expect(expected.desktopVisibility == .foreground && other.desktopVisibility == .occluded)
+            above.place(below.frame.offsetBy(dx: 10, dy: 0))
+            canvas.updateVisibility()
+            #expect(other.desktopVisibility == .background)
+            canvas.minimize(other)
+            #expect(other.desktopVisibility == .minimized && expected.desktopVisibility == .foreground)
+            canvas.toggleDesktop()
+            #expect(expected.desktopVisibility == .minimized && root.desktopPollInterval == .seconds(12))
+            canvas.toggleDesktop()
+            #expect(expected.desktopVisibility == .foreground && other.desktopVisibility == .minimized)
+            #expect(root.desktopPollInterval == .seconds(1))
             await manager.stopAllAndAwaitCleanup()
         }
     }

@@ -428,6 +428,7 @@ extension AppProjectionSmokeTests {
             print("[Panes] #\(first) and #\(second), tiled \(a.frame) \(b.frame)")
             try #require(root.openDesktopApp(settings))
             #expect(root.activePane === primary && root.desktopChildren.count == 2 && manager.sessions.count == 1)
+            #expect(child.desktopVisibility == .background && primary.desktopVisibility == .foreground)
             let start = b.frame
             try #require(a.video.frame.height > a.video.frame.width && b.video.frame.width > b.video.frame.height)
             try await waitUntil {
@@ -512,7 +513,24 @@ extension AppProjectionSmokeTests {
             #expect(root.activePane === primary && b.isHidden && !a.isHidden)
             try click("最小化", on: a)
             #expect(root.activePane == nil && root.desktopPanes.count == 2)
+            #expect(root.desktopPollInterval == .seconds(12))
+            #expect(primary.desktopVisibility == .minimized && child.desktopVisibility == .minimized)
+            // Force real video traffic even on a static page. The hidden stream
+            // must drain it, suppress decode, then recover on its original display.
+            try await Task.sleep(for: .milliseconds(1100))
+            let paused = child.frameProgress
+            let transport = try #require(child.connection)
+            transport.sendControlMessage(.resetVideo)
+            try await waitUntil { child.frameProgress.video != paused.video }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(child.frameProgress.decoded == paused.decoded)
+            let wake = ContinuousClock.now
             try #require(root.openDesktopApp(clock))
+            #expect(root.desktopPollInterval == .seconds(1) && child.desktopVisibility == .foreground)
+            try await waitUntil { child.frameProgress.decoded != paused.decoded }
+            #expect(child.displayID == second && child.connection === transport && child.canControl)
+            try await waitUntil { !child.needsDesktopPasteCheck }
+            print("[Panes] video received without decode while minimized, woke #\(second) in \(wake.duration(to: .now)) including foreground check")
             #expect(!b.isHidden && a.isHidden && root.activePane === child && b.frame == start)
             primary.activateDesktopPane()
             #expect(a.frame == tiledPrimary && b.frame == start)

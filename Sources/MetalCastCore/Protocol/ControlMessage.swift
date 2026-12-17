@@ -15,6 +15,7 @@ public enum ControlMessage: Sendable {
     case setScreenPower(on: Bool)
     case rotateDevice
     case startApp(AndroidApp, forceStop: Bool = false)
+    case resetVideo
     case resizeDisplay(Size)
 
     public enum KeyAction: UInt8, Sendable {
@@ -148,6 +149,9 @@ public enum ControlMessage: Sendable {
 
         case .rotateDevice:
             data.append(11) // TYPE_ROTATE_DEVICE
+
+        case .resetVideo:
+            data.append(17) // scrcpy 4.1 TYPE_RESET_VIDEO
 
         case .resizeDisplay(let size):
             guard size.width > 0, size.height > 0 else { return Data() }

@@ -17,6 +17,7 @@ final class DesktopCanvas: NSView {
     // An explicit activation removes the pane from this background group.
     private var restoreOrder: [UUID] = []
     private var hiddenForDesktop: [UUID] = []
+    private var visibilityPending = false
     var showingDesktop: Bool { !hiddenForDesktop.isEmpty }
     private var visible: [DesktopPane] { panes.filter { !$0.isHidden } }
     override var isFlipped: Bool { true }
@@ -180,7 +181,7 @@ final class DesktopCanvas: NSView {
         pane.removeFromSuperview()
         panes.removeAll { $0 === pane }
         guard let root, root.isCurrent else { return }
-        if root.selectedPaneID == session.id { focusNext() }
+        if root.selectedPaneID == session.id { focusNext() } else { updateVisibility() }
     }
 
     private var frontPane: DesktopPane? {
@@ -210,7 +211,7 @@ final class DesktopCanvas: NSView {
             pane.isHidden = true
         }
         session.isPaneMinimized = true
-        if root.selectedPaneID == session.id { focusNext() }
+        if root.selectedPaneID == session.id { focusNext() } else { updateVisibility() }
         root.objectWillChange.send()
     }
 
@@ -274,12 +275,12 @@ final class DesktopCanvas: NSView {
             pane.isHidden = false
             layout(pane)
             pane.video.needsDisplay = true
-            session.mirrorWindowController?.scheduleDesktopResize()
         }
         restoreOrder.removeAll { $0 == session.id }
         if subviews.last !== pane { addSubview(pane, positioned: .above, relativeTo: nil) }
         select(pane)
         refreshTitles()
+        root.recordDesktopInteraction()
     }
 
     private func select(_ pane: DesktopPane) {
@@ -289,7 +290,44 @@ final class DesktopCanvas: NSView {
         if canFocusVideo { window?.makeFirstResponder(pane.video) }
     }
 
+    // Geometry changes arrive in bursts (tiling, live resize and dragging).
+    // Focus and visibility changes are applied synchronously.
+    fileprivate func geometryChanged() {
+        guard root?.desktopHost != nil, !visibilityPending else { return }
+        visibilityPending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.visibilityPending = false
+            self?.updateVisibility()
+        }
+    }
+
+    func updateVisibility() {
+        guard let root, root.desktopHost != nil, root.isCurrent else { return }
+        let host = root.presentWindow ? window : nil
+        let minimized = host?.isMiniaturized == true
+        let hidden = host.map { !$0.occlusionState.contains(.visible) } ?? false
+        let selected = root.activePane
+        var above = [CGRect]()
+        var woke = false
+        for case let pane as DesktopPane in subviews.reversed() {
+            guard let session = pane.session, session.isCurrent else { continue }
+            let state: DesktopVisibility
+            if minimized || pane.isHidden {
+                state = .minimized
+            } else if hidden || DesktopVisibility.covered(pane.convert(pane.video.frame, to: self), by: above) {
+                state = .occluded
+            } else {
+                state = session === selected && host?.isKeyWindow != false ? .foreground : .background
+            }
+            if !pane.isHidden { above.append(pane.frame) }
+            if session.desktopVisibility.suspended && !state.suspended { woke = true }
+            session.setDesktopVisibility(state)
+        }
+        if woke { root.recordDesktopInteraction() }
+    }
+
     func refreshTitles() {
+        updateVisibility()
         for pane in panes { pane.refresh(active: root?.activePane === pane.session) }
         if let root, let controller = root.mirrorWindowController, controller.deviceName != root.title {
             controller.updateDeviceName(root.title)
@@ -327,6 +365,7 @@ final class DesktopCanvas: NSView {
         }
         pane.placement = DesktopWindowPlacement(frame: frame)
         pane.place(frame)
+        root?.recordDesktopInteraction()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -453,6 +492,7 @@ final class DesktopPane: NSView {
     func place(_ rect: CGRect) {
         guard rect.width > 0, rect.height > 0 else { return }
         let resized = frame.size != rect.size
+        if frame != rect { canvas?.geometryChanged() }
         frame = rect
         guard resized else { return }
         let h = DesktopGeometry.title
