@@ -558,38 +558,72 @@ extension AppProjectionSmokeTests {
             window.setContentSize(.init(width: 1100, height: 692))
             window.contentView?.layoutSubtreeIfNeeded()
             #expect(restoredClock.frame == savedClock && restoredSettings.frame == savedSettings)
-            // Recreate the entire host and open in reverse order. These states
-            // belong to the apps, independent of their launch order and focus.
+            // Bring the first launch to the front so neither launch order nor
+            // Dock order is a substitute for capturing the actual view stack.
             canvas.snap(reopened, right: false)
             canvas.zoom(reopenedClock)
+            canvas.activate(reopened)
+            window.center()
+            let desktopFrame = window.frame
             let snapped = restoredSettings.frame, maximized = restoredClock.frame
-            canvas.minimize(reopenedClock)
+            try #require(canvas.subviews.last === restoredSettings && snapped.intersects(maximized))
+            canvas.toggleDesktop() // temporary, unlike explicitly minimizing a window
+            #expect(canvas.showingDesktop && root.activePane == nil)
             root.requestUserStop()
             await root.cleanupTask?.value
             #expect(root.desktopChildren.isEmpty && child.connection == nil && manager.sessions.isEmpty)
-            try #require(manager.startDesktop(on: device, configuration: .init(longEdge: 1600, mode: .windows)))
-            let nextRoot = try #require(manager.desktop(for: device))
-            try await waitUntil { nextRoot.canControl }
-            let nextCanvas = try #require(nextRoot.canvas)
-            let nextWindow = try #require(nextRoot.mirrorWindowController?.window)
-            nextWindow.setContentSize(.init(width: 1100, height: 692))
-            nextWindow.contentView?.layoutSubtreeIfNeeded()
-            try #require(nextRoot.openDesktopApp(clock))
-            let nextClock = try #require(nextRoot.desktopChildren.first)
-            try await waitUntil { nextClock.canControl }
+
+            func resumeDesktop() async throws -> (MirrorSession, DesktopCanvas, DesktopWorkspace) {
+                try #require(manager.startDesktop(on: device, configuration: .init(longEdge: 1600, mode: .windows)))
+                let host = try #require(manager.desktop(for: device))
+                try await waitUntil { host.canControl }
+                let controller = try #require(host.mirrorWindowController)
+                let window = try #require(controller.window)
+                window.contentView?.layoutSubtreeIfNeeded()
+                #expect(window.frame == desktopFrame)
+                return (host, try #require(host.canvas), try #require(controller.desktopWorkspace))
+            }
+            // Interrupt the first restoration while it is opening its front window.
+            let (interrupted, _, _) = try await resumeDesktop()
+            try await waitUntil { !interrupted.desktopPanes.isEmpty }
+            interrupted.requestUserStop()
+            await interrupted.cleanupTask?.value
+            #expect(manager.sessions.isEmpty)
+            let (nextRoot, nextCanvas, nextWorkspace) = try await resumeDesktop()
+            try await waitUntil { nextRoot.desktopPanes.count == 2 && nextRoot.desktopPanes.allSatisfy { $0.canControl } }
+            let nextClock = try #require(nextWorkspace.pane(for: clock))
+            let nextSettings = try #require(nextWorkspace.pane(for: settings))
             let zoomed = try #require(nextCanvas.pane(for: nextClock))
+            let front = try #require(nextCanvas.pane(for: nextSettings))
             #expect(nextClock.isPaneMaximized && !nextClock.isPaneMinimized && !zoomed.isHidden)
-            #expect(zoomed.frame == maximized)
-            try #require(nextRoot.openDesktopApp(settings))
-            let nextSettings = try #require(nextRoot.desktopChildren.last)
-            try await waitUntil { nextSettings.canControl }
-            #expect(nextCanvas.pane(for: nextSettings)?.frame == snapped && zoomed.frame == maximized)
+            #expect(front.frame == snapped && zoomed.frame == maximized)
+            #expect(nextCanvas.subviews.compactMap { $0 as? DesktopPane } == [zoomed, front])
+            #expect(nextRoot.activePane === nextSettings && nextCanvas.window?.firstResponder === front.video)
             nextCanvas.zoom(nextClock)
             #expect(zoomed.frame == savedClock)
-            print("[Desktop] restored snap, zoom and normal frame after restarting the desktop")
+            print("[Desktop] restored both apps automatically with matching frames, stacking and focus")
+            nextCanvas.minimize(nextClock)
+            nextSettings.requestUserStop()
+            // Exit while the closed app is still being cleaned up.
             nextRoot.requestUserStop()
             await nextRoot.cleanupTask?.value
             #expect(manager.sessions.isEmpty)
+            let (lastRoot, lastCanvas, lastWorkspace) = try await resumeDesktop()
+            try await waitUntil { !lastWorkspace.isRestoring && lastWorkspace.pane(for: clock)?.canControl == true }
+            let minimized = try #require(lastWorkspace.pane(for: clock))
+            let hidden = try #require(lastCanvas.pane(for: minimized))
+            #expect(lastRoot.desktopPanes.count == 1 && lastRoot.activePane == nil)
+            #expect(minimized.isPaneMinimized && hidden.isHidden && lastWorkspace.pane(for: settings) == nil)
+            try #require(lastRoot.openDesktopApp(clock))
+            #expect(lastRoot.activePane === minimized && !hidden.isHidden && hidden.frame == savedClock)
+            print("[Desktop] restored only the minimized Clock and reused its display on activation")
+            minimized.requestUserStop()
+            await minimized.cleanupTask?.value
+            lastRoot.requestUserStop()
+            await lastRoot.cleanupTask?.value
+            #expect(manager.sessions.isEmpty)
+            let cleared = DesktopWorkspace(root: lastRoot, owner: manager, user: lastWorkspace.user)
+            #expect(cleared.pendingWindows.isEmpty && cleared.pinned == [clock.id])
             var after = try await displays(device)
             let limit = ContinuousClock.now + .seconds(6)
             while !after.used.isDisjoint(with: packages) && ContinuousClock.now < limit {

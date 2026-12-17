@@ -100,7 +100,6 @@ struct DesktopDock: View {
             .padding(.bottom, 10)
         }
         .environment(\.colorScheme, .dark)
-        .task { await workspace.loadPins() }
         .task(id: workspace.phoneBadges) { await workspace.watchBadges() }
     }
 

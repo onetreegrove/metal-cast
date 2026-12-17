@@ -73,6 +73,8 @@ struct DesktopOverlay: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Divider()
                 option("桌面置顶", "pin.fill", Binding(get: { root.isAlwaysOnTopActive }, set: { _ in root.toggleLiveAlwaysOnTop() }))
+                option("恢复上次桌面会话", "arrow.counterclockwise", $workspace.reopenWindows)
+                    .help("下次进入桌面时重新打开未关闭的应用，并恢复窗口位置、大小和层级。")
                 option("显示桌面图标", "square.grid.2x2.fill", $workspace.showIcons)
                 option("程序坞悬停放大", "plus.magnifyingglass", $workspace.magnify)
                 option("勿扰模式", "moon.fill", $workspace.quiet)

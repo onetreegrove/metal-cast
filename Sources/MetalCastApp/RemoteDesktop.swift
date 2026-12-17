@@ -104,7 +104,7 @@ extension MirrorSession {
         }
     }
 
-    func openDesktopPane(_ app: AndroidApp) -> Bool {
+    func openDesktopPane(_ app: AndroidApp, restoring window: DesktopSessionWindow?) -> Bool {
         guard let desktopHost, let owner = desktopOwner, let canvas else { return false }
         if let existing = desktopPanes.first(where: {
             $0.projection?.app.id == app.id || $0.desktopActivities?.packages.contains(app.packageName) == true
@@ -118,6 +118,7 @@ extension MirrorSession {
             return true
         }
         if let closing = desktopChildren.first(where: { $0.projection?.app.id == app.id }) {
+            guard window == nil else { return false }
             closing.reopenWhenClosed = app
             return true
         }
@@ -128,7 +129,7 @@ extension MirrorSession {
                                  projection: target, initiallyMuted: true, owner: owner)
         pane.desktopParent = self
         desktopChildren.append(pane)
-        canvas.prepare(pane)
+        canvas.prepare(pane, restoring: window)
         pane.start { await $0.launch(presentWindow: false, powerOn: false) }
         return true
     }

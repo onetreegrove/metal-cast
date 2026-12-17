@@ -13,6 +13,7 @@ final class DesktopCanvas: NSView {
     private var panes: [DesktopPane] = []
     private weak var workspace: DesktopWorkspace?
     private var nextActivation: UUID?
+    private weak var restoringPane: MirrorSession?
     private var hiddenForDesktop: [UUID] = []
     var showingDesktop: Bool { !hiddenForDesktop.isEmpty }
     private var visible: [DesktopPane] { panes.filter { !$0.isHidden } }
@@ -36,8 +37,30 @@ final class DesktopCanvas: NSView {
     }
     required init?(coder: NSCoder) { nil }
 
-    func prepare(_ session: MirrorSession) {
-        root?.mirrorWindowController?.desktopWorkspace?.dismiss()
+    func saveSession() {
+        guard let workspace, let root, root.desktopHost != nil else { return }
+        // NSView stores subviews from back to front. The launch list does not
+        // change when a user brings a window to the front.
+        var ordered = subviews.reversed().compactMap { ($0 as? DesktopPane)?.session }
+        if let restoringPane, pane(for: restoringPane) == nil { ordered.append(restoringPane) }
+        let windows = ordered.compactMap { session -> DesktopSessionWindow? in
+            guard session.isStreaming || (session === restoringPane && session.phase == .starting),
+                  let app = session.projection?.app, app.space == .personal(workspace.user) else { return nil }
+            if let pane = pane(for: session), session.isStreaming { remember(pane) }
+            let minimized = session.isPaneMinimized && !hiddenForDesktop.contains(session.id)
+            return DesktopSessionWindow(appID: app.id, minimized: minimized)
+        }
+        workspace.saveSession(windows)
+    }
+
+    func prepare(_ session: MirrorSession, restoring window: DesktopSessionWindow?) {
+        if let window {
+            restoringPane = session
+            session.isPaneMinimized = window.minimized
+            return
+        }
+        if let app = session.projection?.app { workspace?.cancelPendingOpen(app) }
+        workspace?.dismiss()
         hiddenForDesktop.removeAll()
         nextActivation = session.id
         root?.desktopNotice = nil
@@ -49,11 +72,22 @@ final class DesktopCanvas: NSView {
         guard session.isCurrent, session.desktopRoot === root else { return }
         let pane = DesktopPane(session: session, video: video)
         panes.append(pane)
-        addSubview(pane)
+        let restoring = restoringPane === session
+        if restoring, let back = subviews.first(where: { $0 is DesktopPane }) {
+            // Later restores go behind both earlier restores and manual launches.
+            addSubview(pane, positioned: .below, relativeTo: back)
+        } else {
+            addSubview(pane)
+        }
         if session.usesPanes {
+            if restoring && showingDesktop && !session.isPaneMinimized && nextActivation != session.id {
+                hiddenForDesktop.insert(session.id, at: 0)
+                session.isPaneMinimized = true
+            }
             pane.isHidden = session.isPaneMinimized
             restorePlacement(for: pane)
-            if !pane.isHidden && nextActivation == session.id { activate(session) }
+            let needsFocus = restoring && root?.activePane == nil && nextActivation == nil
+            if !pane.isHidden && (nextActivation == session.id || needsFocus) { activate(session) }
         } else { relayout() }
         refreshTitles()
     }

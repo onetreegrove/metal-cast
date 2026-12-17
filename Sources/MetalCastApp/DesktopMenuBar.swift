@@ -35,7 +35,12 @@ struct DesktopMenuBar: View {
                 }.fixedSize()
                 windowMenu.fixedSize()
                 DesktopDragRegion().frame(minWidth: 28, maxWidth: .infinity, maxHeight: .infinity)
-                if area.size.width >= 720 {
+                if workspace.isRestoring {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        if area.size.width >= 720 { Text("正在恢复窗口…").font(.caption) }
+                    }.help("正在恢复上次桌面会话")
+                } else if area.size.width >= 720 {
                     Button { workspace.toggle(.controls) } label: {
                         Label(root.device.mirrorTitle, systemImage: root.device.isWifi ? "wifi" : "cable.connector")
                             .lineLimit(1).truncationMode(.middle).font(.system(size: 12, weight: .medium))

@@ -18,7 +18,18 @@ enum DesktopBackdrop: String, CaseIterable {
     case coast = "晴湾", dusk = "暮色", night = "深海"
 }
 
-/// Only preferences belong on disk. Each desktop gets its own transient event history.
+/// Front to back. Geometry lives in the existing per-app, per-orientation preferences.
+struct DesktopSessionWindow: Codable, Equatable {
+    let appID: String
+    let minimized: Bool
+}
+
+private struct DesktopSessionSnapshot: Codable {
+    let frame: CGRect?
+    let windows: [DesktopSessionWindow]
+}
+
+/// Each desktop gets its own transient event history.
 @MainActor
 final class DesktopWorkspace: ObservableObject {
     struct Event: Identifiable {
@@ -51,6 +62,18 @@ final class DesktopWorkspace: ObservableObject {
     @Published var quiet: Bool {
         didSet { defaults.set(quiet, forKey: prefix + "quiet") }
     }
+    @Published var reopenWindows: Bool {
+        didSet {
+            defaults.set(reopenWindows, forKey: prefix + "reopenWindows")
+            if !reopenWindows {
+                pendingWindows.removeAll()
+                defaults.removeObject(forKey: prefix + "session")
+            }
+        }
+    }
+    @Published private(set) var isRestoring = false
+    private(set) var pendingWindows: [DesktopSessionWindow] = []
+    private var savedDesktopFrame: CGRect?
     @Published private(set) var events: [Event] = []
     @Published private(set) var badges: [String: Int] = [:]
     @Published var phoneBadges = false {
@@ -75,6 +98,13 @@ final class DesktopWorkspace: ObservableObject {
         magnify = defaults.object(forKey: prefix + "magnify") as? Bool ?? true
         showIcons = defaults.object(forKey: prefix + "icons") as? Bool ?? true
         quiet = defaults.bool(forKey: prefix + "quiet")
+        reopenWindows = defaults.object(forKey: prefix + "reopenWindows") as? Bool ?? true
+        if reopenWindows, let data = defaults.data(forKey: prefix + "session"),
+           let session = try? JSONDecoder().decode(DesktopSessionSnapshot.self, from: data) {
+            var seen = Set<String>()
+            pendingWindows = session.windows.filter { seen.insert($0.appID).inserted }
+            savedDesktopFrame = session.frame
+        }
         // Both the active pane and the shared catalog can change outside the desktop.
         root.objectWillChange.merge(with: owner.objectWillChange)
             .sink { [weak self] in self?.objectWillChange.send() }.store(in: &observers)
@@ -209,13 +239,70 @@ final class DesktopWorkspace: ObservableObject {
         }
     }
 
-    func loadPins() async {
-        guard !pinned.isEmpty, apps.isEmpty, root.isCurrent else { return }
+    /// A manual launch supersedes a queued restore, even if the user closes
+    /// that window again before the rest of the desktop has finished loading.
+    func cancelPendingOpen(_ app: AndroidApp) {
+        pendingWindows.removeAll { $0.appID == app.id }
+    }
+
+    /// Fit the host before creating any panes so even the first encoder
+    /// receives the intended resolution. A previously attached screen may be gone.
+    func restoreDesktopFrame(in window: NSWindow) {
+        guard !pendingWindows.isEmpty, var frame = savedDesktopFrame,
+              frame.width >= window.minSize.width, frame.height >= window.minSize.height else { return }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        let screen = NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main
+        if let area = screen?.visibleFrame {
+            frame.size.width = min(area.width, frame.width)
+            frame.size.height = min(area.height, frame.height)
+            frame.origin.x = max(area.minX, min(frame.minX, area.maxX - frame.width))
+            frame.origin.y = max(area.minY, min(frame.minY, area.maxY - frame.height))
+        }
+        window.setFrame(frame, display: false)
+    }
+
+    func saveSession(_ windows: [DesktopSessionWindow]) {
+        guard reopenWindows else { return }
+        // If the host closes during catalog lookup or startup, keep the tail.
+        let session = DesktopSessionSnapshot(frame: controller?.window?.frame, windows: windows + pendingWindows)
+        let key = prefix + "session"
+        if session.windows.isEmpty { defaults.removeObject(forKey: key) }
+        else if let data = try? JSONEncoder().encode(session) { defaults.set(data, forKey: key) }
+    }
+
+    /// Refresh once for the Dock and the saved session. Start the front window
+    /// first and wait for its encoder before requesting the next virtual display.
+    func resumeSession() async {
+        let restoring = !pendingWindows.isEmpty
+        guard root.isCurrent, restoring || (!pinned.isEmpty && apps.isEmpty) else { return }
+        if restoring { isRestoring = true }
+        defer { if restoring { isRestoring = false } }
         do {
-            _ = try await owner.catalog(for: root.device, refresh: false)
+            let catalog = try await owner.catalog(for: root.device, refresh: restoring)
+            guard root.isCurrent, !Task.isCancelled, catalog.user == user, restoring else { return }
         } catch {
             guard !Task.isCancelled, root.isCurrent else { return }
-            record("未能载入程序坞", error.localizedDescription, symbol: "exclamationmark.triangle")
+            record(restoring ? "未能恢复桌面" : "未能载入程序坞", error.localizedDescription, symbol: "exclamationmark.triangle")
+            return
+        }
+        var unavailable = 0
+        while !pendingWindows.isEmpty, root.canControl, !Task.isCancelled {
+            let window = pendingWindows.removeFirst()
+            guard let app = apps.first(where: { $0.id == window.appID }) else {
+                unavailable += 1
+                continue
+            }
+            guard !root.desktopPackages.contains(app.packageName) else { continue }
+            guard root.openDesktopApp(app, restoring: window), let pane = pane(for: app) else {
+                unavailable += 1
+                continue
+            }
+            for await phase in pane.$phase.values {
+                if phase != .starting { break }
+            }
+        }
+        if unavailable > 0, root.isCurrent, !Task.isCancelled {
+            record("已跳过 \(unavailable) 个窗口", "应用已移除或当前无法启动。", symbol: "exclamationmark.triangle")
         }
     }
 

@@ -165,7 +165,7 @@ struct DesktopAppPicker: View {
 private extension DesktopConfiguration.Mode {
     var hint: String {
         switch self {
-        case .windows: return "每个应用使用独立虚拟屏。拖动标题栏移动窗口，拖动右下角缩放。"
+        case .windows: return "每个应用使用独立虚拟屏。默认恢复上次未关闭的窗口，可在桌面控制中心关闭。"
         case .shared: return "所有应用共用一块虚拟屏，按 ⌘K 切换前台应用。"
         case .native: return "在同一虚拟屏请求 Android 自由窗口。系统不支持时应用可能全屏显示。"
         }

@@ -296,10 +296,10 @@ final class MirrorSession: ObservableObject, Identifiable {
     func stopAutoClick() { mirrorWindowController?.stopAutoClick() }
 
     @discardableResult
-    func openDesktopApp(_ app: AndroidApp) -> Bool {
+    func openDesktopApp(_ app: AndroidApp, restoring window: DesktopSessionWindow? = nil) -> Bool {
         guard isDesktop, desktopParent == nil, canControl, let owner, owner.canChooseApp(on: device),
               let user = desktopUser, owner.cachedCatalog(for: device)?.desktopApps(user: user).contains(app) == true else { return false }
-        if desktopHost != nil { return openDesktopPane(app) }
+        if desktopHost != nil { return openDesktopPane(app, restoring: window) }
         guard let displayID, displayID > 0 else { return false }
         launchInstance(app, display: displayID, restart: false)
         return true
@@ -729,6 +729,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             statusMessage = "桌面已就绪"
             phase = .streaming
             if presentWindow { focus() }
+            await controller.desktopWorkspace?.resumeSession()
         } catch {
             if isCurrent { stop(failure: error.localizedDescription) }
         }
@@ -1224,6 +1225,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                                                     installation: installationAtLaunch)
             }
         }
+        // Capture stacking before stopping children detaches their views.
+        if desktopHost != nil { canvas?.saveSession() }
         phase = .stopping
         let panes = desktopChildren
         for pane in panes { pane.stop() }

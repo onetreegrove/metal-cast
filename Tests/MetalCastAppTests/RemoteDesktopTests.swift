@@ -157,6 +157,49 @@ struct RemoteDesktopTests {
         await nextManager.stopAllAndAwaitCleanup()
     }
 
+    @Test("Desktop sessions keep stacking across interruptions and isolate accounts, devices and opt-out")
+    func savedDesktopSession() async throws {
+        let suite = "MetalCast.DesktopSession.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let peer = ADBDevice(serial: "other", state: .device, transportId: "55")
+        let manager = SessionManager(defaults: defaults) { _ in }
+        manager.applyDeviceList([phone, peer], generation: 1)
+        try #require(manager.startDesktop(on: phone) && manager.startDesktop(on: peer))
+        let root = try #require(manager.desktop(for: phone))
+        let other = try #require(manager.desktop(for: peer))
+        func reload() -> DesktopWorkspace { DesktopWorkspace(root: root, owner: manager, user: 0) }
+        let front = DesktopSessionWindow(appID: second.id, minimized: false)
+        let back = DesktopSessionWindow(appID: first.id, minimized: true)
+        let original = reload()
+        #expect(original.reopenWindows && original.pendingWindows.isEmpty)
+        original.saveSession([front, back, front])
+        let restored = reload()
+        #expect(restored.pendingWindows == [front, back])
+        #expect(DesktopWorkspace(root: root, owner: manager, user: 7).pendingWindows.isEmpty)
+        #expect(DesktopWorkspace(root: other, owner: manager, user: 0).pendingWindows.isEmpty)
+        // Closing while loading must preserve the queue. A manual open/close
+        // must remove that app from the queue even before its turn.
+        restored.saveSession([])
+        #expect(reload().pendingWindows == [front, back])
+        restored.cancelPendingOpen(second)
+        restored.saveSession([])
+        #expect(reload().pendingWindows == [back])
+        restored.cancelPendingOpen(first)
+        restored.saveSession([])
+        #expect(reload().pendingWindows.isEmpty)
+        restored.saveSession([front, back])
+        let disabled = reload()
+        disabled.reopenWindows = false
+        disabled.saveSession([back])
+        #expect(disabled.pendingWindows.isEmpty && !reload().reopenWindows)
+        #expect(reload().pendingWindows.isEmpty)
+        #expect(DesktopWorkspace(root: other, owner: manager, user: 0).reopenWindows)
+        disabled.reopenWindows = true
+        #expect(reload().pendingWindows.isEmpty)
+        await manager.stopAllAndAwaitCleanup()
+    }
+
     @Test("Clamping, maximize and snap leave the user's preferred window frame intact")
     func preferredWindowFrame() {
         let large = CGRect(x: 6, y: 6, width: 1130, height: 680)
@@ -577,6 +620,15 @@ extension RemoteDesktopTests {
             workspace.dismiss()
         }
         #expect(root.isCurrent && root.desktopPanes.isEmpty && root.displayID == nil)
+        // A removed package and a different user's copy of an installed package
+        // must never make it to the launch path.
+        workspace.saveSession([.init(appID: "u7:app.removed", minimized: false),
+                               .init(appID: first.id, minimized: false)])
+        let stale = DesktopWorkspace(root: root, owner: manager, user: 7)
+        await stale.resumeSession()
+        #expect(!stale.isRestoring && stale.pendingWindows.isEmpty)
+        #expect(stale.events.first?.title == "已跳过 2 个窗口")
+        #expect(root.desktopPanes.isEmpty && root.canControl)
         manager.applyDeviceList([], generation: 2)
         await root.cleanupTask?.value
         #expect(manager.sessions.isEmpty && root.mirrorWindowController == nil)

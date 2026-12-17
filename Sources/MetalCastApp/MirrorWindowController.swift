@@ -568,6 +568,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             if desktop.mode == .windows, let user = session.desktopUser, let window {
                 let workspace = DesktopWorkspace(root: session, owner: owner, user: user)
                 desktopWorkspace = workspace
+                workspace.restoreDesktopFrame(in: window)
                 installDesktopMenu(workspace, in: window)
                 bar = NSHostingView(rootView: DesktopDock(workspace: workspace))
             } else {
@@ -1021,6 +1022,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowWillClose(_ notification: Notification) {
+        // A direct AppKit close can tear down the canvas before the session stops.
+        desktopCanvas?.saveSession()
         saveWindowGeometry()
         let closeHandler = onClose
         teardown()
