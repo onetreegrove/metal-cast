@@ -785,7 +785,7 @@ private final class DragDotsView: NSView {
     }
 }
 
-private final class TrafficLightGroupView: NSStackView {
+final class TrafficLightGroupView: NSStackView {
     let closeButton: TrafficLightButton
     let minimizeButton: TrafficLightButton
     let fullScreenButton: TrafficLightButton
@@ -819,33 +819,9 @@ private final class TrafficLightGroupView: NSStackView {
     private var trackingArea: NSTrackingArea?
 
     init(window: NSWindow) {
-        closeButton = TrafficLightButton(
-            fillColor: NSColor(srgbRed: 255.0 / 255.0, green: 95.0 / 255.0, blue: 87.0 / 255.0, alpha: 1),
-            borderColor: NSColor(srgbRed: 224.0 / 255.0, green: 68.0 / 255.0, blue: 62.0 / 255.0, alpha: 0.72),
-            glyphTint: NSColor(srgbRed: 77.0 / 255.0, green: 0, blue: 0, alpha: 0.85),
-            symbolName: "xmark",
-            accessibilityLabel: "关闭投屏窗口",
-            target: window,
-            action: #selector(NSWindow.performClose(_:))
-        )
-        minimizeButton = TrafficLightButton(
-            fillColor: NSColor(srgbRed: 254.0 / 255.0, green: 188.0 / 255.0, blue: 46.0 / 255.0, alpha: 1),
-            borderColor: NSColor(srgbRed: 216.0 / 255.0, green: 152.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.72),
-            glyphTint: NSColor(srgbRed: 110.0 / 255.0, green: 62.0 / 255.0, blue: 0, alpha: 0.85),
-            symbolName: "minus",
-            accessibilityLabel: "最小化",
-            target: window,
-            action: #selector(NSWindow.miniaturize(_:))
-        )
-        fullScreenButton = TrafficLightButton(
-            fillColor: NSColor(srgbRed: 40.0 / 255.0, green: 200.0 / 255.0, blue: 64.0 / 255.0, alpha: 1),
-            borderColor: NSColor(srgbRed: 26.0 / 255.0, green: 168.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.72),
-            glyphTint: NSColor(srgbRed: 0, green: 72.0 / 255.0, blue: 12.0 / 255.0, alpha: 0.85),
-            symbolName: "arrow.up.left.and.arrow.down.right",
-            accessibilityLabel: "切换全屏",
-            target: window,
-            action: #selector(NSWindow.toggleFullScreen(_:))
-        )
+        closeButton = .close(target: window, action: #selector(NSWindow.performClose(_:)))
+        minimizeButton = .minimize(target: window, action: #selector(NSWindow.miniaturize(_:)))
+        fullScreenButton = .fullScreen(target: window, action: #selector(NSWindow.toggleFullScreen(_:)))
 
         super.init(frame: .zero)
 
@@ -903,7 +879,43 @@ private final class TrafficLightGroupView: NSStackView {
     }
 }
 
-private final class TrafficLightButton: NSButton {
+final class TrafficLightButton: NSButton {
+    static func close(target: AnyObject, action: Selector) -> TrafficLightButton {
+        TrafficLightButton(
+            fillColor: NSColor(srgbRed: 255.0 / 255.0, green: 95.0 / 255.0, blue: 87.0 / 255.0, alpha: 1),
+            borderColor: NSColor(srgbRed: 224.0 / 255.0, green: 68.0 / 255.0, blue: 62.0 / 255.0, alpha: 0.72),
+            glyphTint: NSColor(srgbRed: 77.0 / 255.0, green: 0, blue: 0, alpha: 0.85),
+            symbolName: "xmark",
+            accessibilityLabel: "关闭投屏窗口",
+            target: target,
+            action: action
+        )
+    }
+
+    static func minimize(target: AnyObject, action: Selector) -> TrafficLightButton {
+        TrafficLightButton(
+            fillColor: NSColor(srgbRed: 254.0 / 255.0, green: 188.0 / 255.0, blue: 46.0 / 255.0, alpha: 1),
+            borderColor: NSColor(srgbRed: 216.0 / 255.0, green: 152.0 / 255.0, blue: 24.0 / 255.0, alpha: 0.72),
+            glyphTint: NSColor(srgbRed: 110.0 / 255.0, green: 62.0 / 255.0, blue: 0, alpha: 0.85),
+            symbolName: "minus",
+            accessibilityLabel: "最小化",
+            target: target,
+            action: action
+        )
+    }
+
+    static func fullScreen(target: AnyObject, action: Selector) -> TrafficLightButton {
+        TrafficLightButton(
+            fillColor: NSColor(srgbRed: 40.0 / 255.0, green: 200.0 / 255.0, blue: 64.0 / 255.0, alpha: 1),
+            borderColor: NSColor(srgbRed: 26.0 / 255.0, green: 168.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.72),
+            glyphTint: NSColor(srgbRed: 0, green: 72.0 / 255.0, blue: 12.0 / 255.0, alpha: 0.85),
+            symbolName: "arrow.up.left.and.arrow.down.right",
+            accessibilityLabel: "切换全屏",
+            target: target,
+            action: action
+        )
+    }
+
     private let activeFillColor: NSColor
     private let activeBorderColor: NSColor
     private let glyphTint: NSColor

@@ -16,7 +16,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var lastResize: DisplaySize?
     private var desktopSheet: NSWindow?
     private(set) var desktopCanvas: DesktopCanvas?
-    private var desktopBar: NSView?
+    private(set) var desktopWorkspace: DesktopWorkspace?
+    private var desktopLayers: [NSView] = []
+    private var desktopLights: TrafficLightGroupView?
+    private var desktopPanel: NSView?
     private var focusedVideo: MirrorMTKView? { mirror?.activePane?.mirrorWindowController?.mtkView ?? mtkView }
 
     func applyAppInput(_ allowed: Bool) {
@@ -280,6 +283,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             setupDock(projection)
         }
 
+        // The freeform menu bar owns the host window controls.
+        if desktop?.mode == .windows { return }
         windowControls = MirrorWindowControls(window: window, title: deviceName, deviceKey: geometryKey) { [weak self] in
             guard let game = self?.mtkView?.gameInputController else { return false }
             return game.isGameModeActive && !game.isCursorTemporarilyReleased
@@ -399,6 +404,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 if flags == .command, key == "k", self.desktop != nil {
                     if !event.isARepeat { self.showDesktopApps() }
                     return nil
+                }
+                if let workspace = self.desktopWorkspace {
+                    if workspace.panel != nil {
+                        if event.keyCode == 53 || (flags == .command && key == "w") {
+                            if !event.isARepeat { workspace.dismiss() }
+                            return nil
+                        }
+                        // In particular, keep launcher typing and paste out of Android.
+                        return event
+                    }
+                    if flags == .command && key == "`" {
+                        self.desktopCanvas?.cycle()
+                        return nil
+                    }
+                    if flags == [.command, .shift], key == "d" {
+                        if !event.isARepeat { self.desktopCanvas?.toggleDesktop() }
+                        return nil
+                    }
                 }
                 if flags == .command, self.mirror?.desktopHost != nil, key == "m" || key == "w" {
                     guard !event.isARepeat, let pane = self.mirror?.activePane else { return nil }
@@ -529,8 +552,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         deviceName = name
         if let parent = mirror?.desktopParent { parent.canvas?.refreshTitles(); return }
         window?.title = "\(name) - MetalCast"
-        windowControls.updateTitle(name)
-        windowControls.toolTip = "\(name) · \(serial)"
+        windowControls?.updateTitle(name)
+        windowControls?.toolTip = "\(name) · \(serial)"
     }
 
     func bind(to session: MirrorSession) {
@@ -541,29 +564,38 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             return
         }
         if let desktop, let owner = session.desktopOwner {
-            let canvas = DesktopCanvas(root: session)
+            let bar: NSView
+            if desktop.mode == .windows, let user = session.desktopUser, let window {
+                let workspace = DesktopWorkspace(root: session, owner: owner, user: user)
+                desktopWorkspace = workspace
+                installDesktopMenu(workspace, in: window)
+                bar = NSHostingView(rootView: DesktopDock(workspace: workspace))
+            } else {
+                bar = NSHostingView(rootView: DesktopTaskbar(root: session, owner: owner))
+            }
+            let canvas = DesktopCanvas(root: session, workspace: desktopWorkspace)
             desktopCanvas = canvas
-            let bar = NSHostingView(rootView: DesktopTaskbar(root: session, owner: owner))
-            desktopBar = bar
+            desktopLayers.append(bar)
             for view in [canvas as NSView, bar] {
                 view.translatesAutoresizingMaskIntoConstraints = false
-                containerView.addSubview(view, positioned: .below, relativeTo: windowControls)
+                if let windowControls { containerView.addSubview(view, positioned: .below, relativeTo: windowControls) }
+                else { containerView.addSubview(view) }
             }
             NSLayoutConstraint.activate([
-                canvas.topAnchor.constraint(equalTo: containerView.topAnchor, constant: desktop.mode == .windows ? 42 : 0),
+                canvas.topAnchor.constraint(equalTo: containerView.topAnchor, constant: desktop.mode == .windows ? DesktopCanvas.menuHeight : 0),
                 canvas.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
                 canvas.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
                 canvas.bottomAnchor.constraint(equalTo: bar.topAnchor),
                 bar.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
                 bar.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
                 bar.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-                bar.heightAnchor.constraint(equalToConstant: DesktopCanvas.barHeight)
+                bar.heightAnchor.constraint(equalToConstant: desktop.mode == .windows ? DesktopCanvas.dockHeight : DesktopCanvas.barHeight)
             ])
             containerView.layoutSubtreeIfNeeded()
             if let mtkView { canvas.attach(session, video: mtkView) }
         }
         toolbarView?.setAudioMuted(session.initiallyMuted)
-        windowControls.toolTip = "\(deviceName) · \(serial)"
+        windowControls?.toolTip = "\(deviceName) · \(serial)"
     }
 
     func avoidOverlap(with frames: [CGRect]) {
@@ -641,7 +673,56 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         window.level = enabled ? .floating : .normal
     }
 
+    private func installDesktopMenu(_ workspace: DesktopWorkspace, in window: NSWindow) {
+        let background = NSHostingView(rootView: DesktopWallpaper(workspace: workspace))
+        let menu = NSHostingView(rootView: DesktopMenuBar(workspace: workspace))
+        let lights = TrafficLightGroupView(window: window)
+        lights.closeButton.setSymbol("xmark", label: "关闭远程桌面")
+        lights.isWindowActive = window.isKeyWindow
+        desktopLights = lights
+        desktopLayers = [background, menu, lights]
+        for view in desktopLayers {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            containerView.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            background.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+            background.topAnchor.constraint(equalTo: containerView.topAnchor),
+            background.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+            menu.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+            menu.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+            menu.topAnchor.constraint(equalTo: containerView.topAnchor),
+            menu.heightAnchor.constraint(equalToConstant: DesktopCanvas.menuHeight),
+            lights.leadingAnchor.constraint(equalTo: menu.leadingAnchor, constant: 13),
+            lights.centerYAnchor.constraint(equalTo: menu.centerYAnchor)
+        ])
+    }
+
+    func displayPanel(_ panel: DesktopPanel?, workspace: DesktopWorkspace) {
+        guard !isTornDown, let canvas = desktopCanvas, desktopWorkspace === workspace else { return }
+        desktopPanel?.removeFromSuperview()
+        desktopPanel = nil
+        guard let panel else {
+            window?.makeFirstResponder(focusedVideo)
+            return
+        }
+        focusedVideo?.endManualInput()
+        window?.makeFirstResponder(nil)
+        let overlay = NSHostingView(rootView: DesktopOverlay(workspace: workspace, panel: panel))
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        desktopPanel = overlay
+        containerView.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: canvas.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: canvas.bottomAnchor)
+        ])
+    }
+
     func showDesktopApps() {
+        if let desktopWorkspace { desktopWorkspace.toggle(.launcher); return }
         guard let mirror, mirror.isDesktop, mirror.isCurrent, mirror.isStreaming,
               let window, window.attachedSheet == nil, let model = mirror.desktopModel else { return }
         focusedVideo?.endManualInput()
@@ -890,8 +971,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         isTornDown = true
         resizeTask?.cancel()
         if let desktopSheet { window?.endSheet(desktopSheet) }
-        desktopBar?.removeFromSuperview()
-        desktopBar = nil
+        desktopPanel?.removeFromSuperview()
+        desktopPanel = nil
+        desktopLayers.forEach { $0.removeFromSuperview() }
+        desktopLayers.removeAll()
+        desktopLights = nil
+        desktopWorkspace = nil
         desktopCanvas?.removeFromSuperview()
         desktopCanvas = nil
         endAutoClickSession(); autoPanel?.close(); autoPanel = nil
@@ -935,11 +1020,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func windowDidBecomeKey(_ notification: Notification) {
         windowControls?.setWindowActive(true)
+        desktopLights?.isWindowActive = true
         mirror?.focusChanged(isKey: true)
     }
 
     public func windowDidResignKey(_ notification: Notification) {
         windowControls?.setWindowActive(false)
+        desktopLights?.isWindowActive = false
         mirror?.focusChanged(isKey: false)
         focusedVideo?.endManualInput()
         if mtkView?.gameInputController.isGameModeActive == true {
@@ -960,6 +1047,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func windowWillEnterFullScreen(_ notification: Notification) {
         window?.level = .normal
         containerView?.layer?.cornerRadius = 0
+        desktopLights?.isFullScreen = true
         windowControls?.setFullScreen(true)
     }
 
@@ -975,6 +1063,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func windowDidExitFullScreen(_ notification: Notification) {
         scheduleDesktopResize()
         window?.level = isAlwaysOnTop ? .floating : .normal
+        desktopLights?.isFullScreen = false
         windowControls?.setFullScreen(false)
         window?.invalidateShadow()
     }
@@ -1132,6 +1221,20 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func toolbarDidClickPower() {
         guard !isReadOnly else { return }
         mtkView.inputController.sendPower()
+    }
+
+    /// A one-shot preview of our own decoded frame. Never read the Mac screen or write to disk.
+    func desktopThumbnail() async -> CGImage? {
+        guard mirror?.desktopParent != nil, let buffer = renderer?.latestFrame() else { return nil }
+        let context = Self.sharedCIContext
+        let image = CIImage(cvPixelBuffer: buffer)
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let scale = min(1, 480 / max(image.extent.width, image.extent.height))
+                let preview = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                continuation.resume(returning: context.createCGImage(preview, from: preview.extent))
+            }
+        }
     }
 
     public func toolbarDidClickScreenshot() {

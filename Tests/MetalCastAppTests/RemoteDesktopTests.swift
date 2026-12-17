@@ -43,6 +43,76 @@ struct RemoteDesktopTests {
         #expect(!DesktopConfiguration(dpi: 0).isValid)
     }
 
+    @Test("Only counts for this user cross the ADB boundary, with user changes rejected")
+    func desktopBadges() throws {
+        let script = """
+        am() { echo 7; }
+        cmd() {
+            [ "$*" = "notification list" ] || return 1
+            printf '%s\\n' '7|app.first|31|private-tag|123' '0|app.second|1|private|8' '7|app.first|82|hidden|123' '17|app.second|2|null|12'
+        }
+        \(ADBManager.desktopBadgeCommand(user: 7))
+        """
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/bash")
+        task.arguments = ["-c", script]
+        task.standardOutput = output
+        try task.run()
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        task.waitUntilExit()
+        #expect(task.terminationStatus == 0)
+        #expect(text.split(whereSeparator: \.isWhitespace) == ["7", "2", "app.first", "7"])
+        #expect(try ADBManager.parseDesktopBadges(text, user: 7) == ["app.first": 2])
+        #expect(try ADBManager.parseDesktopBadges("7\n7", user: 7).isEmpty)
+        #expect(throws: ADBError.self) { try ADBManager.parseDesktopBadges(text, user: 0) }
+        #expect(throws: ADBError.self) { try ADBManager.parseDesktopBadges("7\n1 app.first\n0", user: 7) }
+        #expect(throws: ADBError.self) { try ADBManager.parseDesktopBadges("7", user: 7) }
+    }
+
+    @Test("Dock favorites and appearance persist for one device and user, events never persist")
+    func desktopPreferences() async throws {
+        let suite = "MetalCast.DesktopPreferences.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { _ in }
+        let peer = ADBDevice(serial: "other", state: .device, transportId: "55")
+        manager.applyDeviceList([phone, peer], generation: 1)
+        try #require(manager.startDesktop(on: phone) && manager.startDesktop(on: peer))
+        let root = try #require(manager.desktop(for: phone))
+        let other = try #require(manager.desktop(for: peer))
+        let desktop = DesktopWorkspace(root: root, owner: manager, user: 0)
+        desktop.pin(first)
+        desktop.pin(work)
+        desktop.pin(second)
+        #expect(desktop.pinned == [first.id, second.id])
+        desktop.movePin(second.id, by: -1)
+        desktop.movePin(first.id, by: 1)
+        #expect(desktop.pinned == [second.id, first.id] && desktop.dockApps.isEmpty)
+        desktop.showIcons = false
+        desktop.backdrop = .dusk
+        desktop.magnify = false
+        desktop.record("Warning", "Local only", symbol: "bell")
+        #expect(desktop.unread && desktop.events.count == 2)
+        desktop.clear(desktop.events.first?.id)
+        #expect(!desktop.unread && desktop.events.count == 1)
+        desktop.quiet = true
+        for i in 0..<50 { desktop.record("Activity", "\(i)", symbol: "macwindow") }
+        #expect(desktop.events.count == 40 && desktop.events.last?.detail == "10")
+        desktop.quiet = false
+        #expect(!desktop.unread)
+        let restored = DesktopWorkspace(root: root, owner: manager, user: 0)
+        #expect(restored.pinned == desktop.pinned && restored.events.count == 1)
+        #expect(restored.backdrop == .dusk && !restored.showIcons && !restored.magnify)
+        restored.pin(first)
+        #expect(restored.pinned == [second.id])
+        for isolated in [DesktopWorkspace(root: root, owner: manager, user: 1),
+                         DesktopWorkspace(root: other, owner: manager, user: 0)] {
+            #expect(isolated.pinned.isEmpty && isolated.backdrop == .coast && isolated.magnify && isolated.showIcons)
+        }
+        await manager.stopAllAndAwaitCleanup()
+    }
+
     @Test("App switcher contains only launchable apps in the current Android user and one screen")
     func launcher() throws {
         let hidden = try #require(AndroidApp(packageName: "app.hidden", name: "", isSystem: true, canLaunch: false))
@@ -273,6 +343,14 @@ extension RemoteDesktopTests {
         echo "$*" >> "\(dir.path)/commands"
         case "$*" in
           "-t 42 shell am get-current-user") echo 7 ;;
+          "-t 42 get-serialno") echo desktop ;;
+          "-t 42 shell getprop ro.build.version.sdk") echo 34 ;;
+          "-t 42 push "*|"-t 42 shell rm "*) exit 0 ;;
+          *list_apps=true) echo 'List of apps:'; echo ' - Notes                 app.first'; echo ' * Clock                 app.second' ;;
+          "-t 42 shell pm list packages -3 "*) echo 'package:app.first versionCode:1' ;;
+          "-t 42 shell pm list packages -s "*) echo 'package:app.second versionCode:2' ;;
+          "-t 42 shell cmd package query-activities "*) echo 'app.first/.Main'; echo 'app.second/.Clock' ;;
+          *"cmd notification list"*) echo 7; echo '2 app.first'; echo '1 app.unknown'; echo 7 ;;
           *) exit 1 ;;
         esac
         """
@@ -300,13 +378,51 @@ extension RemoteDesktopTests {
         let content = try #require(controller.window?.contentView)
         content.layoutSubtreeIfNeeded()
         #expect(canvas.subviews.count == 1 && canvas.subviews.first?.bounds.size == canvas.bounds.size)
-        #expect(content.subviews.contains { !$0.isHidden && $0.frame.height == DesktopCanvas.barHeight })
+        #expect(content.subviews.contains { !$0.isHidden && $0.frame.height == DesktopCanvas.dockHeight })
+        #expect(content.subviews.contains { !$0.isHidden && $0.frame.height == DesktopCanvas.menuHeight })
+        controller.window?.setContentSize(.init(width: 560, height: 400))
+        content.layoutSubtreeIfNeeded()
+        #expect(canvas.frame.height == 400 - DesktopCanvas.dockHeight - DesktopCanvas.menuHeight)
         controller.toolbarDidClickBack()
         controller.toolbarDidClickScreenshot()
         manager.startOrFocus(device: phone)
         #expect(manager.sessions.count == 1 && manager.session(for: phone) == nil)
         let commands = try String(contentsOf: dir.appendingPathComponent("commands"), encoding: .utf8)
         #expect(commands == "-t 42 shell am get-current-user\n")
+        let workspace = try #require(controller.desktopWorkspace)
+        #expect(!workspace.phoneBadges && workspace.events.count == 1)
+        let model = manager.appManager(for: phone)
+        controller.showDesktopApps()
+        #expect(workspace.panel == .launcher && controller.window?.attachedSheet == nil)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while model.catalog == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let apps = try #require(model.catalog?.desktopApps(user: 7))
+        try #require(apps.count == 2)
+        #expect(!workspace.drop(DesktopAppDrag(desktop: UUID(), appID: apps[0].id)))
+        #expect(!workspace.drop(workspace.drag(work)))
+        #expect(workspace.drop(workspace.drag(apps[1])))
+        #expect(workspace.drop(workspace.drag(apps[0]), beside: apps[1].id))
+        #expect(workspace.dockApps == apps)
+        #expect(workspace.drop(workspace.drag(apps[0]), beside: apps[1].id, after: true))
+        #expect(workspace.dockApps == Array(apps.reversed()))
+        workspace.phoneBadges = true
+        while workspace.badges.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(workspace.badges == ["app.first": 2])
+        workspace.phoneBadges = false
+        #expect(workspace.badges.isEmpty)
+        controller.showDesktopApps()
+        #expect(workspace.panel == nil)
+        for panel in [DesktopPanel.controls, .notifications, .overview] {
+            workspace.toggle(panel)
+            content.layoutSubtreeIfNeeded()
+            #expect(content.subviews.last?.frame == canvas.frame)
+            workspace.dismiss()
+        }
+        #expect(root.isCurrent && root.desktopPanes.isEmpty && root.displayID == nil)
         manager.applyDeviceList([], generation: 2)
         await root.cleanupTask?.value
         #expect(manager.sessions.isEmpty && root.mirrorWindowController == nil)

@@ -780,6 +780,9 @@ public final class SessionManager: ObservableObject {
             parent.desktopChildren.removeAll { $0 === mirror }
             if parent.isCurrent {
                 if let failure { parent.showDesktopFailure(failure) }
+                else if let app = mirror.projection?.app {
+                    parent.mirrorWindowController?.desktopWorkspace?.record(app.name, "已关闭窗口", symbol: "xmark.rectangle")
+                }
                 if let app = mirror.reopenWhenClosed, !parent.openDesktopApp(app) {
                     parent.showDesktopFailure("应用状态已变化，请刷新应用列表后重试")
                 }

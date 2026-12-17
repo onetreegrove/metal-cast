@@ -82,6 +82,7 @@ extension MirrorSession {
     }
 
     func showDesktopFailure(_ message: String) {
+        desktopRoot.mirrorWindowController?.desktopWorkspace?.record("桌面操作失败", message, symbol: "exclamationmark.triangle.fill")
         if let activePane {
             activePane.mirrorWindowController?.mtkView.showFeedback(message)
         } else {

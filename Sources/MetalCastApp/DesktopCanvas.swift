@@ -29,33 +29,40 @@ enum DesktopGeometry {
 
 final class DesktopCanvas: NSView {
     static let barHeight: CGFloat = 48
+    static let menuHeight: CGFloat = 34
+    static let dockHeight: CGFloat = 82
     static func extraHeight(for mode: DesktopConfiguration.Mode) -> CGFloat {
-        barHeight + (mode == .windows ? 42 + DesktopGeometry.title + 2 * DesktopGeometry.gap + 2 : 0)
+        mode == .windows ? menuHeight + dockHeight + DesktopGeometry.title + 2 * DesktopGeometry.gap + 2 : barHeight
     }
     private weak var root: MirrorSession?
     private var panes: [DesktopPane] = []
     private var tiled = true
     private var nextActivation: UUID?
+    private var hiddenForDesktop: [UUID] = []
+    var showingDesktop: Bool { !hiddenForDesktop.isEmpty }
     private var visible: [DesktopPane] { panes.filter { !$0.isHidden } }
     override var isFlipped: Bool { true }
     private var workArea: CGRect { bounds.insetBy(dx: DesktopGeometry.gap, dy: DesktopGeometry.gap) }
 
-    init(root: MirrorSession) {
+    init(root: MirrorSession, workspace: DesktopWorkspace?) {
         self.root = root
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(srgbRed: 0.075, green: 0.09, blue: 0.124, alpha: 1).cgColor
-        if let owner = root.desktopOwner, root.desktopHost != nil {
-            let home = NSHostingView(rootView: DesktopHome(root: root, owner: owner))
+        if let workspace {
+            let home = NSHostingView(rootView: DesktopHome(workspace: workspace))
             home.frame = bounds
             home.autoresizingMask = [.width, .height]
             addSubview(home)
+        } else {
+            layer?.backgroundColor = NSColor(srgbRed: 0.075, green: 0.09, blue: 0.124, alpha: 1).cgColor
         }
     }
     required init?(coder: NSCoder) { nil }
 
     func prepare(_ session: MirrorSession) {
+        root?.mirrorWindowController?.desktopWorkspace?.dismiss()
+        hiddenForDesktop.removeAll()
         nextActivation = session.id
         root?.desktopNotice = nil
     }
@@ -83,6 +90,7 @@ final class DesktopCanvas: NSView {
     }
 
     func detach(_ session: MirrorSession) {
+        hiddenForDesktop.removeAll { $0 == session.id }
         if nextActivation == session.id { nextActivation = nil }
         guard let pane = pane(for: session) else { return }
         pane.video.endManualInput()
@@ -101,7 +109,7 @@ final class DesktopCanvas: NSView {
             activate(next)
         } else {
             root?.selectedPaneID = nil
-            if window?.attachedSheet == nil { window?.makeFirstResponder(nil) }
+            if canFocusVideo { window?.makeFirstResponder(nil) }
             refreshTitles()
         }
     }
@@ -121,9 +129,53 @@ final class DesktopCanvas: NSView {
         root.objectWillChange.send()
     }
 
+    private var canFocusVideo: Bool {
+        window?.attachedSheet == nil && root?.mirrorWindowController?.desktopWorkspace?.panel == nil
+    }
+
+    func cycle() {
+        guard let root else { return }
+        let choices = root.desktopPanes.filter { !$0.isPaneMinimized }
+        guard !choices.isEmpty else { return }
+        let current = choices.firstIndex { $0 === root.activePane } ?? -1
+        activate(choices[(current + 1) % choices.count])
+    }
+
+    /// Record only windows visible now, in z-order. Pre-minimized panes stay minimized.
+    func toggleDesktop() {
+        guard let root, root.desktopHost != nil else { return }
+        if showingDesktop {
+            let restore = hiddenForDesktop
+            hiddenForDesktop.removeAll()
+            for id in restore {
+                if let pane = root.desktopPanes.first(where: { $0.id == id }) { activate(pane) }
+            }
+            return
+        }
+        let ordered = subviews.compactMap { ($0 as? DesktopPane)?.session }.filter { !$0.isPaneMinimized && $0.isCurrent }
+        let starting = root.desktopPanes.filter { !$0.isPaneMinimized && pane(for: $0) == nil }
+        hiddenForDesktop = (starting + ordered).map(\.id)
+        nextActivation = nil
+        for session in starting + ordered {
+            let view = pane(for: session)
+            view?.video.endManualInput()
+            view?.isHidden = true
+            session.isPaneMinimized = true
+        }
+        focusNext()
+        root.objectWillChange.send()
+    }
+
+    func snap(_ session: MirrorSession, right: Bool) {
+        guard let pane = pane(for: session), session.usesPanes else { return }
+        activate(session)
+        move(pane, to: DesktopGeometry.tile(right ? 1 : 0, count: 2, in: workArea), resizing: false)
+    }
+
     func activate(_ session: MirrorSession) {
         guard let root, root.isCurrent, session.isCurrent, session.desktopRoot === root else { return }
-        if session.isPaneMinimized { session.isPaneMinimized = false }
+        hiddenForDesktop.removeAll()
+        if session.isPaneMinimized { session.isPaneMinimized = false; root.objectWillChange.send() }
         guard let pane = pane(for: session) else {
             nextActivation = session.id
             root.objectWillChange.send()
@@ -140,7 +192,7 @@ final class DesktopCanvas: NSView {
         if root.activePane !== session { root.activePane?.mirrorWindowController?.mtkView.endManualInput() }
         if root.selectedPaneID != session.id { root.selectedPaneID = session.id }
         if subviews.last !== pane { addSubview(pane, positioned: .above, relativeTo: nil) }
-        if window?.attachedSheet == nil { window?.makeFirstResponder(pane.video) }
+        if canFocusVideo { window?.makeFirstResponder(pane.video) }
         refreshTitles()
     }
 
@@ -222,9 +274,12 @@ final class DesktopPane: NSView {
     weak var session: MirrorSession?
     let video: MirrorMTKView
     private let caption = NSTextField(labelWithString: "")
-    private let minimizeButton = NSButton()
-    private let zoomButton = NSButton()
-    private let closeButton = NSButton()
+    private lazy var minimizeButton = TrafficLightButton.minimize(target: self, action: #selector(minimize))
+    private lazy var zoomButton = TrafficLightButton.fullScreen(target: self, action: #selector(toggleZoom))
+    private lazy var closeButton = TrafficLightButton.close(target: self, action: #selector(closePane))
+    private var lights: [TrafficLightButton] { [closeButton, minimizeButton, zoomButton] }
+    private var hoveringLights = false
+    private var active = false
     private let grip = NSImageView()
     private var gesture: (point: CGPoint, frame: CGRect, resize: Bool)?
     private var canvas: DesktopCanvas? { superview as? DesktopCanvas }
@@ -236,7 +291,7 @@ final class DesktopPane: NSView {
             guard maximized != (oldValue != nil) else { return }
             session?.isPaneMaximized = maximized
             session?.desktopParent?.objectWillChange.send()
-            configure(zoomButton, maximized ? "square.on.square" : "square", maximized ? "还原" : "最大化", #selector(toggleZoom))
+            zoomButton.setSymbol(maximized ? "arrow.down.right.and.arrow.up.left" : "plus", label: maximized ? "还原" : "最大化")
         }
     }
 
@@ -258,9 +313,13 @@ final class DesktopPane: NSView {
         caption.lineBreakMode = .byTruncatingTail
         caption.maximumNumberOfLines = 1
         addSubview(caption)
-        configure(minimizeButton, "minus", "最小化 (⌘M)", #selector(minimize))
-        configure(zoomButton, "square", "最大化", #selector(toggleZoom))
-        configure(closeButton, "xmark", "关闭此窗口 (⌘W)", #selector(closePane))
+        caption.alignment = .center
+        minimizeButton.setSymbol("minus", label: "最小化 (⌘M)")
+        zoomButton.setSymbol("plus", label: "最大化")
+        closeButton.setSymbol("xmark", label: "关闭此窗口 (⌘W)")
+        for button in lights { addSubview(button) }
+        addTrackingArea(NSTrackingArea(rect: CGRect(x: 5, y: 4, width: 63, height: 22),
+                                       options: [.activeInKeyWindow, .mouseEnteredAndExited], owner: self))
         grip.image = NSImage(systemSymbolName: "arrow.down.right", accessibilityDescription: "拖动调整窗口大小")
         grip.wantsLayer = true
         grip.layer?.cornerRadius = 4
@@ -271,24 +330,22 @@ final class DesktopPane: NSView {
     }
     required init?(coder: NSCoder) { nil }
 
-    private func configure(_ button: NSButton, _ symbol: String, _ title: String, _ action: Selector) {
-        button.isBordered = false
-        button.contentTintColor = .white
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
-        button.toolTip = title
-        button.setAccessibilityLabel(title)
-        button.target = self
-        button.action = action
-        if button.superview == nil { addSubview(button) }
+    private func refreshLights() {
+        for button in lights { button.updateVisualState(isWindowActive: active, isGroupHovered: hoveringLights) }
     }
+
+    override func mouseEntered(with event: NSEvent) { hoveringLights = true; refreshLights() }
+    override func mouseExited(with event: NSEvent) { hoveringLights = false; refreshLights() }
 
     func refresh(active: Bool) {
         guard let session, session.usesPanes else { return }
         let name = session.foregroundApp?.name ?? session.projection?.app.name ?? "应用"
         caption.stringValue = session.isStreaming ? name : "\(name) · \(session.phase.rawValue)"
-        layer?.backgroundColor = NSColor(srgbRed: 0.14, green: 0.17, blue: 0.215, alpha: 1).cgColor
-        layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.white.withAlphaComponent(0.17)).cgColor
+        self.active = active
+        refreshLights()
+        caption.textColor = .white.withAlphaComponent(active ? 0.94 : 0.56)
+        layer?.backgroundColor = NSColor(srgbRed: 0.16, green: 0.17, blue: 0.21, alpha: 1).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(active ? 0.54 : 0.18).cgColor
     }
 
     func place(_ rect: CGRect) {
@@ -298,9 +355,9 @@ final class DesktopPane: NSView {
         guard resized else { return }
         let h = DesktopGeometry.title
         if session?.usesPanes == true {
-            caption.frame = CGRect(x: 12, y: 6, width: max(1, bounds.width - 112), height: 18)
-            for (index, button) in [closeButton, zoomButton, minimizeButton].enumerated() {
-                button.frame = CGRect(x: bounds.width - 32 - CGFloat(index * 30), y: 2, width: 28, height: 26)
+            caption.frame = CGRect(x: 68, y: 6, width: max(1, bounds.width - 136), height: 18)
+            for (index, button) in lights.enumerated() {
+                button.frame = CGRect(x: 11 + CGFloat(index * 19), y: 9, width: 12, height: 12)
             }
             grip.frame = resizeZone.insetBy(dx: 2, dy: 2)
             video.frame = CGRect(x: 1, y: h, width: max(1, rect.width - 2), height: max(1, rect.height - h - 2))
@@ -314,14 +371,14 @@ final class DesktopPane: NSView {
     override func resetCursorRects() {
         super.resetCursorRects()
         guard session?.usesPanes == true else { return }
-        addCursorRect(CGRect(x: 0, y: 0, width: max(1, bounds.width - 94), height: DesktopGeometry.title), cursor: .openHand)
+        addCursorRect(CGRect(x: 68, y: 0, width: max(1, bounds.width - 68), height: DesktopGeometry.title), cursor: .openHand)
         addCursorRect(resizeZone, cursor: .crosshair)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let p = convert(point, from: superview)
         if session?.usesPanes == true, bounds.contains(p) {
-            for button in [minimizeButton, zoomButton, closeButton] where button.frame.contains(p) { return button }
+            for button in lights where button.frame.insetBy(dx: -3, dy: -4).contains(p) { return button }
             if p.y < DesktopGeometry.title || resizeZone.contains(p) { return self }
         }
         return super.hitTest(point)

@@ -1101,7 +1101,10 @@ final class MirrorSession: ObservableObject, Identifiable {
         phase = .streaming
         if isDesktop { mirrorWindowController?.scheduleDesktopResize() }
         updateStreamingStatus()
-        if desktopParent != nil { canvas?.refreshTitles() }
+        if let desktopParent, let app = projection?.app {
+            canvas?.refreshTitles()
+            desktopParent.mirrorWindowController?.desktopWorkspace?.record(app.name, "已打开窗口", symbol: "macwindow")
+        }
         if presentWindow, let owner {
             let frames = owner.sessions.values.compactMap { other in
                 other !== self && other.isStreaming ? other.mirrorWindowController?.window?.frame : nil
