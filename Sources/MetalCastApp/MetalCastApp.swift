@@ -7,7 +7,7 @@ import SwiftUI
 @main
 struct MetalCastApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @StateObject private var preferences = PreferencesNavigation()
+    @StateObject private var preferences = PreferencesNavigation.shared
     @Environment(\.openWindow) private var openWindow
 
     init() {
@@ -42,7 +42,7 @@ struct MetalCastApp: App {
                     NSApp.activate(ignoringOtherApps: true)
                 }
         }
-        .defaultSize(width: 728, height: 444)
+        .defaultSize(width: 974, height: 626)
         .windowResizability(.contentSize)
 
         MenuBarExtra("MetalCast", systemImage: "rectangle.on.rectangle") {

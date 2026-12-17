@@ -175,11 +175,15 @@ struct MuMuLifecycleTests {
                 try #require(condition(), "\(manager.failures)")
             }
             let web = "com.demo.web"
+            let browser = try #require(AndroidApp(packageName: web, name: "Browser", isSystem: false))
+            manager.preferences.saveOverrides(.init(allowClipboardPaste: false), for: browser, on: phone)
             try Data().write(to: dir.appendingPathComponent("gap"))
             try await waitFor { mirror.muMuApps?.foreground == nil }
             #expect(mirror.isCurrent && connection.inputAllowed)
+            #expect(mirror.projection?.allowClipboardPaste == false)
             try await waitFor { mirror.foregroundApp?.packageName == web && mirror.canControl }
             #expect(mirror.title.contains(web) && controller.deviceName == mirror.title)
+            #expect(mirror.projection?.allowClipboardPaste == false && !mirror.canStopProjectedApp)
             #expect(mirror.projection?.app == main && manager.session(for: phone, app: main) === mirror)
             #expect(mirror.switchableApps.map(\.packageName) == [main.packageName, web])
             let menu = controller.appSwitchMenu()
@@ -192,6 +196,7 @@ struct MuMuLifecycleTests {
             #expect(!connection.inputAllowed)
             try await waitFor { mirror.foregroundApp == main && mirror.canControl }
             #expect(controller.deviceName == mirror.title && !mirror.title.contains(web))
+            #expect(mirror.projection?.allowClipboardPaste == true && mirror.canStopProjectedApp)
             mirror.switchMuMuApp(to: try #require(mirror.muMuApps?.targets.last))
             try await waitFor { mirror.foregroundApp?.packageName == web && mirror.canControl }
             try Data().write(to: dir.appendingPathComponent("refuse"))

@@ -11,8 +11,22 @@ struct AppMirrorOverrides: Codable, Equatable, Sendable {
     var nativeDisplay: Bool?
     var closePolicy: AppWindowClosePolicy?
     var allowClipboardPaste: Bool?
+    var link: ProjectionLink?
 
-    var isEmpty: Bool { self == Self() }
+    var binding: ProjectionLink {
+        if let link { return link }
+        var patch = ProjectionValues(fps: fps, bitrate: bitrate, codec: codec,
+            source: nativeDisplay.map { $0 ? .automatic : .virtual }, paste: allowClipboardPaste, close: closePolicy)
+        if let resolution {
+            let display = AppDisplaySettings.legacy(resolution)
+            patch.edge = display.longEdge
+            patch.size = display.size
+            patch.dpi = display.dpi
+        }
+        return ProjectionLink(custom: patch)
+    }
+
+    var isEmpty: Bool { binding.isEmpty }
 
     mutating func applyPreset(_ preset: MirrorQualityPreset) {
         guard let p = preset.parameters else { return }
@@ -20,18 +34,6 @@ struct AppMirrorOverrides: Codable, Equatable, Sendable {
         fps = p.fps
         bitrate = p.bitrate
         codec = p.codec
-    }
-
-    func applying(to base: AppMirrorOptions) -> AppMirrorOptions {
-        var result = base
-        result.selectedResolution = resolution ?? base.selectedResolution
-        result.selectedFps = fps ?? base.selectedFps
-        result.selectedBitrate = bitrate ?? base.selectedBitrate
-        result.selectedCodec = codec ?? base.selectedCodec
-        if let nativeDisplay { result.preferMuMuNativeDisplay = nativeDisplay }
-        if let closePolicy { result.closePolicy = closePolicy }
-        if let allowClipboardPaste { result.allowClipboardPaste = allowClipboardPaste }
-        return result
     }
 }
 
@@ -85,7 +87,9 @@ extension MirrorPreferenceStore {
 
     func resolveAppOptions(for device: ADBDevice, app: AndroidApp) -> AppMirrorOptions {
         let changes = savedSettings(for: app, on: device)?.overrides ?? AppMirrorOverrides()
-        return changes.applying(to: loadAppOptions(for: device))
+        let library = library()
+        let parent = library.resolve(.app, deviceLink(device.serial, .app))
+        return library.resolve(.app, changes.binding, parent: parent).appOptions
     }
 }
 
@@ -108,10 +112,7 @@ extension SessionManager {
               current.canLaunch, current.versionCode == app.versionCode else { return false }
         preferences.saveOverrides(changes, for: current, on: device, profileSerial: catalog.profileSerials[app.space.user])
         objectWillChange.send()
-        if let mirror = session(for: device, app: current) {
-            mirror.applyAppInput(appOptions(for: device, app: current).allowClipboardPaste)
-            mirror.objectWillChange.send()
-        }
+        for mirror in sessions(for: device) where mirror.projection != nil { mirror.refreshAppPreferences() }
         return true
     }
 }

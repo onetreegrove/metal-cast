@@ -306,6 +306,14 @@ struct SessionDiagnosticsSheet: View {
                             .buttonStyle(MCButtonStyle(.secondary))
                     }
                     Button("仅重连此窗口") {
+                        if mirror.projection != nil {
+                            let alert = NSAlert()
+                            alert.messageText = "仅重连此应用窗口？"
+                            alert.informativeText = "虚拟屏会重新创建，未保存的内容可能丢失。取消将保留已保存的设置。"
+                            alert.addButton(withTitle: "取消")
+                            alert.addButton(withTitle: "重新投屏")
+                            guard alert.runModal() == .alertSecondButtonReturn, mirror.isCurrent else { return }
+                        }
                         session.reconnectSingleSession(mirror, fallbackToVirtualDisplay: false)
                         dismiss()
                     }

@@ -6,11 +6,11 @@ extension VideoEncoders {
 
     func notice(for requested: String) -> String? {
         guard let codec = resolved(requested) else { return Self.noCompatibleCodec }
-        if codec == requested { return nil }
+        if requested == "auto" || codec == requested { return nil }
         return "设备未提供 \(Self.name(requested)) 编码器，本次使用 \(Self.name(codec))。"
     }
 
-    static func name(_ codec: String) -> String { codec == "h265" ? "H.265" : "H.264" }
+    static func name(_ codec: String) -> String { codec == "auto" ? "自动" : codec == "h265" ? "H.265" : "H.264" }
 }
 
 enum VideoEncoderFailure: Equatable {

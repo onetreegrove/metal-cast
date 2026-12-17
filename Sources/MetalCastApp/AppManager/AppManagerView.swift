@@ -276,7 +276,7 @@ struct AppManagerView: View {
             } else if session.mode(for: device) == .fullDevice && session.canRequestApp(on: device) {
                 note("整机投屏中，可继续管理应用。启动应用窗口时将确认切换。", warning: false)
             } else if !session.canRequestApp(on: device) && !model.busy {
-                note("应用投屏需要控制通道，请在「投屏设置」中关闭此设备的只读投屏。")
+                note("应用投屏需要控制通道，请在「投屏设置」中关闭设备只读保护。")
             } else if let error = session.failures[device.id] {
                 note(error)
             } else if active.count >= 2 {
@@ -455,21 +455,29 @@ private struct AppManagerRow: View {
             .disabled(!model.canChange || unavailable)
         if customized {
             Button("恢复设备默认设置…") {
-                let alert = NSAlert()
-                alert.messageText = "恢复「\(app.title)」的设备默认设置？"
-                alert.informativeText = "仅移除此应用实例的独立配置。中文输入与粘贴、关闭策略立即跟随设备，画质和屏幕来源下次投屏生效。"
-                alert.addButton(withTitle: "取消")
-                alert.addButton(withTitle: "恢复默认")
-                let generation = model.session.generation
-                let original = model.session.overrides(for: app, on: model.device)
-                guard alert.runModal() == .alertSecondButtonReturn else { return }
-                guard model.canChange, original == model.session.overrides(for: app, on: model.device),
-                      model.session.saveOverrides(.init(), for: app, on: model.device, expectedGeneration: generation) else {
+                let session = model.session
+                let before = session.projectionSnapshot()
+                let target = ProjectionTarget(serial: model.device.serial, mode: .app, appID: app.id)
+                let installation = model.catalog?.muMuInstallations[app.id]
+                let serial = model.catalog?.profileSerials[app.space.user]
+                guard before.records[target]?.space == app.space else { return }
+                var next = before
+                next.links[target] = .init()
+                var confirmed = false
+                let saved = session.commitProjection(next, from: before, validate: {
+                    model.canChange && model.catalog?.isUnavailable(app) == false &&
+                    model.catalog?.apps.contains(app) == true &&
+                    model.catalog?.muMuInstallations[app.id] == installation &&
+                    model.catalog?.profileSerials[app.space.user] == serial
+                }, confirm: { impact in
+                    confirmed = impact.confirm("移除「\(app.title)」的独立设置并恢复跟随设备？")
+                    return confirmed
+                })
+                if confirmed && !saved {
                     let notice = NSAlert()
                     notice.messageText = "未能恢复设备默认设置"
                     notice.informativeText = "应用、设置或连接已变化，请刷新应用列表后重试。"
                     notice.runModal()
-                    return
                 }
             }.disabled(!model.canChange || unavailable)
         }

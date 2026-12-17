@@ -42,14 +42,38 @@ public final class SessionManager: ObservableObject {
     @Published var options: MirrorLaunchOptions {
         didSet {
             guard !loadingOptions, oldValue != options, let device = selectedDevice else { return }
-            preferences.save(options, for: device)
+            var link = preferences.deviceLink(device.serial, .full)
+            var patch = ProjectionValues.full(options).differing(from: .full(oldValue))
+            if options.qualityPreset != .custom && options.qualityPreset != oldValue.qualityPreset {
+                patch.edge = options.selectedResolution
+                patch.fps = options.selectedFps
+                patch.bitrate = options.selectedBitrate
+                patch.codec = options.selectedCodec
+            }
+            if patch.readOnly != nil {
+                preferences.setProtection(options.readOnlyMode, serial: device.serial)
+                patch.readOnly = false
+            }
+            link.custom = link.custom.merging(patch)
+            preferences.saveLink(link, serial: device.serial, mode: .full)
             reconcileRunningSessions(on: device, with: options)
         }
     }
     @Published var appOptions: AppMirrorOptions {
         didSet {
             guard !loadingOptions, oldValue != appOptions, let device = selectedDevice else { return }
-            preferences.saveAppOptions(appOptions, for: device)
+            var link = preferences.deviceLink(device.serial, .app)
+            var patch = ProjectionValues.app(appOptions).differing(from: .app(oldValue))
+            if appOptions.qualityPreset != .custom && appOptions.qualityPreset != oldValue.qualityPreset {
+                patch.edge = appOptions.displaySettings.longEdge
+                patch.fps = appOptions.selectedFps
+                patch.bitrate = appOptions.selectedBitrate
+                patch.codec = appOptions.selectedCodec
+                patch.size = appOptions.displaySettings.size
+                patch.dpi = appOptions.displaySettings.dpi
+            }
+            link.custom = link.custom.merging(patch)
+            preferences.saveLink(link, serial: device.serial, mode: .app)
             applyAppInputPreferences(on: device)
         }
     }
@@ -57,25 +81,14 @@ public final class SessionManager: ObservableObject {
         didSet {
             guard !loadingOptions, oldValue != globalDefaultFullOptions else { return }
             preferences.save(globalDefaultFullOptions, for: nil)
-            if let device = selectedDevice, !preferences.hasCustomOptions(for: device) {
-                loadingOptions = true
-                options = globalDefaultFullOptions
-                loadingOptions = false
-            }
+            refreshProjectionSettings()
         }
     }
     @Published var globalDefaultAppOptions: AppMirrorOptions {
         didSet {
             guard !loadingOptions, oldValue != globalDefaultAppOptions else { return }
             preferences.saveAppOptions(globalDefaultAppOptions, for: nil)
-            for device in devices where !preferences.hasCustomAppOptions(for: device) {
-                applyAppInputPreferences(on: device)
-            }
-            if let device = selectedDevice, !preferences.hasCustomAppOptions(for: device) {
-                loadingOptions = true
-                appOptions = globalDefaultAppOptions
-                loadingOptions = false
-            }
+            refreshProjectionSettings()
         }
     }
     @Published public var keepMenuBarResident: Bool {
@@ -195,6 +208,7 @@ public final class SessionManager: ObservableObject {
 
     private func reconcileRunningSessions(on device: ADBDevice, with target: MirrorLaunchOptions) {
         for mirror in sessions(for: device) {
+            if mirror.projection != nil && !preferences.protected(device.serial) { continue }
             if needsStop(mirror, for: target) {
                 mirror.stop()
             } else {
@@ -231,10 +245,25 @@ public final class SessionManager: ObservableObject {
         return true
     }
 
+    func refreshProjectionSettings() {
+        loadingOptions = true
+        globalDefaultFullOptions = preferences.load(for: nil)
+        globalDefaultAppOptions = preferences.loadAppOptions(for: nil)
+        options = preferences.load(for: selectedDevice)
+        appOptions = preferences.loadAppOptions(for: selectedDevice)
+        loadingOptions = false
+        for mirror in orderedSessions where mirror.isCurrent {
+            if mirror.projection != nil {
+                mirror.refreshAppPreferences()
+            } else {
+                mirror.applyLiveOptions(preferences.load(for: mirror.device))
+            }
+        }
+    }
+
     private func applyAppInputPreferences(on device: ADBDevice) {
         for mirror in sessions(for: device) {
-            guard let app = mirror.projection?.app else { continue }
-            mirror.applyAppInput(appOptions(for: device, app: app).allowClipboardPaste)
+            mirror.refreshAppPreferences()
         }
     }
 
@@ -317,6 +346,13 @@ public final class SessionManager: ObservableObject {
         projection.existingMuMuTarget = nil
         mirror.stop()
         pendingRestarts[mirror.id] = .app(projection)
+        mirror.objectWillChange.send()
+        objectWillChange.send()
+    }
+
+    func resumeFullAfterPermissionChange(_ mirror: MirrorSession) {
+        guard isBound(mirror), mirror.phase == .stopping, mirror.projection == nil else { return }
+        pendingRestarts[mirror.id] = .fullDevice
         mirror.objectWillChange.send()
         objectWillChange.send()
     }
@@ -415,7 +451,7 @@ public final class SessionManager: ObservableObject {
 
     func canRequestApp(on device: ADBDevice) -> Bool {
         canManageApps(on: device) && !packageOperations.contains(device.id) && !isSwitchingToFull(device) &&
-            session(for: device)?.phase != .stopping && !preferences.load(for: device).readOnlyMode
+            session(for: device)?.phase != .stopping && !preferences.protected(device.serial)
     }
 
     func canChooseApp(on device: ADBDevice) -> Bool {
@@ -428,6 +464,10 @@ public final class SessionManager: ObservableObject {
     func requestAppProjection(_ projection: AppProjection, on device: ADBDevice,
                               confirm: (MirrorSession) -> Bool) -> Bool {
         guard canRequestApp(on: device), projection.app.canLaunch else { return false }
+        if projection.screen == .virtual, appOptions(for: device, app: projection.app).displaySettings.source == .native {
+            failures[device.id] = "此设备不支持 MuMu 独立屏，请将屏幕来源改为自动或虚拟屏"
+            return false
+        }
         if let full = session(for: device) {
             guard full.isCurrent, confirm(full), full.isCurrent, canRequestApp(on: device) else { return false }
             full.stop()
@@ -613,11 +653,15 @@ public final class SessionManager: ObservableObject {
                 failures[device.id] = "该应用没有可用的启动入口"
                 return
             }
-            guard !settings.readOnlyMode else {
-                failures[device.id] = "启动应用需要控制通道，请先关闭只读投屏"
+            guard !preferences.protected(device.serial) else {
+                failures[device.id] = "启动应用需要控制通道，请先关闭设备只读保护"
                 return
             }
             let effectiveAppOptions = appOptions(for: device, app: app)
+            if effectiveAppOptions.displaySettings.source == .native && projection?.screen == .virtual {
+                failures[device.id] = "此设备不支持 MuMu 独立屏，请将屏幕来源改为自动或虚拟屏"
+                return
+            }
             target?.allowClipboardPaste = effectiveAppOptions.allowClipboardPaste
             settings = settings.applyingAppOptions(effectiveAppOptions)
         }

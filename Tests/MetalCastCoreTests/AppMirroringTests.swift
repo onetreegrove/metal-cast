@@ -49,3 +49,20 @@ struct AppMirroringTests {
         }
     }
 }
+
+extension AppMirroringTests {
+    @Test("Explicit display size and independent encoder limit survive a 720 or 1080 long-edge selection")
+    func separateEncoderLimit() {
+        let spec = VirtualDisplaySpec(width: 1920, height: 1080, dpi: 420)
+        let args = ADBManager.buildServerArgs(serial: "A", appDisplay: true, virtualDisplay: spec, maxSize: 960)
+        #expect(args.contains("new_display=1920x1080/420") && args.contains("flex_display=false"))
+        #expect(args.contains("max_size=960"))
+        let native = ADBManager.buildServerArgs(serial: "A", appDisplay: true, muMuDisplayID: 8,
+                                                virtualDisplay: spec, maxSize: 720)
+        #expect(native.contains("display_id=8") && native.contains("max_size=720"))
+        #expect(!native.contains { $0.hasPrefix("new_display") || $0.hasPrefix("flex_display") })
+        let physical = ADBManager.buildServerArgs(serial: "A", appDisplay: true,
+            virtualDisplay: .init(width: 0, height: 0, dpi: 320), maxSize: 1080)
+        #expect(physical.contains("new_display=") && physical.contains("max_size=1080"))
+    }
+}

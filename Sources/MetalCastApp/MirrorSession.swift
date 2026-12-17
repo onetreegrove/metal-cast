@@ -230,7 +230,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         self.device = device
         self.generation = generation
         self.projection = projection
-        self.displayLease = projection?.screen == .muMuNative ? DisplayInputLease() : nil
+        self.displayLease = (projection?.screen == .muMuNative || projection?.screen == .muMuVirtual) ? DisplayInputLease() : nil
         self.options = projection == nil ? options : options.forAppDisplay()
         self.liveOptions = self.options
         self.liveTelemetry = LiveStreamTelemetry(codecName: VideoEncoders.name(self.options.selectedCodec))
@@ -263,6 +263,10 @@ final class MirrorSession: ObservableObject, Identifiable {
             return
         }
         if restart {
+            guard canStopProjectedApp else {
+                mirrorWindowController?.mtkView.showFeedback("请先切回原应用并等待前台校验完成")
+                return
+            }
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "重启「\(appTitle ?? app.title)」？"
@@ -277,7 +281,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func openConfirmedInstance(restart: Bool) {
         guard canControl, owner?.packageOperations.contains(device.id) == false, let app = projection?.app else { return }
-        guard foregroundApp?.id == app.id else { return }
+        guard foregroundApp?.id == app.id, !restart || canStopProjectedApp else { return }
         guard let displayID else {
             mirrorWindowController?.mtkView.showFeedback("未确认虚拟屏编号，请重新投屏")
             return
@@ -395,8 +399,32 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
+    private var foregroundCheckFailed = false
+
+    var canStopProjectedApp: Bool {
+        guard let projection, !foregroundCheckFailed, instanceTask == nil, displayLeaseValid else { return false }
+        return projection.screen == .virtual ||
+            (muMuApps?.permitsManualInput == true && muMuApps?.foreground?.id == projection.app.id)
+    }
+
+    func refreshAppPreferences() {
+        guard let owner, let projection else { return }
+        let prefs = owner.appOptions(for: device, app: projection.app)
+        var allow = prefs.allowClipboardPaste && !foregroundCheckFailed
+        if let stack = muMuApps {
+            allow = allow && stack.permitsManualInput
+            if let front = stack.foreground, front.id != projection.app.id {
+                allow = allow && owner.appOptions(for: device, app: windowApp(front)).allowClipboardPaste
+            }
+        }
+        applyAppInput(allow)
+        applyLiveOptions(options.applyingAppOptions(prefs))
+        objectWillChange.send()
+    }
+
     func applyAppInput(_ allowed: Bool) {
         guard var target = projection, target.allowClipboardPaste != allowed else { return }
+        if !allowed { mirrorWindowController?.mtkView.endManualInput() }
         target.allowClipboardPaste = allowed
         mirrorWindowController?.applyAppInput(allowed)
         projection = target
@@ -405,10 +433,11 @@ final class MirrorSession: ObservableObject, Identifiable {
     func applyLiveOptions(_ settings: MirrorLaunchOptions) {
         let next = projection == nil ? settings : settings.forAppDisplay()
         let previous = liveOptions
-        liveOptions = next
-        if phase == .starting && projection == nil {
-            mirrorWindowController?.setAlwaysOnTop(next.alwaysOnTop)
-        }
+        // Never let a settings refresh replace the launch snapshot or current window state.
+        liveOptions.rightClickAction = next.rightClickAction
+        liveOptions.invertScroll = next.invertScroll
+        liveOptions.keyMapEnabled = next.keyMapEnabled
+        liveOptions.presetID = next.presetID
         mirrorWindowController?.applyLiveInputPreferences(rightClickAction: next.rightClickAction, invertScroll: next.invertScroll)
         if previous.presetID != next.presetID || previous.keyMapEnabled != next.keyMapEnabled {
             updateKeyMapProfile()
@@ -505,6 +534,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 options.selectedCodec = resolved
             }
         }
+        if options.selectedCodec == "auto" { options.selectedCodec = "h264" }
         liveOptions.selectedCodec = options.selectedCodec
         liveTelemetry = LiveStreamTelemetry(codecName: VideoEncoders.name(options.selectedCodec))
         statusMessage = codecNotice ?? "正在初始化投屏服务…"
@@ -633,10 +663,12 @@ final class MirrorSession: ObservableObject, Identifiable {
                 deviceName: title,
                 projection: projection,
                 isReadOnly: options.readOnlyMode,
-                isAudioEnabled: options.isAudioEnabled
+                isAudioEnabled: options.isAudioEnabled,
+                layout: options.layout ?? .init()
             )
             self.mirrorWindowController = winController
             winController.bind(to: self)
+            winController.setAlwaysOnTop(options.alwaysOnTop)
             applyLiveOptions(liveOptions)
             updateKeyMapProfile()
             guard winController.rendererReady else {
@@ -759,7 +791,10 @@ final class MirrorSession: ObservableObject, Identifiable {
                 appDisplay: projection != nil,
                 muMuDisplayID: projection?.screen == .muMuNative ? displayID : nil,
                 localIME: projection?.screen != .muMuVirtual,
-                maxSize: options.selectedResolution,
+                virtualDisplay: options.appDisplay.map {
+                    VirtualDisplaySpec(width: $0.oriented.width, height: $0.oriented.height, dpi: $0.dpi)
+                },
+                maxSize: options.encodingLimit,
                 bitRate: options.selectedBitrate,
                 maxFps: options.selectedFps,
                 control: launchControl,
@@ -829,9 +864,11 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     private func updateMuMuApps(_ stack: MuMuAppStack?) {
-        guard muMuApps != stack else { return }
+        guard muMuApps != stack || foregroundCheckFailed else { return }
+        foregroundCheckFailed = false
         let changed = muMuApps?.foreground?.id != stack?.foreground?.id
         muMuApps = stack
+        refreshAppPreferences()
         mirrorWindowController?.setAppSwitchAvailable(stack?.canSwitch == true)
         if changed {
             displayLease?.invalidate()
@@ -869,6 +906,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 } catch {
                     guard !Task.isCancelled, let self, self.isCurrent else { return }
                     displayLease?.invalidate()
+                    self.foregroundCheckFailed = true
+                    self.applyAppInput(false)
                     if case ADBError.appUserChanged = error {
                         owner?.appUserChanged(on: device)
                         return
@@ -881,7 +920,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                         return
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(native ? 450 : 800))
+                try? await Task.sleep(for: .milliseconds(450))
             }
         }
     }
@@ -957,6 +996,16 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard let owner, canStop else { return }
         guard projection != nil, isStreaming else {
             if !confirmAppClose { stop() }
+            return
+        }
+        if !canStopProjectedApp, let app = projection?.app,
+           confirmAppClose || owner.appOptions(for: device, app: app).closePolicy != .mirrorOnly {
+            let alert = NSAlert()
+            alert.messageText = "无法确认「\(app.title)」正在前台运行"
+            alert.informativeText = "如需关闭应用，请先切回原应用。仅停止投屏不会强制停止任何应用。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "仅停止投屏")
+            if alert.runModal() == .alertSecondButtonReturn, isCurrent { stop() }
             return
         }
         owner.requestAppWindowStop(on: device, single: self, confirmAppClose: confirmAppClose)

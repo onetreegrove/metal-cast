@@ -22,6 +22,7 @@ public struct MuMuAppStack: Equatable, Sendable {
     fileprivate let focusedTask: Int?
     public let foreground: AndroidApp?
     public let targets: [Target]
+    public var permitsManualInput: Bool { permissionController == nil && foreground != nil }
     public var canSwitch: Bool { permissionController == nil && targets.count > 1 }
 
     init?(_ summary: String, display: Int, app: AndroidApp, native: Bool) {

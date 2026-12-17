@@ -52,6 +52,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     var onAutoClickActivity: ((Bool) -> Void)?
     private var windowControls: MirrorWindowControls!
 
+    private var initialContentWidth: CGFloat?
     private var toolbarPosition: DockToolbarPosition = .right
     private var isToolbarHidden = false
     public private(set) var isAlwaysOnTop = false
@@ -79,7 +80,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         width: Int = 720,
         height: Int = 1600,
         isReadOnly: Bool = false,
-        isAudioEnabled: Bool = true
+        isAudioEnabled: Bool = true,
+        layout: WindowDefaults = .init()
     ) {
         self.serial = serial
         let geometryKey = projection.map { serial + ".app." + $0.app.id } ?? serial
@@ -95,16 +97,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         func stored(_ key: String) -> Any? {
             defaults.object(forKey: key + "." + geometryKey) ?? defaults.object(forKey: key)
         }
-        let initialToolbarPosition: DockToolbarPosition = (stored(PrefKey.toolbarPosition) as? String == "bottom") ? .bottom : .right
-        let initialToolbarHidden = stored(PrefKey.toolbarHidden) as? Bool ?? false
+        let bottom = layout.dock == .remembered ? stored(PrefKey.toolbarPosition) as? String == "bottom" : layout.dock == .bottom
+        let initialToolbarPosition: DockToolbarPosition = bottom ? .bottom : .right
+        let initialToolbarHidden = layout.toolbar == .remembered ? (stored(PrefKey.toolbarHidden) as? Bool ?? false) : layout.toolbar == .hidden
         self.toolbarPosition = initialToolbarPosition
         self.isToolbarHidden = initialToolbarHidden
 
         let extraW: CGFloat = (initialToolbarPosition == .right && !initialToolbarHidden) ? rightToolbarWidth : 0
         let extraH: CGFloat = (initialToolbarPosition == .bottom && !initialToolbarHidden) ? bottomToolbarHeight : 0
-        let rawVideoHeight = CGFloat(stored(PrefKey.videoHeight) as? Double ?? 780)
+        let rawVideoHeight: CGFloat
+        switch layout.size {
+        case .remembered: rawVideoHeight = CGFloat(stored(PrefKey.videoHeight) as? Double ?? 780)
+        case .adaptive: rawVideoHeight = (NSScreen.main?.visibleFrame.height ?? 960) * 0.8
+        case .width(let points):
+            initialContentWidth = CGFloat(points)
+            rawVideoHeight = CGFloat(points) * CGFloat(height) / CGFloat(width)
+        }
         let savedOrigin: NSPoint?
-        if let x = stored(PrefKey.originX) as? Double, let y = stored(PrefKey.originY) as? Double {
+        if layout.position == .remembered, let x = stored(PrefKey.originX) as? Double, let y = stored(PrefKey.originY) as? Double {
             savedOrigin = NSPoint(x: x, y: y)
         } else {
             savedOrigin = nil
@@ -144,6 +154,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             initialOrigin.x = max(visible.minX, min(savedOrigin.x, visible.maxX - initialWindowWidth))
             initialOrigin.y = max(visible.minY, min(savedOrigin.y, visible.maxY - initialWindowHeight))
         } else if let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            if layout.position == .center {
+                initialOrigin = NSPoint(x: visible.midX - initialWindowWidth / 2, y: visible.midY - initialWindowHeight / 2)
+            }
             initialOrigin.x = max(visible.minX, min(initialOrigin.x, visible.maxX - initialWindowWidth))
             initialOrigin.y = max(visible.minY, min(initialOrigin.y, visible.maxY - initialWindowHeight))
         }
@@ -585,7 +598,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
             var targetVideoWidth: CGFloat
             var targetVideoHeight: CGFloat
-            if width >= height {
+            if let points = self.initialContentWidth {
+                targetVideoWidth = points
+                targetVideoHeight = round(points * CGFloat(height) / CGFloat(width))
+                self.initialContentWidth = nil
+            } else if width >= height {
                 targetVideoWidth = longEdge
                 targetVideoHeight = round(longEdge * (CGFloat(height) / CGFloat(width)))
             } else {

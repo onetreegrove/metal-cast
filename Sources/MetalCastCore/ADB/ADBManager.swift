@@ -1,5 +1,17 @@
 import Foundation
 
+/// Explicit display geometry keeps Android layout independent of video scaling.
+/// Zero width and height select the physical display's size and density.
+public struct VirtualDisplaySpec: Equatable, Sendable {
+    public let width, height, dpi: Int
+    public init(width: Int, height: Int, dpi: Int) {
+        self.width = width
+        self.height = height
+        self.dpi = dpi
+    }
+    var argument: String { width == 0 ? "new_display=" : "new_display=\(width)x\(height)/\(dpi)" }
+}
+
 public actor ADBManager {
     public static let shared = ADBManager()
 
@@ -551,6 +563,7 @@ public actor ADBManager {
         appDisplay: Bool = false,
         muMuDisplayID: Int? = nil,
         localIME: Bool = true,
+        virtualDisplay: VirtualDisplaySpec? = nil,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -619,13 +632,19 @@ public actor ADBManager {
 
         if appDisplay, let id = muMuDisplayID, id > 0 {
             args.append("display_id=\(id)")
-            if maxSize > 0 { args.append("max_size=\(maxSize == 720 ? 1280 : 1920)") }
+            let limit = virtualDisplay == nil && [720, 1080].contains(maxSize) ? (maxSize == 720 ? 1280 : 1920) : maxSize
+            if limit > 0 { args.append("max_size=\(limit)") }
         } else if appDisplay {
-            // The UI's 720P and 1080P choices set the short edge of a portrait display.
-            switch maxSize {
-            case 720: args.append("new_display=720x1280/300")
-            case 1080: args.append("new_display=1080x1920/420")
-            default: args.append("new_display=") // match physical size and density
+            if let virtualDisplay {
+                args += [virtualDisplay.argument, "flex_display=false"]
+                if maxSize > 0 { args.append("max_size=\(maxSize)") }
+            } else {
+                // Compatibility with callers using v1 short-edge presets.
+                switch maxSize {
+                case 720: args.append("new_display=720x1280/300")
+                case 1080: args.append("new_display=1080x1920/420")
+                default: args.append("new_display=")
+                }
             }
             args += ["vd_system_decorations=false", "vd_destroy_content=true"]
             if localIME { args.append("display_ime_policy=local") }
@@ -651,6 +670,7 @@ public actor ADBManager {
         appDisplay: Bool = false,
         muMuDisplayID: Int? = nil,
         localIME: Bool = true,
+        virtualDisplay: VirtualDisplaySpec? = nil,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -683,6 +703,7 @@ public actor ADBManager {
             appDisplay: appDisplay,
             muMuDisplayID: muMuDisplayID,
             localIME: localIME,
+            virtualDisplay: virtualDisplay,
             maxSize: maxSize,
             bitRate: bitRate,
             maxFps: maxFps,

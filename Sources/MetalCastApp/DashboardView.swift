@@ -23,6 +23,13 @@ public struct DashboardView: View {
     @ObservedObject var keyMap = KeyMapManager.shared
     @ObservedObject var fileCoordinator = FilePanelCoordinator.shared
 
+    @StateObject private var projectionGuard = ProjectionEditGuard()
+    private struct WindowAppEditor: Identifiable {
+        let id: UUID
+        let app: AndroidApp
+        let model: AppManagerModel
+    }
+    @State private var editingMirror: WindowAppEditor?
     @State private var showingDevice = false
     private var route: DashboardRoute {
         guard showingDevice, let device = session.selectedDevice else { return .allWindows }
@@ -66,6 +73,7 @@ public struct DashboardView: View {
 
     private func selectDevice(_ device: ADBDevice, tab: DeviceWorkspaceTab? = nil) {
         guard let current = session.devices.first(where: { $0.id == device.id }) else { return }
+        guard projectionGuard.leave() else { return }
         session.selectedDevice = current
         if let tab { workspaces[current.id, default: Workspace()].tab = tab }
         expandedToolsID = nil
@@ -181,6 +189,9 @@ public struct DashboardView: View {
         .sheet(isPresented: $showingScopeSheet) {
             ConfigurationScopeSheet()
         }
+        .sheet(item: $editingMirror) { editor in
+            AppProjectionSettingsSheet(app: editor.app, model: editor.model, session: session)
+        }
         .sheet(item: $diagnosticsSession) { mirror in
             SessionDiagnosticsSheet(mirror: mirror)
         }
@@ -191,7 +202,7 @@ public struct DashboardView: View {
     private var sidebarView: some View {
         VStack(spacing: 0) {
             // Primary Route: All Windows
-            Button(action: { showingDevice = false }) {
+            Button(action: { if projectionGuard.leave() { showingDevice = false } }) {
                 HStack(spacing: 9) {
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 14, weight: .semibold))
@@ -540,6 +551,16 @@ public struct DashboardView: View {
                         }
                         OverviewSessionRow(
                             mirror: mirror,
+                            onSettings: {
+                                if let app = mirror.projection?.app {
+                                    let model = session.appManager(for: device)
+                                    editingMirror = WindowAppEditor(id: mirror.id, app: app, model: model)
+                                    if model.catalog == nil { model.refresh(force: false) }
+                                } else {
+                                    selectDevice(device, tab: .settings)
+                                    settingsMode = .fullDevice
+                                }
+                            },
                             onDiagnose: { diagnosticsSession = mirror }
                         )
                     }
@@ -645,6 +666,7 @@ public struct DashboardView: View {
                     selection: Binding(get: { deviceTab }, set: { deviceTab = $0 }),
                     showBottomDivider: true,
                     onBeforeSelect: { target in
+                        guard target != deviceTab, projectionGuard.leave() else { return false }
                         if target == .settings {
                             settingsMode = mode == .applications ? .appMirror : .fullDevice
                         }
@@ -670,7 +692,7 @@ public struct DashboardView: View {
                 }
             case .settings:
                 DeviceSettingsView(session: session, device: device, settingsMode: $settingsMode,
-                                   showingScopeSheet: $showingScopeSheet, openApps: { selectDevice(device, tab: .apps) })
+                                   showingScopeSheet: $showingScopeSheet, guardEdits: projectionGuard)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1077,6 +1099,7 @@ public struct DashboardView: View {
     private struct OverviewSessionRow: View {
         @ObservedObject var mirror: MirrorSession
         var showStopButton: Bool = false
+        let onSettings: () -> Void
         let onDiagnose: () -> Void
         @State private var hovered = false
 
@@ -1116,6 +1139,8 @@ public struct DashboardView: View {
                         }
                     }
 
+                    Text(mirror.options.videoShortSummary)
+                        .font(.system(size: 11.5)).foregroundStyle(MCTheme.textSecondary).lineLimit(1)
                     Text(subtitleText)
                         .font(.system(size: 11.5))
                         .foregroundColor(MCTheme.textSecondary)
@@ -1158,6 +1183,9 @@ public struct DashboardView: View {
                         .buttonStyle(MCButtonStyle(.secondary, compact: true))
                         .disabled(!mirror.isStreaming)
 
+                    Button(action: onSettings) { Image(systemName: "slider.horizontal.3") }
+                        .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                        .help("投屏设置 · " + mirror.options.videoShortSummary)
                     Button(action: onDiagnose) {
                         Image(systemName: "waveform.path.ecg")
                             .font(.system(size: 12.5, weight: .medium))
@@ -1220,6 +1248,7 @@ public struct DashboardView: View {
 
     private func overrideAlertPill(_ text: String, isWarning: Bool) -> some View {
         Button {
+            guard projectionGuard.leave() else { return }
             settingsMode = .fullDevice
             deviceTab = .settings
         } label: {

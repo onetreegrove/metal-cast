@@ -41,7 +41,7 @@ extension MirrorPreferenceStore {
     static let recentPrefix = "MetalCast.RecentApps."
     static let aliasPrefix = "MetalCast.CopyAlias."
     static let installationsPrefix = "MetalCast.MuMuInstallations."
-    private static let devicePrefixes = [fullPrefix + "device.", appPrefix + "device.", instancesPrefix, recentPrefix]
+    private static let devicePrefixes = [fullPrefix + "device.", appPrefix + "device.", protectionPrefix, instancesPrefix, recentPrefix]
 
     func projectionIndex() -> [String: Set<String>] {
         var result: [String: Set<String>] = [:]

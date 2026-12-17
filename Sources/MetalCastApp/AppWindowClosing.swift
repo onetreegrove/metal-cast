@@ -117,7 +117,7 @@ extension SessionManager {
         guard !windows.isEmpty, windows.allSatisfy({ $0.device.id == device.id && isBound($0) && $0.canStop }) else { return }
         func policies() -> [UUID: AppWindowClosePolicy] {
             var result: [UUID: AppWindowClosePolicy] = [:]
-            for window in windows where window.isStreaming {
+            for window in windows where window.isStreaming && window.canStopProjectedApp {
                 guard let app = window.projection?.app else { continue }
                 result[window.id] = appOptions(for: device, app: app).closePolicy
             }

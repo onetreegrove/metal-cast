@@ -172,6 +172,16 @@ struct AppMirrorOptions: Codable, Equatable, Sendable {
     var selectedBitrate: UInt32 = 8_000_000
     var selectedCodec = "h264"
     var preferMuMuNativeDisplay = true
+    var display: AppDisplaySettings?
+    var layout: WindowDefaults?
+    var top: Bool?
+    var right: MirrorRightClickAction?
+    var invert: Bool?
+    var displaySettings: AppDisplaySettings {
+        var value = display ?? .legacy(selectedResolution)
+        if !preferMuMuNativeDisplay { value.source = .virtual }
+        return value
+    }
 
     // Optional backing fields keep v1 preferences decodable. Manual input
     // never enables bidirectional clipboard sync.
@@ -199,18 +209,14 @@ struct AppMirrorOptions: Codable, Equatable, Sendable {
 
     mutating func applyPreset(_ preset: MirrorQualityPreset) {
         guard let params = preset.parameters else { return }
+        display = nil
         selectedResolution = params.resolution
         selectedFps = params.fps
         selectedBitrate = params.bitrate
         selectedCodec = params.codec
     }
 
-    var shortSummary: String {
-        let res = selectedResolution == 0 ? "原生原画" : "\(selectedResolution)P"
-        let fps = selectedFps == 0 ? "自适应帧率" : "\(selectedFps) fps"
-        let mbps = "\(selectedBitrate / 1_000_000) Mbps"
-        return "\(res) · \(fps) · \(mbps) · \(VideoEncoders.name(selectedCodec))"
-    }
+    var shortSummary: String { ProjectionValues.app(self).summary }
 }
 
 /// Value snapshot. Only explicitly live settings are applied to an existing server.
@@ -235,6 +241,9 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
     var invertScroll = false
     var keyMapEnabled = true
     var presetID = "gameforpeace.json"
+    var layout: WindowDefaults?
+    var appDisplay: AppDisplaySettings?
+    var encodingLimit: UInt16 { appDisplay?.longEdge ?? selectedResolution }
 
     var clipboardAllowed: Bool { !readOnlyMode && clipboardSyncEnabled }
 
@@ -256,9 +265,9 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
     }
 
     var videoShortSummary: String {
-        let res = selectedResolution == 0 ? "原生原画" : "最长边 \(selectedResolution) px"
+        let res = encodingLimit == 0 ? "不限长边" : "最长边 \(encodingLimit) px"
         let fps = selectedFps == 0 ? "自适应帧率" : "\(selectedFps) fps"
-        let mbps = "\(selectedBitrate / 1_000_000) Mbps"
+        let mbps = ProjectionValues(bitrate: selectedBitrate).rateTitle
         return "\(res) · \(fps) · \(mbps) · \(VideoEncoders.name(selectedCodec))"
     }
 
@@ -268,13 +277,19 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
         result.selectedFps = appOptions.selectedFps
         result.selectedBitrate = appOptions.selectedBitrate
         result.selectedCodec = appOptions.selectedCodec
+        result.appDisplay = appOptions.displaySettings
+        result.layout = appOptions.layout
+        result.alwaysOnTop = appOptions.top == true
+        result.readOnlyMode = false
+        result.rightClickAction = appOptions.right ?? .back
+        result.invertScroll = appOptions.invert ?? false
         return result
     }
 
     func forAppDisplay() -> Self {
         var result = self
         result.isAudioEnabled = false
-        result.alwaysOnTop = false
+        if result.appDisplay == nil { result.alwaysOnTop = false }
         result.clipboardSyncEnabled = false
         result.stayAwake = false
         result.screenOffOnStart = false
@@ -296,11 +311,11 @@ struct MirrorPreferenceStore {
     static let fullPrefix = "MetalCast.MirrorOptions.v1."
     static let appPrefix = "MetalCast.AppMirrorOptions.v1."
 
-    private func key(_ device: ADBDevice?) -> String {
+    func key(_ device: ADBDevice?) -> String {
         Self.fullPrefix + (device.map { "device." + $0.serial } ?? "default")
     }
 
-    private func appKey(_ device: ADBDevice?) -> String {
+    func appKey(_ device: ADBDevice?) -> String {
         Self.appPrefix + (device.map { "device." + $0.serial } ?? "default")
     }
 
@@ -314,56 +329,9 @@ struct MirrorPreferenceStore {
         nonmutating set { defaults.set(newValue, forKey: Self.autoMuteAdditionalWindowsKey) }
     }
 
-    func hasCustomOptions(for device: ADBDevice) -> Bool {
-        defaults.data(forKey: key(device)) != nil
-    }
-
-    func hasCustomAppOptions(for device: ADBDevice) -> Bool {
-        defaults.data(forKey: appKey(device)) != nil
-    }
-
-    var hasGlobalDefaultAppOptions: Bool {
-        defaults.data(forKey: appKey(nil)) != nil
-    }
-
-    func resetOptions(for device: ADBDevice) {
-        defaults.removeObject(forKey: key(device))
-    }
-
-    func resetAppOptions(for device: ADBDevice) {
-        defaults.removeObject(forKey: appKey(device))
-    }
-
-    func save(_ options: MirrorLaunchOptions, for device: ADBDevice?) {
-        if let data = try? JSONEncoder().encode(options) {
-            defaults.set(data, forKey: key(device))
-        }
-    }
-
-    func saveAppOptions(_ options: AppMirrorOptions, for device: ADBDevice?) {
-        if let data = try? JSONEncoder().encode(options) {
-            defaults.set(data, forKey: appKey(device))
-        }
-    }
-
-    func loadAppOptions(for device: ADBDevice?) -> AppMirrorOptions {
-        if let data = defaults.data(forKey: appKey(device)),
-           let options = try? JSONDecoder().decode(AppMirrorOptions.self, from: data) {
-            return options
-        }
-        if device != nil {
-            return loadAppOptions(for: nil)
-        }
-        return AppMirrorOptions()
-    }
-
-    func load(for device: ADBDevice?) -> MirrorLaunchOptions {
-        if let data = defaults.data(forKey: key(device)),
-           let options = try? JSONDecoder().decode(MirrorLaunchOptions.self, from: data) {
-            return options
-        }
-        if device != nil { return load(for: nil) }
-
+    func legacyGlobalFull() -> MirrorLaunchOptions {
+        if let data = defaults.data(forKey: key(nil)),
+           let options = try? JSONDecoder().decode(MirrorLaunchOptions.self, from: data) { return options }
         // Read pre-multi-window preferences until the user saves a new default.
         var value = MirrorLaunchOptions()
         func setting<T>(_ name: String, _ fallback: T) -> T {

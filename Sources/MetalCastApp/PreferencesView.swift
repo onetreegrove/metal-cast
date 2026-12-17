@@ -6,13 +6,15 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
     case globalDefaults
     case screenshots
     case shortcuts
+    case management
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
         case .general: return "通用与外观"
-        case .globalDefaults: return "默认投屏画质"
+        case .globalDefaults: return "投屏方案"
+        case .management: return "配置管理"
         case .screenshots: return "截图保存"
         case .shortcuts: return "快捷键"
         }
@@ -24,6 +26,7 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
         case .globalDefaults: return "rectangle.on.rectangle"
         case .screenshots: return "camera"
         case .shortcuts: return "keyboard"
+        case .management: return "externaldrive"
         }
     }
 }
@@ -31,6 +34,10 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
 /// Shared by the control center and Settings, never persisted as a device preference.
 @MainActor
 final class PreferencesNavigation: ObservableObject {
+    static let shared = PreferencesNavigation()
+    let guardEdits = ProjectionEditGuard()
+    @Published var mode = ProjectionMode.app
+    @Published var request = UUID()
     @Published var selected: PreferencesTab
 
     init(_ selected: PreferencesTab = .general) {
@@ -64,43 +71,49 @@ public struct PreferencesView: View {
             sidebar
             Rectangle().fill(MCTheme.border).frame(width: 1)
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 12) {
-                    Text(navigation.selected.title)
-                        .font(.system(size: 20, weight: .bold))
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    if navigation.selected == .shortcuts {
-                        shortcutSearch
-                    } else {
-                        Label("更改自动保存", systemImage: "checkmark.circle")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(MCTheme.textSecondary)
-                    }
-                }
-                .frame(height: 30)
-                .padding(.horizontal, 26)
-                .padding(.top, 22)
-                .padding(.bottom, 14)
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        switch navigation.selected {
-                        case .general: generalTab
-                        case .globalDefaults: globalDefaultsTab
-                        case .screenshots: screenshotsTab
-                        case .shortcuts: PreferencesShortcuts(query: shortcutQuery)
+                if navigation.selected == .globalDefaults {
+                    ProjectionLibraryView(session: session, navigation: navigation)
+                        .id(navigation.request)
+                } else {
+                    HStack(spacing: 12) {
+                        Text(navigation.selected.title)
+                            .font(.system(size: 20, weight: .bold))
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        if navigation.selected == .shortcuts {
+                            shortcutSearch
+                        } else if navigation.selected != .management {
+                            Label("更改自动保存", systemImage: "checkmark.circle")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MCTheme.textSecondary)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 30)
                     .padding(.horizontal, 26)
-                    .padding(.top, 4)
-                    .padding(.bottom, navigation.selected == .shortcuts ? 10 : 22)
+                    .padding(.top, 22)
+                    .padding(.bottom, 14)
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            switch navigation.selected {
+                            case .general: generalTab
+                            case .globalDefaults: EmptyView()
+                            case .management: managementTab
+                            case .screenshots: screenshotsTab
+                            case .shortcuts: PreferencesShortcuts(query: shortcutQuery)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 26)
+                        .padding(.top, 4)
+                        .padding(.bottom, navigation.selected == .shortcuts ? 10 : 22)
+                    }
+                    .id(navigation.selected)
                 }
-                .id(navigation.selected)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(minWidth: 680, idealWidth: 728, maxWidth: 920, minHeight: 380, idealHeight: 444, maxHeight: 680)
+        .frame(minWidth: 680, idealWidth: 974, maxWidth: 1320, minHeight: 380, idealHeight: 626, maxHeight: 940)
         .foregroundStyle(MCTheme.textPrimary)
         .background(MCTheme.windowBackground)
         .onChange(of: navigation.selected) { _ in shortcutQuery = "" }
@@ -118,7 +131,7 @@ public struct PreferencesView: View {
             ForEach(PreferencesTab.allCases) { tab in
                 let selected = tab == navigation.selected
                 Button {
-                    navigation.selected = tab
+                    if !selected && navigation.guardEdits.leave() { navigation.selected = tab }
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: tab.icon)
@@ -210,17 +223,19 @@ public struct PreferencesView: View {
     }
 
     @ViewBuilder
-    private var globalDefaultsTab: some View {
-        note("下次投屏时生效。已单独配置的设备和正在投屏的窗口会保留当前画质。")
-        qualitySection("整机投屏", icon: "iphone",
-                       summary: session.globalDefaultFullOptions.videoShortSummary,
-                       selection: Binding(get: { session.globalDefaultFullOptions.qualityPreset },
-                                          set: { session.globalDefaultFullOptions.applyPreset($0) }))
-        qualitySection("应用投屏", icon: "square.stack",
-                       summary: session.globalDefaultAppOptions.shortSummary,
-                       selection: Binding(get: { session.globalDefaultAppOptions.qualityPreset },
-                                          set: { session.globalDefaultAppOptions.applyPreset($0) }))
-        note("设备可在「投屏设置」中调整，单个应用与分身可在「应用管理」中独立设置。")
+    private var managementTab: some View {
+        let state = session.preferences.snapshot()
+        if let legacy = session.preferences.defaults.dictionary(forKey: MirrorPreferenceStore.backupKey) {
+            let migrated = state.links.filter { $0.value.legacy }
+            let instances = legacy.filter { $0.key.hasPrefix(MirrorPreferenceStore.instancesPrefix) }
+                .compactMap { $0.value as? [String: Data] }.reduce(0) { $0 + $1.count }
+            sectionTitle("旧版配置迁移")
+            note("已备份旧设置，保留了 \(instances) 份应用记录。\(migrated.count) 份设备配置待复核。打开设备投屏设置，可将与上级相同的项目恢复跟随。")
+            ForEach(migrated.keys.sorted { ($0.serial, $0.mode.title) < ($1.serial, $1.mode.title) }, id: \.self) { target in
+                let online = session.devices.contains { $0.serial == target.serial && $0.state == .device }
+                note("\(target.serial) · \(target.mode.title) · \(migrated[target]?.custom.count ?? 0) 项旧版独立值" + (online ? "" : " · 未连接"))
+            }
+        }
         MCCard(padding: 14) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -234,39 +249,7 @@ public struct PreferencesView: View {
         }
     }
 
-    private func qualitySection(_ title: String, icon: String, summary: String,
-                                selection: Binding<MirrorQualityPreset>) -> some View {
-        MCCard(padding: 15) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Image(systemName: icon).foregroundStyle(MCTheme.accent)
-                    sectionTitle(title)
-                    if selection.wrappedValue == .custom {
-                        MCPillBadge("自定义", tone: .neutral)
-                    }
-                    Spacer(minLength: 0)
-                    Text(summary)
-                        .font(.system(size: 11.5))
-                        .monospacedDigit()
-                        .foregroundStyle(MCTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                MCSegmentedControl(
-                    options: MirrorQualityPreset.allCases.compactMap { preset in
-                        guard let values = preset.parameters else { return nil }
-                        let size = values.resolution == 0 ? "原生" : "\(values.resolution)P"
-                        return .init("\(preset.title) · \(size)", value: preset)
-                    },
-                    selection: selection
-                )
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("\(title)默认画质")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var screenshotsTab: some View {
+    @ViewBuilder private var screenshotsTab: some View {
         let directory = session.resolvedScreenshotDirectoryURL
         let custom = session.hasValidCustomScreenshotDirectory
         let canReset = !session.screenshotDirectoryPath.isEmpty
@@ -554,7 +537,7 @@ public struct ConfigurationScopeSheet: View {
             Text("设置生效范围")
                 .font(.system(size: 18, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
-            Text("优先采用本次选择，再按项目依次使用应用独立设置、设备设置和全局默认值。")
+            Text("每项设置独立继承。单独调整的值优先，设备只读保护始终有效。")
                 .font(.system(size: 12.5))
                 .foregroundStyle(MCTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -562,11 +545,11 @@ public struct ConfigurationScopeSheet: View {
                 VStack(spacing: 0) {
                     scope("本机偏好", "外观、菜单栏、静音偏好和截图目录由这台 Mac 上的所有设备共用。")
                     Divider()
-                    scope("默认投屏画质", "整机投屏和应用投屏各有一份默认值。下次启动时生效，保留已单独设置的设备配置。")
+                    scope("投屏方案", "整机和应用各有独立的默认方案。设备可直接指定方案，也可跟随星标默认。")
                     Divider()
                     scope("设备设置", "在控制中心选中设备后设置。画质在下次投屏时生效。应用窗口的中文输入与粘贴、关闭策略立即生效。")
                     Divider()
-                    scope("应用设置", "应用管理 → … → 应用投屏设置。按设备、用户和包名长期保存，原应用和分身互不影响。")
+                    scope("应用设置", "默认跟随设备的应用设置。直接指定方案将跳过设备的单独调整。原应用和分身各自保存。")
                     Divider()
                     scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。窗口位置和大小按设备与应用实例记忆。")
                 }

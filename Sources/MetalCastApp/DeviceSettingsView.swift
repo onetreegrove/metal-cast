@@ -2,8 +2,28 @@ import MetalCastCore
 import SwiftUI
 
 enum SettingsConfigMode: Int, CaseIterable, Hashable {
-    case fullDevice = 0
-    case appMirror = 1
+    case fullDevice, appMirror
+    var mode: ProjectionMode { self == .fullDevice ? .full : .app }
+}
+
+@MainActor
+final class ProjectionEditGuard: ObservableObject {
+    var shouldLeave: (() -> Bool)?
+    func leave() -> Bool { shouldLeave?() ?? true }
+
+    static func resolve(save: () -> Bool, discard: () -> Void = {}) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "要保存投屏设置的更改吗？"
+        alert.informativeText = "放弃后将丢失当前草稿。"
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "放弃更改")
+        alert.addButton(withTitle: "继续编辑").keyEquivalent = "\u{1b}"
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return save()
+        case .alertSecondButtonReturn: discard(); return true
+        default: return false
+        }
+    }
 }
 
 struct DeviceSettingsView: View {
@@ -11,492 +31,418 @@ struct DeviceSettingsView: View {
     let device: ADBDevice
     @Binding var settingsMode: SettingsConfigMode
     @Binding var showingScopeSheet: Bool
-    let openApps: () -> Void
-    @State private var detectedMuMu = false
-
-    private func confirmStop(_ mirrors: [MirrorSession]) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "更改权限需要停止 \(device.mirrorTitle) 的 \(mirrors.count) 个窗口"
-        let names = mirrors.map(\.title).joined(separator: "\n")
-        alert.informativeText = "\(names)\n连点和录制会结束，虚拟屏内的任务可能丢失。请先保存内容。"
-        alert.addButton(withTitle: "停止投屏并更改")
-        alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
-    }
-
-    private var full: Binding<MirrorLaunchOptions> {
-        Binding(get: { session.options }, set: { session.updateFullOptions($0, for: device, confirm: confirmStop) })
-    }
-
-    private var app: Binding<AppMirrorOptions> {
-        Binding(get: { session.appOptions }, set: { session.updateAppOptions($0, for: device) })
-    }
-
-    private var isMuMu: Bool {
-        session.cachedCatalog(for: device).map { $0.profile == .muMu } ?? detectedMuMu
-    }
+    let guardEdits: ProjectionEditGuard
+    @State private var detectedMuMu: Bool?
 
     var body: some View {
-        let isAppConfig = settingsMode == .appMirror
-        let activePreset = isAppConfig ? session.appOptions.qualityPreset : session.options.qualityPreset
-        let hasCustom = isAppConfig ? session.hasCustomAppOptionsForSelectedDevice : session.hasCustomFullOptionsForSelectedDevice
-
-        let dimensionHint: String = {
-            if !isAppConfig {
-                switch session.options.selectedResolution {
-                case 720: return "最长边限制 720 px"
-                case 1080: return "最长边限制 1080 px"
-                default: return "保持手机主屏原始分辨率"
-                }
-            } else if isMuMu && session.appOptions.preferMuMuNativeDisplay {
-                switch session.appOptions.selectedResolution {
-                case 720: return "独立屏长边上限 1280 px"
-                case 1080: return "独立屏长边上限 1920 px"
-                default: return "保留 MuMu 独立屏原生比例"
-                }
-            } else {
-                switch session.appOptions.selectedResolution {
-                case 720: return "虚拟屏 720 × 1280 · 300 dpi"
-                case 1080: return "虚拟屏 1080 × 1920 · 420 dpi"
-                default: return "沿用设备原生尺寸与密度"
-                }
-            }
-        }()
-
-        return ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    MCSegmentedControl(
-                        options: [
-                            .init("整机投屏配置", value: SettingsConfigMode.fullDevice),
-                            .init("应用投屏配置", value: SettingsConfigMode.appMirror)
-                        ],
-                        selection: $settingsMode
-                    )
-                    .frame(width: 248)
-
-                    MCPillBadge(
-                        isAppConfig ? "仅本设备 · 应用默认" : "仅本设备 · 整机投屏",
-                        tone: .accent
-                    )
-
-                    Spacer(minLength: 8)
-
-                    if hasCustom {
-                        Button("恢复全局默认") {
-                            if isAppConfig {
-                                session.updateAppOptions(nil, for: device)
-                            } else {
-                                session.updateFullOptions(nil, for: device, confirm: confirmStop)
-                            }
-                        }
-                        .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                    }
-
-                    DefaultQualityLink()
-                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                }
-
-                // Quality Preset Bar
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("画质方案")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(MCTheme.textPrimary)
-                        Text("下次连接生效 · 不改动只读或剪贴板权限")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(MCTheme.accent)
-                    }
-                    Spacer(minLength: 8)
-                    MCSegmentedControl(
-                        options: MirrorQualityPreset.allCases.map { .init($0.title, value: $0) },
-                        selection: Binding(
-                            get: { activePreset },
-                            set: { preset in
-                                guard preset != .custom else { return }
-                                if isAppConfig {
-                                    var next = session.appOptions
-                                    next.applyPreset(preset)
-                                    app.wrappedValue = next
-                                } else {
-                                    var next = session.options
-                                    next.applyPreset(preset)
-                                    full.wrappedValue = next
-                                }
-                            }
-                        )
-                    )
-                    .frame(width: 344)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(MCTheme.accentSoft, in: RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
-                        .strokeBorder(MCTheme.accentBorder, lineWidth: 1)
-                )
-
-                // 2-Column Settings Grid
-                HStack(alignment: .top, spacing: 14) {
-                    MCCard(padding: 15) {
-                        VStack(alignment: .leading, spacing: 11) {
-                            HStack {
-                                Text("画面与视频编码")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundColor(MCTheme.textPrimary)
-                                Spacer()
-                                MCPillBadge("下次投屏生效", tone: .neutral)
-                            }
-
-                            if isAppConfig && isMuMu {
-                                labeledSegment("默认屏幕来源") {
-                                    MCSegmentedControl(
-                                        options: [
-                                            .init("优先 MuMu 独立屏", value: true),
-                                            .init("scrcpy 虚拟屏", value: false)
-                                        ],
-                                        selection: app.preferMuMuNativeDisplay
-                                    )
-                                }
-                                Text("两种屏幕都支持跳转。点工具栏「切换应用」可选择其他屏幕上的任务，或切回原应用。")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(MCTheme.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text("画面尺寸")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundColor(MCTheme.textSecondary)
-                                    Spacer()
-                                    Text(dimensionHint)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundColor(MCTheme.textTertiary)
-                                }
-                                MCSegmentedControl(
-                                    options: [
-                                        .init("原生原画", value: UInt16(0)),
-                                        .init("1080P 档", value: UInt16(1080)),
-                                        .init("720P 档", value: UInt16(720))
-                                    ],
-                                    selection: isAppConfig ? app.selectedResolution : full.selectedResolution
-                                )
-                            }
-
-                            labeledSegment("最大帧率（静止画面自动降频省电）") {
-                                MCSegmentedControl(
-                                    options: [
-                                        .init("自适应", value: UInt16(0)),
-                                        .init("30 fps", value: UInt16(30)),
-                                        .init("60 fps", value: UInt16(60)),
-                                        .init("120 fps", value: UInt16(120))
-                                    ],
-                                    selection: isAppConfig ? app.selectedFps : full.selectedFps
-                                )
-                            }
-
-                            labeledSegment("目标码率") {
-                                MCSegmentedControl(
-                                    options: [
-                                        .init("8 Mbps", value: UInt32(8_000_000)),
-                                        .init("16 Mbps", value: UInt32(16_000_000)),
-                                        .init("32 Mbps", value: UInt32(32_000_000))
-                                    ],
-                                    selection: isAppConfig ? app.selectedBitrate : full.selectedBitrate
-                                )
-                            }
-
-                            videoEncoding(isAppConfig ? app.selectedCodec : full.selectedCodec)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-
-                    MCCard(padding: 15) {
-                        if isAppConfig {
-                            appIsolationBoundariesCard
-                        } else {
-                            fullDeviceAdvancedControlsCard
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-
-                HStack {
-                    let source = hasCustom ? "本设备已单独设置。" : "当前沿用默认投屏画质。"
-                    Text(isAppConfig ? source + "可在「应用管理 → …」为应用和分身单独设置。" : source)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(MCTheme.textTertiary)
-                    Spacer()
-                    Button("设置生效范围") {
-                        showingScopeSheet = true
-                    }
-                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                }
-                .padding(.horizontal, 4)
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 18)
-        }
-        .task(id: isAppConfig) {
-            guard isAppConfig, session.canManageApps(on: device), session.cachedCatalog(for: device) == nil else { return }
-            let result = try? await session.appService.hasMuMuCloner(device)
-            if !Task.isCancelled { detectedMuMu = result == true }
-        }
-    }
-
-    private func videoEncoding(_ requested: Binding<String>) -> some View {
-        let available = session.videoEncoders[device.id]
-        return labeledSegment("Android 视频编码（Mac 使用 VideoToolbox 解码）") {
-            if let available, !available.h264 || !available.h265 {
-                if let codec = available.resolved(requested.wrappedValue) {
-                    HStack {
-                        MCPillBadge(VideoEncoders.name(codec), tone: .accent)
-                        Text("此设备的所有画质预设都使用该编码。")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(MCTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    Text(VideoEncoders.noCompatibleCodec)
-                        .font(.system(size: 12)).foregroundStyle(MCTheme.warning)
-                }
-            } else {
-                MCSegmentedControl(
-                    options: [
-                        .init("H.264（高兼容）", value: "h264"),
-                        .init("H.265（省带宽）", value: "h265")
-                    ],
-                    selection: requested
-                )
-                if requested.wrappedValue == "h265" {
-                    Text("首帧前若 H.265 编码失败，将用 H.264 重试一次。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MCTheme.textSecondary)
-                }
-            }
-        }
-    }
-
-    private var appIsolationBoundariesCard: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            Text("关闭应用投屏窗口时")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(MCTheme.textPrimary)
-            MCSegmentedControl(
-                options: AppWindowClosePolicy.allCases.map { .init($0.title, value: $0) },
-                selection: app.closePolicy
-            )
-            Text("应用单独设置的关闭方式优先。关闭应用会强制停止该用户下的应用，其他屏幕上的同一应用也会退出，未保存内容可能丢失。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(session.appOptions.closePolicy == .stopApp ? MCTheme.warning : MCTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Divider()
-
-            flatSwitchRow(
-                title: "允许中文输入与 ⌘V 粘贴",
-                description: "保存后立即生效，可为应用或分身单独设置。手动输入或粘贴会覆盖手机剪贴板。",
-                isOn: app.allowClipboardPaste
-            )
-            .background(MCTheme.cardSubtle, in: RoundedRectangle(cornerRadius: MCRadius.control))
-
+        VStack(spacing: 12) {
             HStack {
-                Text("应用窗口安全与输入边界")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(MCTheme.textPrimary)
+                MCSegmentedControl(options: SettingsConfigMode.allCases.map { .init($0.mode.title, value: $0) },
+                    selection: Binding(get: { settingsMode }, set: {
+                        if $0 != settingsMode && guardEdits.leave() { settingsMode = $0 }
+                    })).frame(width: 217)
                 Spacer()
-                MCPillBadge(isMuMu ? "按窗口管理" : "自动隔离", tone: .accent)
+                Button("设置生效范围") { showingScopeSheet = true }.buttonStyle(MCButtonStyle(.ghost, compact: true))
             }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("• 应用投屏不转发音频、不自动同步剪贴板、不接管物理屏电源与整机键鼠映射。")
-                Text("• 窗口几何与停靠栏布局按「设备 + Android 用户 ID + 包名」分别记忆。")
-                Text("• 断线、重连、切换整机投屏或退出 MetalCast 时，不会强制停止应用。")
-            }
-            .font(.system(size: 12))
-            .foregroundColor(MCTheme.textSecondary)
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(MCTheme.cardSubtle, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-            )
-
-            Spacer(minLength: 8)
-
-            Button {
-                openApps()
-            } label: {
-                HStack {
-                    Text("前往「应用管理」设置单个应用")
-                    Spacer()
-                    Image(systemName: "arrow.right")
-                }
-            }
-            .buttonStyle(MCButtonStyle(.secondary))
+            ProjectionTargetEditor(session: session, device: device, mode: settingsMode.mode,
+                detectedMuMu: detectedMuMu, guardEdits: guardEdits)
+                .id("\(device.id)-\(settingsMode.rawValue)-\(session.generation ?? 0)")
+        }
+        .padding(.horizontal, 21).padding(.vertical, 14)
+        .task(id: settingsMode == .appMirror ? device.id : nil) {
+            detectedMuMu = nil
+            guard settingsMode == .appMirror, session.canManageApps(on: device), session.cachedCatalog(for: device) == nil else { return }
+            let found = try? await session.appService.hasMuMuCloner(device)
+            if !Task.isCancelled { detectedMuMu = found }
         }
     }
-
-    private var fullDeviceAdvancedControlsCard: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                Text("音频、电源与安全权限")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(MCTheme.textPrimary)
-                Spacer()
-                MCPillBadge("整机专属", tone: .warning)
-            }
-
-            flatInsetGroup {
-                flatSwitchRow(
-                    title: "低延迟音频转发",
-                    description: "将手机媒体与游戏音频通过 Mac 播放",
-                    isOn: full.isAudioEnabled
-                )
-                flatDivider
-                flatSwitchRow(
-                    title: "手机端保留发声 (Android 13+)",
-                    description: "转发系统媒体音频时同时保留手机扬声器外放",
-                    isOn: full.audioDuplicate
-                )
-                .disabled(!session.options.isAudioEnabled || session.options.audioSource == .mic)
-                .opacity((!session.options.isAudioEnabled || session.options.audioSource == .mic) ? 0.45 : 1.0)
-                flatDivider
-                flatSwitchRow(
-                    title: "启动后自动物理息屏（省电降温）",
-                    description: "保持唤醒，电脑端继续流畅渲染与触控",
-                    isOn: full.screenOffOnStart
-                )
-                .disabled(session.options.readOnlyMode)
-                .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                flatDivider
-                flatSwitchRow(
-                    title: "保持手机常亮 / 关窗自动息屏",
-                    description: "投屏期间阻止设备自动休眠锁屏",
-                    isOn: full.stayAwake
-                )
-                .disabled(session.options.readOnlyMode)
-                .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                flatDivider
-                flatSwitchRow(
-                    title: "关闭投屏时自动锁屏息屏",
-                    description: "结束整机投屏或关窗时熄灭手机屏幕",
-                    isOn: full.powerOffOnClose
-                )
-                .disabled(session.options.readOnlyMode)
-                .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                flatDivider
-                flatSwitchRow(
-                    title: "默认置顶整机窗口",
-                    description: "新开的整机窗口默认置顶，也可在窗口工具栏临时调整",
-                    isOn: full.alwaysOnTop
-                )
-                flatDivider
-                flatSwitchRow(
-                    title: "显示触摸位置",
-                    description: "下次整机投屏时在手机上显示触摸点",
-                    isOn: full.showTouches
-                )
-                .disabled(session.options.readOnlyMode)
-                flatDivider
-                flatSwitchRow(
-                    title: "只读投屏保护模式（变更需停窗确认）",
-                    description: "禁用触控、剪贴板、键位与拖放，文件管理仍可用",
-                    isOn: full.readOnlyMode
-                )
-                flatDivider
-                flatSwitchRow(
-                    title: "双向剪贴板自动同步（变更需停窗确认）",
-                    description: "多窗时仅当前焦点窗口拥有同步租约",
-                    isOn: full.clipboardSyncEnabled
-                )
-                .disabled(session.options.readOnlyMode)
-                .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-                flatDivider
-                flatSwitchRow(
-                    title: "反转垂直滚轮方向（立即生效）",
-                    description: "切换投屏窗口内的垂直滚轮方向",
-                    isOn: full.invertScroll
-                )
-                .disabled(session.options.readOnlyMode)
-                .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-            }
-
-            HStack(spacing: 10) {
-                labeledSegment("音频来源") {
-                    MCSegmentedControl(
-                        options: MirrorAudioSource.allCases.map { .init($0.title, value: $0) },
-                        selection: full.audioSource
-                    )
-                }
-                .disabled(!session.options.isAudioEnabled)
-                .opacity(session.options.isAudioEnabled ? 1.0 : 0.45)
-
-                labeledSegment("右键手势（立即生效）") {
-                    MCSegmentedControl(
-                        options: MirrorRightClickAction.allCases.map { .init($0.title, value: $0) },
-                        selection: full.rightClickAction
-                    )
-                }
-                .disabled(session.options.readOnlyMode)
-                .opacity(session.options.readOnlyMode ? 0.45 : 1.0)
-            }
-
-            labeledSegment("采集方向锁定") {
-                MCSegmentedControl(
-                    options: MirrorCaptureOrientation.allCases.map { .init($0.title, value: $0) },
-                    selection: full.captureOrientation
-                )
-            }
-        }
-    }
-
-    private func labeledSegment<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(MCTheme.textSecondary)
-            content()
-        }
-    }
-
-    private func flatSwitchRow(title: String, description: String, isOn: Binding<Bool>) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(MCTheme.textPrimary)
-                Text(description)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(MCTheme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            Toggle("", isOn: isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7.5)
-    }
-
 }
 
-private struct DefaultQualityLink: View {
-    @EnvironmentObject private var preferences: PreferencesNavigation
-    @Environment(\.self) private var environment
+private struct TargetDraft: Equatable {
+    var link: ProjectionLink
+    var protected: Bool
+}
 
-    var body: some View {
-        Button("默认投屏画质") {
-            preferences.selected = .globalDefaults
-            if #available(macOS 14, *) {
-                environment.openSettings()
-            } else {
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-            }
+@MainActor
+struct ProjectionTargetEditor: View {
+    @ObservedObject var session: SessionManager
+    let device: ADBDevice
+    let mode: ProjectionMode
+    var app: AndroidApp?
+    var model: AppManagerModel?
+    var detectedMuMu: Bool?
+    var guardEdits: ProjectionEditGuard?
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.self) private var environment
+    @State private var draft: TargetDraft
+    @State private var original: TargetDraft
+    @State private var history: [TargetDraft] = []
+    @State private var picking = false
+    @State private var error = ""
+    @State private var generation: UInt64?
+    @State private var installation: MuMuInstallation?
+    @State private var profileSerial: UInt64?
+
+    init(session: SessionManager, device: ADBDevice, mode: ProjectionMode,
+         app: AndroidApp? = nil, model: AppManagerModel? = nil, detectedMuMu: Bool? = nil,
+         guardEdits: ProjectionEditGuard? = nil) {
+        self.session = session
+        self.device = device
+        self.mode = mode
+        self.app = app
+        self.model = model
+        self.detectedMuMu = detectedMuMu
+        self.guardEdits = guardEdits
+        let link = app.map { session.overrides(for: $0, on: device).binding } ?? session.preferences.deviceLink(device.serial, mode)
+        let initial = TargetDraft(link: link, protected: session.preferences.protected(device.serial))
+        _draft = State(initialValue: initial)
+        _original = State(initialValue: initial)
+        _generation = State(initialValue: session.generation)
+        if let app {
+            _installation = State(initialValue: model?.catalog?.muMuInstallations[app.id])
+            _profileSerial = State(initialValue: model?.catalog?.profileSerials[app.space.user])
         }
     }
+
+    private var target: ProjectionTarget { .init(serial: device.serial, mode: mode, appID: app?.id) }
+    private var library: ProjectionLibrary { session.preferences.library() }
+    private var parent: ProjectionLink { session.preferences.deviceLink(device.serial, mode) }
+    private var followsDevice: Bool { app != nil && draft.link.profileID == nil }
+    private var dirty: Bool { draft != original }
+    private var saved: TargetDraft {
+        let link = app.map { session.overrides(for: $0, on: device).binding } ?? parent
+        return TargetDraft(link: link, protected: session.preferences.protected(device.serial))
+    }
+
+    private var validTarget: Bool {
+        guard session.generation == generation, session.canManageApps(on: device) else { return false }
+        guard let app else { return session.selectedDevice?.id == device.id }
+        guard let model, model.canChange, let catalog = model.catalog,
+              catalog.user == app.space.parent, !catalog.isUnavailable(app), app.canLaunch,
+              installation == catalog.muMuInstallations[app.id], profileSerial == catalog.profileSerials[app.space.user],
+              let current = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }) else { return false }
+        return current.canLaunch && app.versionCode == current.versionCode
+    }
+
+    private var mirror: MirrorSession? {
+        if app == nil && mode == .app { return nil }
+        return session.session(for: device, app: app)
+    }
+
+    private var baseline: ProjectionValues {
+        if followsDevice { return library.resolve(.app, parent) }
+        return library.resolve(mode, ProjectionLink(profileID: draft.link.profileID))
+    }
+
+    private var effective: ProjectionValues { baseline.merging(draft.link.custom) }
+
+    private func edit(_ change: (inout TargetDraft) -> Void) {
+        var next = draft
+        change(&next)
+        guard next != draft else { return }
+        history = Array(history.suffix(49)) + [draft]
+        draft = next
+        error = ""
+    }
+
+    var body: some View {
+        let deviceLink = parent
+        let library = library
+        let inheritedName = library.profile(mode, app == nil ? nil : deviceLink.profileID)?.name ?? "基础值"
+        let follow = (app == nil ? "跟随全局" : "跟随设备") + " · " + inheritedName
+        let name = draft.link.profileID.map { library.profile(mode, $0)?.name ?? "方案已删除，请重新选择" } ?? follow
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Button { picking.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.stack")
+                        Text(name).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                }.buttonStyle(MCButtonStyle(.secondary, compact: true))
+                    .popover(isPresented: $picking) {
+                        ProjectionChooser(library: library, mode: mode, follow: follow, selected: draft.link.profileID) { id in
+                            picking = false
+                            choose(id)
+                        }
+                    }
+                if draft.link.custom.count > 0 { MCPillBadge("单独 \(draft.link.custom.count) 项", tone: .accent).fixedSize() }
+                Spacer(minLength: 0)
+                Button("管理方案") { openLibrary() }.buttonStyle(MCButtonStyle(.ghost, compact: true))
+                Menu {
+                    Button("另存为新方案…", action: saveAs).disabled(effective.validationError != nil)
+                    Button("与上级相同的项恢复跟随") {
+                        let base = baseline
+                        edit { $0.link.custom = $0.link.custom.differing(from: base); $0.link.legacy = false }
+                    }.disabled(draft.link.custom.count == 0)
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("另存为方案或恢复跟随")
+            }
+            if draft.link.legacy {
+                Text("旧版独立值已保留，可通过更多菜单将相同项恢复跟随。").font(.caption).foregroundStyle(MCTheme.warning)
+            }
+            if app == nil {
+                HStack {
+                    Toggle("设备只读保护", isOn: Binding(get: { draft.protected }, set: { enabled in edit { $0.protected = enabled } }))
+                        .toggleStyle(.switch).controlSize(.small)
+                    Text("同时限制整机控制和应用投屏，不影响文件管理。")
+                        .font(.caption).foregroundStyle(MCTheme.textSecondary)
+                }.font(.callout)
+            } else if draft.protected {
+                Text("设备只读保护已开启，暂时无法启动应用投屏。").foregroundStyle(MCTheme.warning).font(.caption)
+            }
+            ProjectionFieldsView(mode: mode, base: baseline, patch: Binding(get: { draft.link.custom }, set: { value in
+                edit { $0.link.custom = value }
+            }), source: "方案", devicePatch: followsDevice ? deviceLink.custom : nil,
+                protected: draft.protected, isMuMu: session.cachedCatalog(for: device).map { $0.profile == .muMu } ?? detectedMuMu,
+                encoders: session.videoEncoders[device.id])
+            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(MCTheme.warning) }
+            if !validTarget { Text("设备或应用状态已变化，请刷新后重新打开设置。").font(.caption).foregroundStyle(MCTheme.warning) }
+            Divider()
+            footer
+        }
+        .background {
+            if dirty, let guardEdits { ProjectionCloseGate(edits: guardEdits).frame(width: 0, height: 0) }
+        }
+        .onChange(of: dirty) { active in
+            guardEdits?.shouldLeave = active ? {
+                !dirty || ProjectionEditGuard.resolve(save: { save() }, discard: { cancel() })
+            } : nil
+        }
+        .onChange(of: saved) { next in
+            if !dirty { original = next; draft = next; history = [] }
+        }
+        .onDisappear { guardEdits?.shouldLeave = nil }
+        .onExitCommand {
+            if let guardEdits { _ = guardEdits.leave() }
+            else { cancel() }
+        }
+        .interactiveDismissDisabled(dirty)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button { if let last = history.popLast() { draft = last } } label: { Image(systemName: "arrow.uturn.backward") }
+                .keyboardShortcut("z").disabled(history.isEmpty).help("撤销草稿更改")
+                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+            Button("恢复全部跟随") { edit { $0.link = .init() } }.disabled(draft.link.isEmpty)
+                .buttonStyle(MCButtonStyle(.ghost, compact: true))
+            Spacer(minLength: 0)
+            if let mirror {
+                Button("保存并重连…") { launch(mirror) }
+                    .disabled(!mirror.isStreaming || !validTarget || draft.protected && app != nil || effective.validationError != nil)
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
+            } else if app != nil {
+                Button("保存并投屏") { launch(nil) }
+                    .disabled(!validTarget || draft.protected || effective.validationError != nil)
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
+            }
+            Button(app == nil ? "放弃" : "取消") { cancel() }
+                .buttonStyle(MCButtonStyle(.secondary, compact: true)).disabled(!dirty && app == nil)
+            Button(app == nil ? "保存更改" : "保存") {
+                if save(), app != nil { dismiss() }
+            }.keyboardShortcut("s").disabled(!dirty || !validTarget || effective.validationError != nil)
+                .buttonStyle(MCButtonStyle(.primary, compact: true))
+        }
+    }
+
+    private func cancel() {
+        if app != nil {
+            if !dirty || ProjectionEditGuard.resolve(save: { save() }) { dismiss() }
+        } else {
+            draft = saved
+            original = draft
+            error = ""
+            history = []
+        }
+    }
+
+    private func choose(_ id: UUID?) {
+        guard id != draft.link.profileID else { return }
+        var clear = false
+        if draft.link.custom.count > 0 {
+            let alert = NSAlert()
+            alert.messageText = "切换方案时保留 \(draft.link.custom.count) 项单独设置吗？"
+            alert.informativeText = "保留的项目继续使用自己的值，其他项目将跟随新选择。"
+            alert.addButton(withTitle: "保留调整")
+            alert.addButton(withTitle: "清除调整")
+            alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+            let result = alert.runModal()
+            guard result != .alertThirdButtonReturn else { return }
+            clear = result == .alertSecondButtonReturn
+        }
+        edit {
+            if clear { $0.link = .init() }
+            $0.link.profileID = id
+        }
+    }
+
+    private func openLibrary() {
+        let navigation = PreferencesNavigation.shared
+        guard navigation.guardEdits.leave() else { return }
+        navigation.selected = .globalDefaults
+        navigation.mode = mode
+        navigation.request = UUID()
+        if #available(macOS 14, *) { environment.openSettings() }
+        else { NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) }
+    }
+
+    private func saveAs() {
+        let old = session.projectionSnapshot()
+        let alert = NSAlert()
+        alert.messageText = "另存为\(mode.title)方案"
+        alert.informativeText = "复制当前最终值，包含尚未保存的调整。原来的跟随关系保持不变。"
+        let field = NSTextField(string: old.library.uniqueName((app?.name ?? device.model ?? "我的") + "方案", mode: mode))
+        field.frame = NSRect(x: 0, y: 0, width: 270, height: 24)
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "创建")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        var next = old
+        guard next.library.put(.init(mode: mode, name: field.stringValue, values: effective)) else {
+            error = "请输入同一模式内唯一的方案名称。"; return
+        }
+        if !session.commitProjection(next, from: old, confirm: {
+            $0.changes.isEmpty || $0.confirm("首套方案将成为默认方案")
+        }) { error = "未保存新方案，请检查配置后重试。" }
+        else { session.statusMessage = "已另存方案「\(field.stringValue)」" }
+    }
+
+    @discardableResult
+    private func save(reconnecting: MirrorSession? = nil) -> Bool {
+        guard dirty else { return validTarget && saved == original }
+        let old = session.projectionSnapshot()
+        guard validTarget, saved == original, effective.validationError == nil,
+              draft.link.profileID == nil || old.library.profile(mode, draft.link.profileID) != nil else {
+            error = "配置、方案或设备已变化，请放弃草稿后重试。"; return false
+        }
+        var next = old
+        if app == nil && draft.protected != original.protected { next.protection[device.serial] = draft.protected }
+        next.links[target] = draft.link
+        if let app {
+            next.records[target] = SavedAppSettings(space: app.space, profileSerial: profileSerial, name: app.name, overrides: .init())
+        }
+        let accepted = session.commitProjection(next, from: old, validate: {
+            validTarget && saved == original && (reconnecting == nil || (mirror === reconnecting && reconnecting?.isCurrent == true))
+        }) { impact in
+            if let reconnecting, impact.stops[reconnecting.id] != nil {
+                return impact.confirm("保存并重连「\(reconnecting.title)」？")
+            }
+            if !impact.stops.isEmpty || !impact.warnings.isEmpty {
+                return impact.confirm("保存\(app?.title ?? device.mirrorTitle)的设置？")
+            }
+            return true
+        }
+        guard accepted else { error = "设置尚未保存。"; return false }
+        original = saved
+        draft = original
+        history = []
+        error = ""
+        session.statusMessage = "投屏设置已保存"
+        return true
+    }
+
+    private func launch(_ current: MirrorSession?) {
+        guard save(reconnecting: current) else { return }
+        if let current {
+            if current.projection == nil, current.phase == .stopping {
+                session.resumeFullAfterPermissionChange(current)
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "重新投屏「\(current.title)」？"
+            alert.informativeText = "只重连这个窗口，虚拟屏任务可能重新加载，未保存的内容可能丢失。取消仍保留设置。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "重新投屏")
+            guard alert.runModal() == .alertSecondButtonReturn, current === mirror, current.isCurrent else { return }
+            session.reconnectSingleSession(current)
+        } else if let app {
+            guard model?.launch(app) == true else { error = "设置已保存，投屏未启动。"; return }
+        }
+        if app != nil { dismiss() }
+    }
+}
+
+private struct ProjectionChooser: View {
+    let library: ProjectionLibrary
+    let mode: ProjectionMode
+    let follow: String
+    let selected: UUID?
+    let choose: (UUID?) -> Void
+    @State private var query = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            TextField("搜索名称、描述或参数", text: $query)
+            option(follow, nil, nil)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 5) {
+                    ForEach(library.list(mode).filter { $0.matches(query) }) { item in
+                        option(item.name, item.id, item.values.summary)
+                    }
+                }
+            }.frame(maxHeight: 270)
+        }.padding(12).frame(width: 335)
+    }
+
+    private func option(_ name: String, _ id: UUID?, _ summary: String?) -> some View {
+        Button { choose(id) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).lineLimit(1)
+                    if let summary { Text(summary).font(.caption).foregroundStyle(MCTheme.textSecondary) }
+                }
+                Spacer()
+                if id == selected { Image(systemName: "checkmark").foregroundStyle(MCTheme.accent) }
+            }.padding(5).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+/// SwiftUI's Settings and Window scenes on macOS 13 don't expose a close
+/// veto. Interpose only while a draft exists, forwarding the scene's other
+/// delegate methods and restoring its delegate when the editor goes away.
+struct ProjectionCloseGate: NSViewRepresentable {
+    let edits: ProjectionEditGuard
+
+    final class Gate: NSView, NSWindowDelegate {
+        weak var previous: NSWindowDelegate?
+        weak var edits: ProjectionEditGuard?
+
+        override func viewWillMove(toWindow next: NSWindow?) {
+            detach()
+            super.viewWillMove(toWindow: next)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, window.delegate !== self else { return }
+            previous = window.delegate
+            window.delegate = self
+        }
+
+        func detach() {
+            if window?.delegate === self { window?.delegate = previous }
+            previous = nil
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            super.responds(to: selector) || previous?.responds(to: selector) == true
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            if previous?.responds(to: selector) == true { return previous }
+            return super.forwardingTarget(for: selector)
+        }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            guard edits?.leave() != false else { return false }
+            return previous?.windowShouldClose?(sender) ?? true
+        }
+    }
+
+    func makeNSView(context: Context) -> Gate { Gate() }
+    func updateNSView(_ view: Gate, context: Context) { view.edits = edits }
+    static func dismantleNSView(_ view: Gate, coordinator: ()) { view.detach() }
 }
