@@ -47,6 +47,11 @@ struct DesktopMenuBar: View {
                     }
                     .help("当前设备 · \(root.device.isWifi ? "Wi-Fi" : "USB")").layoutPriority(1)
                 }
+                if root.device.isWifi && area.size.width >= 830 {
+                    Button { workspace.toggle(.controls) } label: {
+                        DesktopLatencyLabel(network: root.desktopNetwork)
+                    }.help("ADB 控制通道往返延迟 · 点击查看网络与资源占用")
+                }
                 status("magnifyingglass", "搜索应用 (⌘K)", .launcher)
                 status("switch.2", "控制中心", .controls)
                 status(workspace.quiet ? "moon.fill" : "bell.fill", "通知中心", .notifications)

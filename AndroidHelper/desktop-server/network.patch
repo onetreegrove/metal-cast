@@ -1,0 +1,160 @@
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+@@ -40,4 +40,19 @@
+     public static final int TYPE_DESKTOP_MINIMIZED = 0x83;
+
++    // Desktop network v1: uint32 probe id, uint8 bandwidth percentage.
++    public static final int TYPE_DESKTOP_NETWORK = 0x84;
++    private int desktopPercent;
++
++    public static ControlMessage createDesktopNetwork(int sequence, int percent) {
++        ControlMessage msg = createEmpty(TYPE_DESKTOP_NETWORK);
++        msg.sequence = sequence;
++        msg.desktopPercent = percent;
++        return msg;
++    }
++
++    public int getDesktopPercent() {
++        return desktopPercent;
++    }
++
+     public static final long SEQUENCE_INVALID = 0;
+
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+@@ -49,4 +49,6 @@
+             case ControlMessage.TYPE_ROTATE_DEVICE:
+             case ControlMessage.TYPE_OPEN_HARD_KEYBOARD_SETTINGS:
++            case ControlMessage.TYPE_DESKTOP_NETWORK:
++                return ControlMessage.createDesktopNetwork(dis.readInt(), dis.readUnsignedByte());
+             case ControlMessage.TYPE_DESKTOP_FOREGROUND:
+             case ControlMessage.TYPE_DESKTOP_BACKGROUND:
+--- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+@@ -337,4 +337,11 @@
+         // Events for all sources (display or camera)
+         switch (type) {
++            case ControlMessage.TYPE_DESKTOP_NETWORK:
++                if (surfaceCapture instanceof NewDisplayCapture) {
++                    CaptureControl control = surfaceCapture.getCaptureControl();
++                    int rate = control == null ? 0 : control.updateDesktopRate(msg.getDesktopPercent());
++                    sender.send(DeviceMessage.createDesktopNetwork(msg.getSequence(), rate));
++                }
++                return true;
+             case ControlMessage.TYPE_DESKTOP_FOREGROUND:
+             case ControlMessage.TYPE_DESKTOP_BACKGROUND:
+--- a/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessage.java
+@@ -1,5 +1,21 @@
+ package com.genymobile.scrcpy.control;
+
++// Modified by MetalCast for desktop network feedback.
+ public final class DeviceMessage {
++
++    public static final int TYPE_DESKTOP_NETWORK = 0x84;
++    private int desktopRate;
++
++    public static DeviceMessage createDesktopNetwork(long sequence, int rate) {
++        DeviceMessage event = new DeviceMessage();
++        event.type = TYPE_DESKTOP_NETWORK;
++        event.sequence = sequence;
++        event.desktopRate = rate;
++        return event;
++    }
++
++    public int getDesktopRate() {
++        return desktopRate;
++    }
+
+     public static final int TYPE_CLIPBOARD = 0;
+--- a/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessageWriter.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessageWriter.java
+@@ -31,4 +31,9 @@
+                 dos.write(raw, 0, len);
+                 break;
++            // MetalCast desktop network v1. Echo without touching the clipboard.
++            case DeviceMessage.TYPE_DESKTOP_NETWORK:
++                dos.writeInt((int) msg.getSequence());
++                dos.writeInt(msg.getDesktopRate());
++                break;
+             case DeviceMessage.TYPE_ACK_CLIPBOARD:
+                 dos.writeLong(msg.getSequence());
+--- a/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
+@@ -4,4 +4,5 @@
+
+ import android.media.MediaCodec;
++import android.os.Bundle;
+
+ public class CaptureControl {
+@@ -52,6 +53,46 @@
+     }
+
+-    public synchronized void setRunningMediaCodec(MediaCodec runningMediaCodec) {
+-        this.runningMediaCodec = runningMediaCodec;
++    // Each configuration already accounts for the visibility-dependent fps cap.
++    // Scale its original budget, never the previously reduced value.
++    private int nominalRate;
++    private int appliedRate;
++    private int desktopPercent = 100;
++    private boolean dynamicRate = true;
++
++    // 0 means reconfiguring, -1 means this codec rejected dynamic changes.
++    public synchronized int updateDesktopRate(int percent) {
++        if (!dynamicRate) {
++            return -1;
++        }
++        desktopPercent = Math.max(10, Math.min(100, percent));
++        if (runningMediaCodec == null || reset != 0 || nominalRate <= 0) {
++            return 0;
++        }
++        int target = Math.min(nominalRate, Math.max(256000, (int) ((long) nominalRate * desktopPercent / 100)));
++        if (target != appliedRate) {
++            Bundle params = new Bundle();
++            params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target);
++            try {
++                runningMediaCodec.setParameters(params);
++                appliedRate = target;
++            } catch (RuntimeException e) {
++                dynamicRate = false;
++                // Restore a previously reduced budget once, never retry in a loop.
++                if (appliedRate != nominalRate) {
++                    reset(RESET_REASON_CLIENT_RESET);
++                }
++                return -1;
++            }
++        }
++        return appliedRate;
++    }
++
++    public synchronized void setRunningMediaCodec(MediaCodec codec, int rate) {
++        runningMediaCodec = codec;
++        nominalRate = rate;
++        appliedRate = rate;
++        if (codec != null && desktopPercent != 100) {
++            updateDesktopRate(desktopPercent);
++        }
+     }
+ }
+--- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+@@ -123,4 +123,5 @@
+             if (desktop) {
+                 Ln.i("MetalCast desktop encoder v1 ready");
++                Ln.i("MetalCast desktop network v1 ready");
+             }
+             streamer.writeVideoHeader();
+@@ -170,5 +171,5 @@
+
+                     // Set the MediaCodec instance to "interrupt" (by signaling an EOS) on reset
+-                    captureControl.setRunningMediaCodec(mediaCodec);
++                    captureControl.setRunningMediaCodec(mediaCodec, format.getInteger(MediaFormat.KEY_BIT_RATE));
+
+                     if (stopped.get()) {
+@@ -209,5 +210,5 @@
+                     alive = true;
+                 } finally {
+-                    captureControl.setRunningMediaCodec(null);
++                    captureControl.setRunningMediaCodec(null, 0);
+                     if (captureStarted) {
+                         capture.stop();

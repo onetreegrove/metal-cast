@@ -107,8 +107,22 @@
 - 最小化或显示桌面持续 2 秒、完全遮挡持续 45 秒后，Mac 释放对应窗口的 VideoToolbox 解码会话、高清帧和 Metal 绘制缓冲。仍能看到部分画面的窗口保留解码器。
 - 收到 macOS 内存警告时，最小化窗口立即回收，完全遮挡窗口的保留时间缩短为 5 秒，按已经隐藏的时长计算。内存压力严重时立即回收所有隐藏窗口，并清空桌面快照缓存。
 - 窗口总览和恢复过程共用快照，每个窗口最多缓存一张长边 320 像素的小图，仅保存在内存中。重新显示时沿用原有连接，在新关键帧上重建解码器。有快照时会先显示预览，清空缓存后则等待新帧。
-- 只有自由窗口使用定制的 scrcpy 服务端。缺少该文件、服务端未声明支持或设备拒绝低帧率配置时，仍保留 Mac 端节流。实际帧率、码率和节能效果取决于设备编码器和画面变化。
+- 自由窗口使用定制的 scrcpy 服务端。Wi-Fi 连接下的同屏切换和系统自由窗口也使用同版定制服务端。缺少该文件、服务端未声明支持或设备拒绝低帧率配置时，仍保留 Mac 端节流。实际帧率、码率和节能效果取决于设备编码器和画面变化。
 - 所有应用窗口共用一次 ADB 前台应用和方向查询。操作时约每秒一次，空闲 6 秒后约每 4 秒一次，全部隐藏后约每 12 秒一次。恢复操作时提前查询，关闭最后一个应用后停止这项查询。空闲后进行中文输入或粘贴时，先复核目标应用与粘贴权限。
+
+**Wi-Fi 弱网自适应**
+
+- 打开远程桌面控制中心或单窗连接诊断，可查看往返延迟、抖动、探测超时次数，以及当前视频流的目标码率和接收码率。宽度足够时，菜单栏也会显示延迟。
+- 每台设备约每 2 秒通过一个可见窗口的 scrcpy 控制通道测量一次往返时间。它包含 ADB 和设备调度耗时，无法直接换算成输入到画面显示的延迟。所有窗口隐藏或 Mac 休眠时暂停探测。USB 投屏和未声明该能力的服务端不发送探测包。
+- 连续两次延迟达到 120 毫秒，或延迟达到 80 毫秒且抖动较大时，码率预算降低四分之一。单次达到 250 毫秒或 3 秒内未收到响应，预算减半。连续 5 次延迟低于 80 毫秒且抖动低于 25 毫秒，预算回升 10 个百分点。预算范围为 10% 到 100%。
+- 每个窗口按当前可见性对应的码率预算独立缩放，目标最低 256 kbps，且始终不超过原上限。预算降到 25% 及以下时，前台窗口也会请求最高 20 FPS。恢复到 50% 及以上才撤销弱网限帧，保留软件解码和后台节流规则。
+- Android 在原虚拟屏上更新编码器参数，保留用户画质偏好。目标码率取自服务端反馈，实际传输量还取决于画面运动和厂商编码器。若编码器明确拒绝动态调节，该流退回固定码率，仍可监测延迟。
+
+**长期运行的资源检查**
+
+- 远程桌面运行期间，每 30 秒采样一次 MetalCast 进程的常驻内存、文件描述符和线程数。窗口数量、解码器数量或总解码像素数变化后重新建立基线，只保留最近 21 个样本。
+- 在 10 分钟内，常驻内存增加至少 192 MiB、文件描述符增加至少 24 个或线程增加至少 16 个，且对应指标在 5 个两分钟区间中至少 4 个持续增加时，提示检查资源占用。
+- 通过弱引用跟踪最多 256 个已停止的连接、解码器、Metal 渲染器和窗口控制器。释放 90 秒后仍有引用会提示检查。关闭最后一个桌面后只完成剩余的释放检查。检查结果仅用于排查，进程的其他功能也可能导致资源增长，系统不会因此强制关闭应用。
 
 **远程桌面断流恢复与解码状态**
 
@@ -136,6 +150,10 @@
 
 ```bash
 METALCAST_PANES_TRANSPORT=ID swift test --filter liveDesktopPanes
+# 在 Wi-Fi 测试设备上注入延迟样本，验证真实控制通道、编码器反馈和窗口回收
+METALCAST_NETWORK_TRANSPORT=ID swift test --filter liveDesktopNetwork
+# 在三次开关窗口后再保持视频流运行两分钟，覆盖释放检查的等待期
+METALCAST_NETWORK_SOAK=1 METALCAST_NETWORK_TRANSPORT=ID swift test --filter liveDesktopNetwork
 # 可选压测会在虚拟屏内上下滚动设置列表，分档输出解码前的视频帧率和传输速率
 METALCAST_PROFILE_DESKTOP=1 METALCAST_PANES_TRANSPORT=ID swift test --filter liveDesktopPanes
 # 在独立的测试偏好设置中验证 4.1 回退路径
@@ -272,9 +290,9 @@ metal-cast/
 ├── build_app.sh                # Release 原生应用一键打包脚本
 ├── Resources/                  # 内置通用架构二进制依赖
 │   ├── adb                     # Universal adb (x86_64 + arm64)
-│   ├── desktop-server.jar      # 自由窗口专用，支持动态调帧
+│   ├── desktop-server.jar      # 远程桌面调帧、网络探测和动态码率
 │   ├── scrcpy-server           # 5.1 原版服务端
-│   ├── desktop-server-4.1.jar  # 兼容模式的自由窗口服务端
+│   ├── desktop-server-4.1.jar  # 兼容模式的远程桌面服务端
 │   └── scrcpy-server-4.1       # 4.1 原版服务端
 ├── Sources/
 │   ├── MetalCastCore/          # 核心通信协议、ADB 进程与二进制消息编解码
@@ -311,7 +329,7 @@ metal-cast/
 
 仓库已包含远程桌面图标工具 `Resources/desktop-icons.jar`。修改 [图标工具源码](AndroidHelper/icons/DesktopIcons.java) 后，使用 JDK 21、Android SDK 35 和 Build Tools 35.0.0 运行 `bash AndroidHelper/icons/build.sh` 重新生成。该工具按批次临时运行，读取当前个人用户的应用图标，结束后清理临时文件，无需安装 APK。
 
-原版服务包来自 [scrcpy 5.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.1) 和 [4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)，校验值见 [ScrcpyServer.swift](Sources/MetalCastCore/ADB/ScrcpyServer.swift)。两版自由窗口服务端均已随仓库提供。需要重新生成 5.1 版本时，准备包含 `v5.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v5.1)，使用 JDK 21、Android SDK 37.2 和 Build Tools 37.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。
+原版服务包来自 [scrcpy 5.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.1) 和 [4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)，校验值见 [ScrcpyServer.swift](Sources/MetalCastCore/ADB/ScrcpyServer.swift)。两版远程桌面服务端均已随仓库提供。需要重新生成 5.1 版本时，准备包含 `v5.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v5.1)，使用 JDK 21、Android SDK 37.2 和 Build Tools 37.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录依次应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch) 和 [网络补丁](AndroidHelper/desktop-server/network.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。生成兼容版时使用含 `v4.1` 标签的仓库，运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy 4.1`，输出为 `Resources/desktop-server-4.1.jar`。
 
 ### 1. 一键编译并打包 Release 应用（推荐）
 ```bash

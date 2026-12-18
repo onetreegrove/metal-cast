@@ -3,6 +3,7 @@ import Foundation
 public enum DeviceMessage: Sendable {
     case clipboard(text: String)
     case ackClipboard(sequence: UInt64)
+    case desktopNetwork(sequence: UInt32, bitrate: Int32)
     case unknown(type: UInt8)
 
     public static func parse(from data: Data) -> (message: DeviceMessage?, bytesConsumed: Int) {
@@ -24,6 +25,14 @@ public enum DeviceMessage: Sendable {
             guard data.count >= 9 else { return (nil, 0) }
             let seq = data.subdata(in: 1..<9).withUnsafeBytes { $0.load(as: UInt64.self).bigEndian }
             return (.ackClipboard(sequence: seq), 9)
+
+        case 0x84: // MetalCast desktop network v1
+            guard data.count >= 9 else { return (nil, 0) }
+            return data.withUnsafeBytes { bytes in
+                let sequence = bytes.loadUnaligned(fromByteOffset: 1, as: UInt32.self).bigEndian
+                let rate = bytes.loadUnaligned(fromByteOffset: 5, as: Int32.self).bigEndian
+                return (.desktopNetwork(sequence: sequence, bitrate: rate), 9)
+            }
 
         default:
             return (.unknown(type: type), 1)

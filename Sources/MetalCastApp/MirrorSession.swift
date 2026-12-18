@@ -191,6 +191,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private(set) var desktopVisibility: DesktopVisibility = .foreground
     private lazy var desktopVideoGate = DesktopVideoGate()
     private(set) lazy var desktopEncoder = DesktopEncoder()
+    private(set) lazy var desktopNetwork = DesktopNetwork()
     private(set) lazy var desktopSnapshot = DesktopSnapshot()
     private(set) var desktopPressure: DesktopMemoryPressure = .normal
     private var pressureSource: DispatchSourceMemoryPressure?
@@ -202,9 +203,18 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard desktopParent != nil, desktopVisibility != visibility else { return }
         let resuming = desktopVisibility.suspended && !visibility.suspended
         desktopVisibility = visibility
+        if device.isWifi { desktopRoot.desktopNetwork.clear(id) }
         guard isStreaming else { return }
         applyDesktopVisibility()
         if resuming { mirrorWindowController?.scheduleDesktopResize() }
+    }
+
+    private var networkFrameLimit = false
+
+    func setNetworkFrameLimit(_ enabled: Bool) {
+        guard networkFrameLimit != enabled else { return }
+        networkFrameLimit = enabled
+        if isStreaming && desktopVisibility == .foreground { applyDesktopVisibility() }
     }
 
     private func applyDesktopVisibility() {
@@ -219,9 +229,11 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
         mirrorWindowController?.setDesktopFrameRate(for: desktopVisibility)
         let needsKeyFrame = desktopVideoGate.setSuspended(desktopVisibility.suspended)
-        let mode: DesktopVisibility = decoderMode == .software && desktopVisibility == .foreground ? .background : desktopVisibility
+        let cap = decoderMode == .software || networkFrameLimit
+        let mode: DesktopVisibility = cap && desktopVisibility == .foreground ? .background : desktopVisibility
         desktopEncoder.update(mode, needsKeyFrame: needsKeyFrame) { [weak self] message in
             guard let self, isCurrent, isStreaming else { return }
+            if case .desktopVideo = message, device.isWifi { desktopRoot.desktopNetwork.clear(id) }
             connection?.sendControlMessage(message)
         }
         if desktopVisibility.suspended {
@@ -280,6 +292,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         desktopVideoGate.detach()
         currentDecoder = nil
         decoderMode = nil
+        desktopOwner?.desktopResources.retired(decoder, kind: "解码器")
         decoder.invalidateAsync()
         mirrorWindowController?.releaseDesktopFrames()
         reclaimTask = nil
@@ -365,6 +378,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         desktopVideoGate.detach()
         currentDecoder = nil
         decoderMode = nil
+        desktopOwner?.desktopResources.retired(decoder, kind: "解码器")
         decoder.invalidateAsync()
         installDecoder(in: controller)
         _ = desktopVideoGate.setSuspended(false)
@@ -989,7 +1003,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func receiveServerLog(_ fragment: String) {
         guard isCurrent else { return }
-        if desktopParent != nil, desktopEncoder.receive(fragment), isStreaming {
+        if isDesktop, desktopEncoder.receive(fragment), desktopParent != nil, isStreaming {
             applyDesktopVisibility()
         }
         if !hasReceivedFirstFrame || (projection != nil && !appLaunchSent) {
@@ -1104,8 +1118,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                 desktopLaunchOrientation = desktopLaunchInfo?.orientation
             } else {
                 shouldRemoveServer = true
+                let archive = isDesktop && device.isWifi ? server.desktop : server.stock
                 try await adb.pushServer(serial: device.serial, transportId: device.transportId,
-                                         localPath: server.stock.path, remotePath: serverRemotePath)
+                                         localPath: archive.path, remotePath: serverRemotePath)
             }
             guard isCurrent, !Task.isCancelled else { return }
 
@@ -1151,6 +1166,14 @@ final class MirrorSession: ObservableObject, Identifiable {
             }
 
             connection.onDeviceMessage = { [weak self] msg in
+                if case .desktopNetwork(let sequence, let rate) = msg {
+                    let received = ContinuousClock.now
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isDesktop, self.isCurrent, self.device.isWifi else { return }
+                        self.desktopRoot.desktopNetwork.receive(from: self, sequence: sequence, bitrate: rate, at: received)
+                    }
+                    return
+                }
                 if launchClipboard, case .clipboard(let text) = msg {
                     let version = clipboard.lease.current
                     Task { @MainActor [weak self] in
@@ -1380,6 +1403,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                     }
                     next.elapsedSeconds += 1
                     self.liveTelemetry = next
+                    if self.isDesktop && self.device.isWifi { self.desktopRoot.desktopNetwork.tick(self.desktopRoot) }
                 }
             }
 
@@ -1590,6 +1614,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
         // Capture stacking before stopping children detaches their views.
         if desktopHost != nil { canvas?.saveSession() }
+        if isDesktop && device.isWifi { desktopRoot.desktopNetwork.clear(id) }
         phase = .stopping
         let panes = desktopChildren
         for pane in panes { pane.stop() }
@@ -1621,6 +1646,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         audioPlayer = nil
         let controller = mirrorWindowController
         mirrorWindowController = nil
+        desktopOwner?.desktopResources.retired(controller, kind: "窗口控制器")
         controller?.teardown()
         if let window = controller?.window, window.isVisible || window.isMiniaturized {
             controller?.close()
@@ -1693,6 +1719,8 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     private func closeStream() {
+        desktopOwner?.desktopResources.retired(connection, kind: "视频连接")
+        desktopOwner?.desktopResources.retired(currentDecoder, kind: "解码器")
         connection?.stop()
         connection = nil
         currentDecoder?.invalidateAsync()

@@ -71,6 +71,7 @@ struct DesktopOverlay: View {
                     .font(.headline).lineLimit(1)
                 Text("\(root.device.isWifi ? "Wi-Fi" : "USB") · Android 用户 \(workspace.user) · \(root.desktopPanes.count) 个窗口")
                     .font(.caption).foregroundStyle(.secondary)
+                DesktopRuntimeView(network: root.desktopNetwork, resources: workspace.owner.desktopResources, wifi: root.device.isWifi)
                 Divider()
                 option("桌面置顶", "pin.fill", Binding(get: { root.isAlwaysOnTopActive }, set: { _ in root.toggleLiveAlwaysOnTop() }))
                 option("恢复上次桌面会话", "arrow.counterclockwise", $workspace.reopenWindows)

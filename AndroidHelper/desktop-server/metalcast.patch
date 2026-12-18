@@ -150,8 +150,7 @@ index 12255fb..44baff4 100644
 
          MediaCodecInfo.VideoCapabilities caps;
          int alignment;
-@@ -103,6 +120,9 @@ public class SurfaceEncoder implements AsyncProcessor {
-
+@@ -104,5 +121,8 @@ public class SurfaceEncoder implements AsyncProcessor {
              boolean alive;
 
 +            if (desktop) {

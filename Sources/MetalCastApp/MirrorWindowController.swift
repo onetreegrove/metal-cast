@@ -1023,6 +1023,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         mtkView?.isReadOnly = true
         mtkView?.endManualInput()
         mtkView?.mirror = nil
+        mirror?.desktopOwner?.desktopResources.retired(renderer, kind: "Metal 渲染器")
         mirror = nil
         mtkView?.isPaused = true
         mtkView?.delegate = nil

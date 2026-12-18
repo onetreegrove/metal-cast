@@ -57,6 +57,7 @@ enum DesktopVisibility {
 @MainActor
 final class DesktopEncoder {
     private(set) var supported = false
+    private(set) var supportsNetwork = false
     private(set) var requested: DesktopVisibility = .foreground
     private var log = ""
     private(set) var pending: Task<Void, Never>?
@@ -65,6 +66,7 @@ final class DesktopEncoder {
     func receive(_ fragment: String) -> Bool {
         log += fragment
         defer { log = String(log.suffix(80)) }
+        if log.contains("[server] INFO: MetalCast desktop network v1 ready") { supportsNetwork = true }
         let wasSupported = supported
         if log.contains("[server] WARN: MetalCast desktop encoder v1 disabled") {
             cancel()

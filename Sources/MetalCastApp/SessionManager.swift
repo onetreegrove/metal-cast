@@ -127,6 +127,7 @@ public final class SessionManager: ObservableObject {
     let preferences: MirrorPreferenceStore
     let appService: ADBManager
     let desktopIcons = DesktopIcons()
+    let desktopResources = DesktopResources()
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
     private(set) var generation: UInt64?
@@ -774,6 +775,7 @@ public final class SessionManager: ObservableObject {
         failures[device.id] = nil
         if retry == nil || latestFocusRequest == retry?.previous.id { latestFocusRequest = mirror.id }
         sessions[key] = mirror
+        if mirror.isDesktop { desktopResources.start(self) }
         updateClipboardOwner()
         mirror.start(using: launcher)
     }
@@ -880,6 +882,7 @@ public final class SessionManager: ObservableObject {
     func systemWillSleep() {
         macSleeping = true
         wakeTask?.cancel()
+        for root in sessions.values where root.isDesktop && root.device.isWifi { root.desktopNetwork.pause() }
     }
 
     func systemDidWake() {
@@ -988,6 +991,7 @@ public final class SessionManager: ObservableObject {
 
     func stopAllAndAwaitCleanup(timeout: TimeInterval = 2) async {
         terminating = true
+        desktopResources.stop()
         wakeTask?.cancel()
         for task in pendingDesktops.values { task.cancel() }
         pendingDesktops.removeAll()

@@ -17,6 +17,7 @@ public enum ControlMessage: Sendable {
     case startApp(AndroidApp, forceStop: Bool = false)
     case resetVideo
     case desktopVideo(DesktopVideoMode)
+    case desktopNetwork(sequence: UInt32, percent: UInt8)
     case resizeDisplay(Size)
 
     /// Private extension advertised by the MetalCast desktop server only.
@@ -161,6 +162,12 @@ public enum ControlMessage: Sendable {
 
         case .desktopVideo(let mode):
             data.append(mode.rawValue)
+
+        case .desktopNetwork(let sequence, let percent):
+            guard (10...100).contains(percent) else { return Data() }
+            data.append(0x84)
+            data.appendBigEndian(sequence)
+            data.append(percent)
 
         case .resizeDisplay(let size):
             guard size.width > 0, size.height > 0 else { return Data() }

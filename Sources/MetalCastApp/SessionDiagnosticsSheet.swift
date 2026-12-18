@@ -215,6 +215,11 @@ struct SessionDiagnosticsSheet: View {
                     )
                 }
 
+                if mirror.isDesktop {
+                    DesktopRuntimeView(network: mirror.desktopRoot.desktopNetwork, resources: session.desktopResources,
+                                       wifi: mirror.device.isWifi)
+                }
+
                 if let notice = mirror.codecNotice {
                     Label(notice, systemImage: "info.circle")
                         .font(.system(size: 12))

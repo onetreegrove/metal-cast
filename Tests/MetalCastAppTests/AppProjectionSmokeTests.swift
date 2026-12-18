@@ -341,6 +341,13 @@ extension AppProjectionSmokeTests {
                 }
                 print("[Desktop] switched to \(app.packageName) on #\(display), main unchanged")
             }
+            if device.isWifi {
+                let end = ContinuousClock.now + .seconds(5)
+                while (mirror.desktopNetwork.target == nil || mirror.desktopNetwork.link.rtt == nil) && ContinuousClock.now < end {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                #expect(mirror.desktopNetwork.link.rtt != nil && mirror.desktopNetwork.target != nil)
+            }
             let frame = window.frame
             connection.stop()
             let retryDeadline = ContinuousClock.now + .seconds(24)
@@ -466,6 +473,24 @@ extension AppProjectionSmokeTests {
             #expect(child.desktopVisibility == .background && primary.desktopVisibility == .foreground)
             let start = b.frame
             try await waitUntil { child.desktopEncoder.requested == .background }
+            if device.isWifi {
+                let network = root.desktopNetwork
+                try await waitUntil {
+                    network.confirmedRate(for: child.id) != nil && network.confirmedRate(for: primary.id) != nil
+                }
+                let foreground = try #require(network.confirmedRate(for: primary.id))
+                let background = try #require(network.confirmedRate(for: child.id))
+                try #require(background < foreground)
+                network.recordRTT(330)
+                try await waitUntil {
+                    network.confirmedRate(for: primary.id) == foreground / 2 &&
+                    network.confirmedRate(for: child.id) == background / 2
+                }
+                #expect(primary.displayID == first && child.displayID == second)
+                print("[Network] foreground \(foreground) and background \(background) halved together")
+                for _ in 0..<50 { network.recordRTT(8) }
+                try await waitUntil { network.target == foreground }
+            }
             try #require(a.video.frame.height > a.video.frame.width && b.video.frame.width > b.video.frame.height)
             try await waitUntil {
                 let left = a.video.inputController.deviceSize, right = b.video.inputController.deviceSize
@@ -892,6 +917,117 @@ extension AppProjectionSmokeTests {
             try await Task.sleep(for: .seconds(1))
             let after = try await displays(device)
             #expect(after.main == before.main && after.used.isDisjoint(with: packages))
+        } catch {
+            await manager.stopAllAndAwaitCleanup(timeout: 15)
+            throw error
+        }
+    }
+}
+
+extension AppProjectionSmokeTests {
+    @Test("Desktop network echo, live bitrate changes and repeated stream disposal",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_NETWORK_TRANSPORT"] != nil))
+    func liveDesktopNetwork() async throws {
+        _ = NSApplication.shared
+        let id = try #require(ProcessInfo.processInfo.environment["METALCAST_NETWORK_TRANSPORT"])
+        let suite = "MetalCast.Network.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        manager.useLegacyScrcpy = legacy
+        await manager.refreshDevices(includeWirelessScan: false)
+        let device = try #require(manager.devices.first { $0.transportId == id && $0.state == .device && $0.isWifi })
+        let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
+        let clock = try #require(apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem })
+        let before = try await displays(device)
+        try #require(before.main != nil && !before.used.contains(clock.packageName))
+        func wait(_ reason: String, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(16)
+            while !condition() && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            if !condition(), let root = manager.desktop(for: device) {
+                let link = root.desktopNetwork
+                print("[Network] \(link.state) \(link.link) target \(String(describing: link.target))")
+                if let pane = root.activePane {
+                    print("[Network] active \(pane.desktopVisibility) \(pane.decoderLabel) \(pane.desktopEncoder.requested)")
+                }
+            }
+            try #require(condition(), "Timed out waiting for \(reason). \(manager.failures)")
+        }
+        do {
+            try #require(manager.startDesktop(on: device, configuration: .init(longEdge: 1280, mode: .windows)))
+            let root = try #require(manager.desktop(for: device))
+            let network = root.desktopNetwork
+            try await wait("empty desktop") { root.canControl }
+            let canvas = try #require(root.canvas)
+            for iteration in 0..<3 {
+                try #require(root.openDesktopApp(clock))
+                try await wait("Android network acknowledgement") {
+                    root.activePane?.canControl == true && network.target != nil && network.link.rtt != nil
+                }
+                let pane = try #require(root.activePane)
+                let display = try #require(pane.displayID)
+                let baseline = try #require(network.target)
+                try #require(network.link.percent == 100 && pane.desktopEncoder.supportsNetwork)
+                print("[Network] round \(iteration), display \(display), \(network.summary), target \(baseline)")
+                if iteration == 0 {
+                    // Feed the policy a deterministic stall. The command, encoder
+                    // change and returned budget must cross the actual ADB sockets.
+                    network.recordRTT(320)
+                    try await wait("half budget") { network.target == baseline / 2 }
+                    #expect(pane.displayID == display && root.activePane === pane && pane.canControl)
+                    print("[Network] reduced to \(network.target ?? 0) on the same display")
+                    network.recordRTT(320)
+                    try await wait("severe congestion frame cap") {
+                        pane.desktopEncoder.requested == .background && network.link.limitFrames &&
+                        (network.target ?? baseline) < baseline / 4
+                    }
+                    #expect(pane.desktopVisibility == .foreground && pane.displayID == display)
+                    print("[Network] severe congestion target \(network.target ?? 0), foreground capped at 20 fps")
+                    for _ in 0..<60 { network.recordRTT(8) }
+                    try await wait("full budget") { network.target == baseline && !network.link.limitFrames }
+                    canvas.minimize(pane)
+                    try await Task.sleep(for: .seconds(3))
+                    #expect(network.state == .idle && network.target == nil && pane.desktopDecoderReleased)
+                    canvas.activate(pane)
+                    try await wait("resumed probes") {
+                        network.target != nil && network.link.rtt != nil && !pane.desktopDecoderReleased
+                    }
+                    let resumed = try #require(network.target)
+                    #expect(resumed > 0 && resumed <= baseline)
+                    print("[Network] resumed \(network.summary), target \(resumed)")
+                    // The live link may itself be congested. Verify full restoration
+                    // only after giving the policy deterministic healthy samples.
+                    for _ in 0..<60 { network.recordRTT(8) }
+                    try await wait("restored after resume") { network.target == baseline }
+                    #expect(pane.displayID == display && pane.isCurrent)
+                }
+                pane.requestUserStop()
+                await pane.cleanupTask?.value
+                #expect(root.desktopChildren.isEmpty && network.target == nil)
+            }
+            let soak = ProcessInfo.processInfo.environment["METALCAST_NETWORK_SOAK"] == "1"
+            if soak {
+                try #require(root.openDesktopApp(clock))
+                try await wait("soak stream") { root.activePane?.canControl == true && network.target != nil }
+                let active = try #require(root.activePane)
+                try await Task.sleep(for: .seconds(121))
+                #expect(root.activePane === active && active.isCurrent && network.link.rtt != nil)
+                active.requestUserStop()
+                await active.cleanupTask?.value
+            }
+            try await Task.sleep(for: .seconds(3))
+            let held = manager.desktopResources.overdue(now: .now + .seconds(91))
+            #expect(held.isEmpty && manager.desktopResources.warning == nil)
+            let usage = try #require(manager.desktopResources.usage)
+            print("[Network] after disposal \(usage) overdue \(held), extended \(soak)")
+            root.requestUserStop()
+            await root.cleanupTask?.value
+            try await Task.sleep(for: .seconds(1))
+            #expect(manager.desktopResources.overdue(now: .now + .seconds(91)).isEmpty)
+            let after = try await displays(device)
+            #expect(after.main == before.main && !after.used.contains(clock.packageName))
         } catch {
             await manager.stopAllAndAwaitCleanup(timeout: 15)
             throw error

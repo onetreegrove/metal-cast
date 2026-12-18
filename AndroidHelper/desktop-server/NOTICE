@@ -6,4 +6,5 @@ Includes Android interfaces from the Android Open Source Project.
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 MetalCast modifications: control commands for per-display video frame rate
-and bit rate changes while retaining the Android virtual display.
+and live bit rate changes while retaining the Android virtual display,
+plus round-trip probes and encoder budget acknowledgements.
