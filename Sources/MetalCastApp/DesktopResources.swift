@@ -65,6 +65,9 @@ final class DesktopResources: ObservableObject {
     @Published private(set) var usage: DesktopUsage?
     @Published private(set) var warning: String?
     private var trend = DesktopTrend()
+    #if DEBUG
+    var trendSamples: Int { trend.history.count }
+    #endif
     private var timer: Task<Void, Never>?
 
     private struct Retired {

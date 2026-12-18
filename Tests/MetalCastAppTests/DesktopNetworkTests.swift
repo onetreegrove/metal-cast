@@ -37,7 +37,68 @@ struct DesktopNetworkTests {
         #expect(link.summary == "测量中" && link.jitter == 0 && link.timeouts == 1)
         #expect(link.percent == 25 && link.limitFrames)
         for _ in 0..<15 { link.record(milliseconds: 12) }
-        #expect(link.percent == 55 && !link.limitFrames)
+        #expect(link.percent == 65 && !link.limitFrames)
+    }
+
+    @Test("An old Wi-Fi burst does not hold the frame cap after the queue drains")
+    func burstRecovery() {
+        var link = DesktopLink()
+        // Rounded control echoes from the shaped dual-window Wi-Fi run.
+        for sample in [787, 143, 517, 113, 89, 535, 148, 117, 334, 98] {
+            link.record(milliseconds: Double(sample))
+        }
+        #expect(link.percent == 10 && link.limitFrames)
+        let normal = [30, 11, 14, 45, 26, 27, 54, 24, 18, 10, 55, 29, 21, 12]
+        for (i, sample) in normal.enumerated() {
+            link.record(milliseconds: Double(sample))
+            // The last 98 ms echo is the single allowed outlier.
+            if i == 2 { #expect(link.percent == 10) }
+            if i == 3 { #expect(link.percent == 20 && link.jitter > 25) }
+            if i == 11 { #expect(link.percent == 40 && link.limitFrames) }
+        }
+        #expect(link.percent == 50 && !link.limitFrames)
+        link.invalidateSample()
+        for _ in 0..<17 { link.record(milliseconds: 30) }
+        #expect(link.percent == 100)
+    }
+
+    @Test("Jitter, timeouts and reconfiguration cannot spend stale recovery samples")
+    func intermittentLink() {
+        var link = DesktopLink()
+        link.record(milliseconds: 400)
+        for i in 0..<50 { link.record(milliseconds: i.isMultiple(of: 2) ? 5 : 78) }
+        #expect(link.percent == 50)
+        for interrupt in [Double?.some(320), nil] {
+            link.invalidateSample()
+            for _ in 0..<4 { link.record(milliseconds: 18) }
+            link.record(milliseconds: interrupt)
+            let reduced = link.percent
+            for _ in 0..<4 { link.record(milliseconds: 18) }
+            #expect(link.percent == reduced)
+            link.record(milliseconds: 18)
+            #expect(link.percent == reduced + 10)
+        }
+    }
+
+    @Test("Occasional slow echoes require two fresh clean replies and sustained congestion still cuts the budget")
+    func isolatedSpikes() {
+        var link = DesktopLink()
+        link.record(milliseconds: 427)
+        for sample in [43, 11, 23, 36, 83, 22] { link.record(milliseconds: Double(sample)) }
+        #expect(link.percent == 50)
+        link.record(milliseconds: 15)
+        #expect(link.percent == 60)
+        // Two different outliers in one window cannot qualify as recovery.
+        for sample in [106, 12, 149, 38, 50] { link.record(milliseconds: Double(sample)) }
+        #expect(link.percent == 60)
+        link.record(milliseconds: 132)
+        link.record(milliseconds: 237)
+        #expect(link.percent == 45)
+        for _ in 0..<4 { link.record(milliseconds: 20) }
+        #expect(link.percent == 45)
+        link.invalidateSample()
+        link.record(milliseconds: 20)
+        #expect(link.percent == 45)
     }
 
     @Test("Network packets require a separate server capability and preserve frame boundaries")

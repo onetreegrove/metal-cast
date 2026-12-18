@@ -11,7 +11,7 @@ struct DesktopLink: Equatable {
     private(set) var limitFrames = false
     private var lastTimedOut = false
     private var congested = 0
-    private var stable = 0
+    private var recovery = [Double]()
 
     var summary: String {
         guard let rtt else { return lastTimedOut ? "探测超时" : "测量中" }
@@ -23,7 +23,7 @@ struct DesktopLink: Equatable {
         jitter = 0
         lastTimedOut = false
         congested = 0
-        stable = 0
+        recovery.removeAll(keepingCapacity: true)
     }
 
     mutating func record(milliseconds sample: Double?) {
@@ -42,25 +42,34 @@ struct DesktopLink: Equatable {
         }
         if sample >= 250 {
             reduce(severe: true)
-        } else if sample >= 120 || (sample >= 80 && jitter >= 45) {
-            stable = 0
-            congested += 1
-            if congested >= 2 { reduce(severe: false) }
-        } else {
-            congested = 0
-            // Hysteresis: wait for five clean replies before each small increase.
-            stable = sample < 80 && jitter < 25 && percent < 100 ? stable + 1 : 0
-            if stable >= 5 {
-                percent = min(100, percent + 10)
-                if percent >= 50 { limitFrames = false }
-                stable = 0
-            }
+            return
         }
+        let slow = sample >= 120 || (sample >= 80 && jitter >= 45)
+        congested = slow ? congested + 1 : 0
+        if congested >= 2 {
+            reduce(severe: false)
+            return
+        }
+        guard percent < 100 else { return }
+        // A burst can dominate the jitter EWMA long after the queue drains.
+        // Require four low RTTs in a 50 ms band and two recent low replies.
+        recovery.append(sample)
+        guard recovery.count == 5 else { return }
+        let low = recovery.filter { $0 < 80 }.sorted()
+        let grouped = zip(low, low.dropFirst(3)).contains { first, fourth in fourth - first <= 50 }
+        guard grouped, recovery.suffix(2).allSatisfy({ $0 < 80 }) else {
+            recovery.removeFirst()
+            return
+        }
+        percent = min(100, percent + 10)
+        if percent >= 50 { limitFrames = false }
+        // Each following step requires at least three new measurements.
+        recovery.removeFirst(percent == 100 ? 5 : 3)
     }
 
     private mutating func reduce(severe: Bool) {
         congested = 0
-        stable = 0
+        recovery.removeAll(keepingCapacity: true)
         percent = UInt8(max(10, Int(percent) * (severe ? 50 : 75) / 100))
         if percent <= 25 { limitFrames = true }
     }

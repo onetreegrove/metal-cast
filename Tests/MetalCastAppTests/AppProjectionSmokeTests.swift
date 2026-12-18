@@ -7,9 +7,9 @@ import Testing
 @MainActor
 @Suite("Live app mirroring")
 struct AppProjectionSmokeTests {
-    private var legacy: Bool { ProcessInfo.processInfo.environment["METALCAST_TEST_SCRCPY"] == "4.1" }
+    var legacy: Bool { ProcessInfo.processInfo.environment["METALCAST_TEST_SCRCPY"] == "4.1" }
 
-    private func verifyDisplays(_ mirrors: [MirrorSession], transport: String) async throws {
+    func verifyDisplays(_ mirrors: [MirrorSession], transport: String) async throws {
         let result = try await ADBProcessRunner.shared.run(
             args: ["-t", transport, "shell", "dumpsys display | grep 'DisplayDeviceInfo{'"], timeout: 10)
         try #require(result.exitCode == 0)
@@ -24,7 +24,7 @@ struct AppProjectionSmokeTests {
         print("[Desktop] verified scrcpy \(legacy ? "4.1" : "5.1") display names, count \(mirrors.count)")
     }
 
-    private struct Displays {
+    struct Displays {
         var main: String?
         var settingsDisplay: Int?
         var settingsInUse = false
@@ -32,7 +32,7 @@ struct AppProjectionSmokeTests {
         var displayIDs = [String: Int]()
     }
 
-    private func displays(_ device: ADBDevice) async throws -> Displays {
+    func displays(_ device: ADBDevice) async throws -> Displays {
         let id = try #require(device.transportId)
         let output = try await ADBProcessRunner.shared.run(
             args: ["-t", id, "shell",

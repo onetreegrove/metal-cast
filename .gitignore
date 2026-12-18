@@ -7,3 +7,4 @@ xcuserdata/
 DerivedData/
 *.xcuserstate
 *.xcworkspace
+/scripts/__pycache__/
