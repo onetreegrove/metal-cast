@@ -56,6 +56,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
     /// Called on the receive queue before copying a complete media or codec config packet.
     public var admitVideoPacket: (@Sendable (_ bytes: Int, _ config: Bool, _ keyFrame: Bool) -> Bool)?
     public var onVideoData: (@Sendable (Data) -> Void)?
+    package var onDesktopVideoData: (@Sendable (_ packet: Data, _ referenceOnly: Bool) -> Void)?
     public var onAudioData: (@Sendable (Data) -> Void)?
     public var onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
     public var onControlReady: (@Sendable () -> Void)?
@@ -250,6 +251,17 @@ public final class ScrcpyConnection: @unchecked Sendable {
         }
     }
 
+    // Never wait for another read. A partial packet, a codec config or a
+    // display resize is not proof that the current picture can be superseded.
+    static func hasNextPicture(in buffer: Data, offset: Int) -> Bool {
+        guard offset >= 0, buffer.count - offset >= 12 else { return false }
+        return buffer.withUnsafeBytes { raw in
+            guard raw[offset] & 0xc0 == 0 else { return false }
+            let size = Int(raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self).bigEndian)
+            return size > 0 && size <= 8 * 1024 * 1024 && buffer.count - offset - 12 >= size
+        }
+    }
+
     private func parseVideoBuffer() {
         // 1. Initial 80-byte header: 64B DeviceName + 4B CodecID + 4B Flags + 4B Width + 4B Height
         if !isHeaderReceived {
@@ -307,7 +319,12 @@ public final class ScrcpyConnection: @unchecked Sendable {
             let config = (ptsFlags & (1 << 62)) != 0
             let keyFrame = (ptsFlags & (1 << 61)) != 0
             if admitVideoPacket?(packetLen, config, keyFrame) == false { continue }
-            onVideoData?(Data(videoBuffer[payloadStart..<payloadEnd]))
+            if let onDesktopVideoData {
+                let referenceOnly = !config && Self.hasNextPicture(in: videoBuffer, offset: videoReadOffset)
+                onDesktopVideoData(Data(videoBuffer[payloadStart..<payloadEnd]), referenceOnly)
+            } else {
+                onVideoData?(Data(videoBuffer[payloadStart..<payloadEnd]))
+            }
         }
 
         Self.compactBufferIfNeeded(&videoBuffer, offset: &videoReadOffset)
@@ -481,6 +498,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 isHeaderReceived = false
                 admitVideoPacket = nil
                 onVideoData = nil
+                onDesktopVideoData = nil
                 onDeviceName = nil
             }
             audioBuffer.removeAll()

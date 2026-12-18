@@ -2,6 +2,27 @@ import Foundation
 import VideoToolbox
 import CoreMedia
 
+/// The desktop submits serially on its own video queue. Two requests may
+/// overlap. If VT falls behind, the next submission must finish inline.
+struct DesktopDecodeWindow {
+    private(set) var pending = 0
+    private var lastOutput: UInt = 0
+
+    mutating func submit(referenceOnly: Bool) -> VTDecodeFrameFlags {
+        var flags: VTDecodeFrameFlags = pending < 2 ? [._EnableAsynchronousDecompression] : []
+        if referenceOnly { flags.insert(._DoNotOutputFrame) }
+        pending += 1
+        return flags
+    }
+
+    mutating func complete(output: UInt?) -> Bool {
+        pending -= 1
+        guard let output, output > lastOutput else { return false }
+        lastOutput = output
+        return true
+    }
+}
+
 public final class VTDecoder: @unchecked Sendable {
     private let lock = NSLock()
     private var decompressionSession: VTDecompressionSession?
@@ -19,11 +40,15 @@ public final class VTDecoder: @unchecked Sendable {
     public var onModeChanged: (@Sendable (Mode) -> Void)?
     public var onFailure: (@Sendable (OSStatus) -> Void)?
     private let softwareOnly: Bool
+    private let lowLatency: Bool
+    private var window = DesktopDecodeWindow()
+    private let outputLock = NSLock()
     private var errors = 0
     private var reportedFailure = false
 
-    public init(softwareOnly: Bool = false) {
+    public init(softwareOnly: Bool = false, lowLatency: Bool = false) {
         self.softwareOnly = softwareOnly
+        self.lowLatency = lowLatency
     }
 
     // VT may fail synchronously on submission or asynchronously on output.
@@ -116,6 +141,15 @@ public final class VTDecoder: @unchecked Sendable {
             decompressionOutputCallback: { (decompressionOutputRefCon, sourceFrameRefCon, status, _, imageBuffer, _, _) in
                 guard let refCon = decompressionOutputRefCon else { return }
                 let decoder = Unmanaged<VTDecoder>.fromOpaque(refCon).takeUnretainedValue()
+                // Retire even failed and reference-only requests. Serialize the
+                // freshness check with delivery, independently of the VT lock.
+                if decoder.lowLatency { decoder.outputLock.lock() }
+                defer { if decoder.lowLatency { decoder.outputLock.unlock() } }
+                if decoder.lowLatency {
+                    let token = status == noErr && imageBuffer != nil ? sourceFrameRefCon.map { UInt(bitPattern: $0) } : nil
+                    let deliver = decoder.lock.withLock { decoder.window.complete(output: token) }
+                    if status == noErr && !deliver { return }
+                }
                 guard status == noErr else { decoder.decoderFailed(status); return }
                 guard let buffer = imageBuffer else { return }
                 decoder.lock.lock()
@@ -167,18 +201,18 @@ public final class VTDecoder: @unchecked Sendable {
 
     /// Pushes a CMSampleBuffer to the current VideoToolbox session.
     public func decode(sampleBuffer: CMSampleBuffer) {
-        lock.lock()
-        let session = isInvalidated ? nil : decompressionSession
-        lock.unlock()
-        guard let session else { return }
+        decode(sampleBuffer: sampleBuffer, referenceOnly: false)
+    }
 
-        let flags: VTDecodeFrameFlags = [
-            ._EnableAsynchronousDecompression,
-            ._1xRealTimePlayback
-        ]
+    package func decode(sampleBuffer: CMSampleBuffer, referenceOnly: Bool) {
+        lock.lock()
+        guard !isInvalidated, let session = decompressionSession else { lock.unlock(); return }
+        let flags: VTDecodeFrameFlags = lowLatency ? window.submit(referenceOnly: referenceOnly)
+            : [._EnableAsynchronousDecompression, ._1xRealTimePlayback]
+        lock.unlock()
 
         let startToken = UInt(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds) | 1
-        let frameRefcon = UnsafeMutableRawPointer(bitPattern: startToken)
+        let frameRefcon = referenceOnly ? nil : UnsafeMutableRawPointer(bitPattern: startToken)
 
         var flagOut: VTDecodeInfoFlags = []
         let status = VTDecompressionSessionDecodeFrame(
@@ -189,7 +223,11 @@ public final class VTDecoder: @unchecked Sendable {
             infoFlagsOut: &flagOut
         )
 
-        if status != noErr, onFailure != nil {
+        if status != noErr && lowLatency {
+            // VT guarantees no callback on a synchronous submission error.
+            _ = lock.withLock { window.complete(output: nil) }
+            decoderFailed(status)
+        } else if status != noErr, onFailure != nil {
             decoderFailed(status)
         } else if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
             let now = CFAbsoluteTimeGetCurrent()

@@ -1,25 +1,76 @@
 import CoreMedia
 import Foundation
 import Testing
+import VideoToolbox
 @testable import MetalCastMedia
 
 @Suite("Media")
 struct MediaTests {
-    @Test("Interactive redraw requires a new foreground frame and expires after a slow response")
-    func interactivePacing() {
+    @Test("Input promotes fresh frames, extends the burst and cancels a pending idle redraw")
+    func interactivePacing() throws {
         var pacer = MetalFramePacer()
+        pacer.mode = .desktop
+        func draw(_ time: UInt64) -> Bool { pacer.beginDraw(now: time) }
+        func request(_ time: UInt64) -> (ticket: UInt64, deadline: UInt64)? { pacer.request(now: time) }
         func immediate(frame: UInt64, now: UInt64) -> Bool { pacer.takeImmediateDraw(frame: frame, now: now) }
-        pacer.expectResponse(after: 10, now: 0)
-        #expect(!immediate(frame: 10, now: 5))
+        #expect(draw(0))
+        let idle = try #require(request(1_000_000))
+        #expect(idle.deadline == 1_000_000_000 / 30)
+        pacer.expectResponse(after: 10, now: 2_000_000, fps: 120)
+        #expect(!immediate(frame: 10, now: 3_000_000))
+        let fresh = try #require(request(4_000_000))
+        #expect(fresh.ticket != idle.ticket && fresh.deadline == 4_000_000)
+        pacer.expectResponse(after: 11, now: 5_000_000, fps: 120)
         #expect(immediate(frame: 11, now: 20_000_000))
-        #expect(!immediate(frame: 12, now: 21_000_000))
-        pacer.expectResponse(after: 12, now: 22_000_000)
-        #expect(!immediate(frame: 13, now: 400_000_000))
-        pacer.expectResponse(after: 13, now: 410_000_000)
+        #expect(draw(20_000_000))
+        #expect(!immediate(frame: 11, now: 21_000_000))
+        #expect(request(21_000_000)?.deadline == 21_000_000)
+        #expect(draw(22_000_000))
+        #expect(request(23_000_000)?.deadline == 21_000_000 + 1_000_000_000 / 120)
+        #expect(immediate(frame: 12, now: 30_000_000))
+        pacer.expectResponse(after: 12, now: 600_000_000)
+        #expect(immediate(frame: 13, now: 700_000_000))
+        #expect(!immediate(frame: 14, now: 1_250_000_000))
+        pacer.expectResponse(after: 14, now: 1_260_000_000)
         pacer.mode = .background
-        pacer.expectResponse(after: 14, now: 420_000_000)
-        pacer.mode = .unlimited
-        #expect(!immediate(frame: 15, now: 430_000_000))
+        pacer.expectResponse(after: 15, now: 1_270_000_000)
+        pacer.mode = .desktop
+        #expect(!immediate(frame: 16, now: 1_280_000_000))
+    }
+
+    @Test("Passive high-rate video returns to AppKit cadence, while constrained streams cannot boost")
+    func desktopVideoPacing() {
+        var pacer = MetalFramePacer()
+        pacer.mode = .desktop
+        for index in 0..<4 {
+            let now = UInt64(index) * 16_666_666
+            let request = pacer.request(now: now)
+            if index == 3 { #expect(request?.deadline == now) }
+            if let request, request.deadline <= now { _ = pacer.beginDraw(now: now) }
+            if index == 2 { _ = pacer.beginDraw(now: now) }
+        }
+        for mode in [MetalRenderer.FrameRate.unlimited, .suspended, .background] {
+            pacer.mode = mode
+            pacer.expectResponse(after: 1, now: 100_000_000)
+            let immediate = pacer.takeImmediateDraw(frame: 2, now: 110_000_000)
+            #expect(!immediate)
+        }
+    }
+
+    @Test("Desktop VT has at most two asynchronous submissions and late callbacks never replace newer frames")
+    func desktopDecodePressure() {
+        var window = DesktopDecodeWindow()
+        func finish(_ token: UInt?) -> Bool { window.complete(output: token) }
+        func submit(_ referenceOnly: Bool) -> VTDecodeFrameFlags { window.submit(referenceOnly: referenceOnly) }
+        #expect(submit(true) == [._EnableAsynchronousDecompression, ._DoNotOutputFrame])
+        #expect(submit(false) == [._EnableAsynchronousDecompression])
+        #expect(submit(false).isEmpty)
+        #expect(finish(3))
+        #expect(!finish(nil))
+        #expect(!finish(2))
+        #expect(window.pending == 0)
+        #expect(submit(false) == [._EnableAsynchronousDecompression])
+        #expect(finish(4))
     }
 
     @Test("Background redraws coalesce, deliver the trailing frame, and wake without waiting on stale work")
@@ -72,6 +123,22 @@ struct MediaTests {
         parser.parsePacket(try fixture(.h264, 1))
         #expect(mode.wait(timeout: .now() + 2) == .success)
         #expect(frame.wait(timeout: .now() + 2) == .success)
+    }
+
+    @Test("A burst of superseded pictures delivers only its trailing image through VideoToolbox")
+    func desktopDecodeBurst() throws {
+        let decoder = VTDecoder(softwareOnly: true, lowLatency: true)
+        let frame = DispatchSemaphore(value: 0)
+        decoder.onPixelBuffer = { _ in frame.signal() }
+        let parser = AnnexBParser(codec: .h264)
+        parser.onFormatDescription = { decoder.updateFormatDescription($0) }
+        let packet = try fixture(.h264, 1)
+        for i in 0..<12 {
+            parser.parsePacket(packet) { decoder.decode(sampleBuffer: $0, referenceOnly: i < 11) }
+        }
+        #expect(frame.wait(timeout: .now() + 2) == .success)
+        decoder.invalidate()
+        #expect(frame.wait(timeout: .now()) == .timedOut)
     }
 
     @Test("VideoToolbox reports one failure for a bad codec, even across repeated format changes")

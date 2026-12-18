@@ -96,11 +96,17 @@
 
 点击未激活的远程桌面内容区时，第一下会直接传给对应应用。左键按下时的短暂圆环由 Mac 本地绘制，表示已提交输入。Android 是否执行仍以应用画面为准。悬停和拖动合并短时间内的重复移动，松开前先发送最后一个拖动位置。后台及最小化的帧率限制保持不变。
 
+**交互响应**
+
+- 点击、拖动、滚动或键入后，前台窗口会优先绘制接下来 650 毫秒内的新画面。连续操作会延长这段时间。Mac 根据屏幕刷新率和用户的帧率上限安排绘制。静止时不补帧，持续播放的高帧率视频仍可正常刷新。弱网限帧、软件解码和切到后台时停止提速。
+- 定制服务端对前台编码请求零延迟和零 B 帧，设备拒绝时重试原参数。较小的视频包将帧头和数据一起写入，减少 ADB 分段传输。交互提帧发生在 Mac 绘制端，不会因每次输入重启 Android 编码器。实际帧率仍受 Android 画面更新、编码器和网络限制。
+- 同一次读取已收到下一张完整画面时，旧画面仍参与参考帧解码，跳过图像输出。每个桌面窗口最多同时异步提交两帧，迟到的旧帧不会覆盖新帧。可按[点击、拖动和 Metal 呈现测试](docs/DESKTOP_STRESS.md#远程桌面的点击回归)分段检查延迟。
+
 **自由窗口的后台资源占用**
 
 | 窗口状态 | Android 编码策略 | Mac 显示策略 |
 |---|---|---|
-| 当前窗口 | 沿用投屏帧率与码率 | 正常显示 |
+| 当前窗口 | 沿用投屏帧率与码率，申请低延迟编码 | 低频更新按 30 Hz 合并，交互时优先显示新帧 |
 | 其他可见窗口、桌面失焦 | 最高 20 FPS | 最多每秒绘制 24 次 |
 | 画面完全被遮挡、整个桌面不可见 | 最高 3 FPS | 暂停绘制和解码 |
 | 最小化、显示桌面 | 请求暂停编码输入，设备忽略或拒绝时尝试 1 FPS | 暂停绘制和解码 |
@@ -338,7 +344,7 @@ metal-cast/
 
 仓库已包含远程桌面图标工具 `Resources/desktop-icons.jar`。修改 [图标工具源码](AndroidHelper/icons/DesktopIcons.java) 后，使用 JDK 21、Android SDK 35 和 Build Tools 35.0.0 运行 `bash AndroidHelper/icons/build.sh` 重新生成。该工具按批次临时运行，读取当前个人用户的应用图标，结束后清理临时文件，无需安装 APK。
 
-原版服务包来自 [scrcpy 5.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.1) 和 [4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)，校验值见 [ScrcpyServer.swift](Sources/MetalCastCore/ADB/ScrcpyServer.swift)。两版远程桌面服务端均已随仓库提供。需要重新生成 5.1 版本时，准备包含 `v5.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v5.1)，使用 JDK 21、Android SDK 37.2 和 Build Tools 37.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录依次应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch) 和 [网络补丁](AndroidHelper/desktop-server/network.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。生成兼容版时使用含 `v4.1` 标签的仓库，运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy 4.1`，输出为 `Resources/desktop-server-4.1.jar`。
+原版服务包来自 [scrcpy 5.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.1) 和 [4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)，校验值见 [ScrcpyServer.swift](Sources/MetalCastCore/ADB/ScrcpyServer.swift)。两版远程桌面服务端均已随仓库提供。需要重新生成 5.1 版本时，准备包含 `v5.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v5.1)，使用 JDK 21、Android SDK 37.2 和 Build Tools 37.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录依次应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch)、[网络补丁](AndroidHelper/desktop-server/network.patch) 和 [交互补丁](AndroidHelper/desktop-server/interaction.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。生成兼容版时使用含 `v4.1` 标签的仓库，运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy 4.1`，输出为 `Resources/desktop-server-4.1.jar`。
 
 ### 1. 一键编译并打包 Release 应用（推荐）
 ```bash

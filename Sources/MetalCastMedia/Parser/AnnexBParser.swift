@@ -82,6 +82,10 @@ public final class AnnexBParser: @unchecked Sendable {
     /// Consumes a complete framed Annex-B packet (one video frame / config unit from ScrcpyConnection),
     /// All VCL units in a framed packet belong to one access unit.
     public func parsePacket(_ packet: Data) {
+        parsePacket(packet, deliver: nil)
+    }
+
+    package func parsePacket(_ packet: Data, deliver: ((CMSampleBuffer) -> Void)?) {
         guard !packet.isEmpty else { return }
 
         var pendingFormatDescs: [CMVideoFormatDescription] = []
@@ -121,7 +125,8 @@ public final class AnnexBParser: @unchecked Sendable {
             formatCallback?(desc)
         }
         if let sample {
-            sampleCallback?(sample)
+            if let deliver { deliver(sample) }
+            else { sampleCallback?(sample) }
         }
     }
 

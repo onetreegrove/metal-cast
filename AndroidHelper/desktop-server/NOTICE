@@ -7,4 +7,5 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 MetalCast modifications: control commands for per-display video frame rate
 and live bit rate changes while retaining the Android virtual display,
-plus round-trip probes and encoder budget acknowledgements.
+round-trip probes, encoder budget acknowledgements, low-delay foreground
+encoding hints and single-write framing of small video packets.

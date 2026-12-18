@@ -107,6 +107,19 @@ struct RegressionTests {
         #expect(try await sockets[4].readExact(back.serialize().count, timeout: 2) == back.serialize())
     }
 
+    @Test("Video lookahead only suppresses output for a complete following picture")
+    func desktopFrameLookahead() {
+        let prefix = Data([1, 2, 3])
+        func next(_ flags: UInt8, size: UInt8 = 2) -> Bool {
+            let header = Data([flags]) + Data(repeating: 0, count: 10) + Data([size])
+            return ScrcpyConnection.hasNextPicture(in: prefix + header + Data([10, 11]), offset: prefix.count)
+        }
+        #expect(next(0) && next(0x20))
+        #expect(!next(0x40) && !next(0x80))
+        #expect(!next(0, size: 0) && !next(0, size: 3))
+        #expect(!ScrcpyConnection.hasNextPicture(in: prefix, offset: 0))
+    }
+
     @Test("A stalled desktop decoder cannot hold a down/up pair behind a video frame")
     func desktopControlWhileVideoBlocked() async throws {
         let stream = ScrcpyConnection(port: 0, audioEnabled: false, independentVideo: true)

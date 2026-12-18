@@ -1,0 +1,84 @@
+--- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+@@ -93,4 +93,5 @@
+         boolean desktop = capture instanceof NewDisplayCapture;
+         boolean canSuspend = true;
++        boolean lowDelay = desktop;
+
+         MediaCodecInfo.VideoCapabilities caps;
+@@ -147,4 +148,11 @@
+                                                 : desktopFormat(codec, limit);
+                 boolean suspend = limit == 1 && canSuspend;
++                boolean interactive = lowDelay && limit == 0;
++                if (interactive) {
++                    // Request no look-ahead or B-frame reordering. Keep scrcpy's
++                    // original real-time priority, fps ceiling and bit budget.
++                    format.setInteger(MediaFormat.KEY_LATENCY, 0);
++                    format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
++                }
+                 if (suspend) {
+                     // Devices ignoring the hint still get the 1 fps cap.
+@@ -167,5 +175,6 @@
+                     mediaCodecStarted = true;
+                     if (desktop) {
+-                        Ln.i("MetalCast desktop encoder cap=" + limit + " suspend=" + suspend + " bitrate=" + format.getInteger(MediaFormat.KEY_BIT_RATE));
++                        Ln.i("MetalCast desktop encoder cap=" + limit + " suspend=" + suspend + " bitrate=" + format.getInteger(MediaFormat.KEY_BIT_RATE)
++                                + " lowDelayRequested=" + interactive);
+                     }
+
+@@ -195,5 +204,8 @@
+                     }
+                     Ln.e("Capture/encoding error: " + e.getClass().getName() + ": " + e.getMessage());
+-                    if (suspend && !(e instanceof IOException)) {
++                    if (interactive && !(e instanceof IOException)) {
++                        lowDelay = false;
++                        Ln.w("MetalCast desktop low delay unavailable, retrying original settings");
++                    } else if (suspend && !(e instanceof IOException)) {
+                         canSuspend = false;
+                         Ln.w("MetalCast desktop suspend unavailable, retrying at 1 fps");
+--- a/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
++++ b/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
+@@ -25,4 +25,7 @@
+
+     private final ByteBuffer headerBuffer = ByteBuffer.allocate(12);
++    // MetalCast: keep each small video frame and its header in one socket
++    // write, so adb never needs another round trip for just the payload.
++    private ByteBuffer videoPacket;
+
+     public Streamer(FileDescriptor fd, Codec codec, boolean sendCodecMeta, boolean sendFrameMeta) {
+@@ -47,4 +50,7 @@
+
+     public void writeVideoHeader() throws IOException {
++        if (sendFrameMeta) {
++            videoPacket = ByteBuffer.allocateDirect(64 * 1024);
++        }
+         if (sendStreamMeta) {
+             ByteBuffer buffer = ByteBuffer.allocate(4);
+@@ -76,5 +82,14 @@
+
+         if (sendFrameMeta) {
+-            writeFrameMeta(fd, buffer.remaining(), pts, config, keyFrame);
++            prepareFrameMeta(buffer.remaining(), pts, config, keyFrame);
++            if (videoPacket != null && buffer.remaining() <= videoPacket.capacity() - headerBuffer.remaining()) {
++                videoPacket.clear();
++                videoPacket.put(headerBuffer);
++                videoPacket.put(buffer);
++                videoPacket.flip();
++                IO.writeFully(fd, videoPacket);
++                return;
++            }
++            IO.writeFully(fd, headerBuffer);
+         }
+
+@@ -105,5 +120,5 @@
+     }
+
+-    private void writeFrameMeta(FileDescriptor fd, int packetSize, long pts, boolean config, boolean keyFrame) throws IOException {
++    private void prepareFrameMeta(int packetSize, long pts, boolean config, boolean keyFrame) {
+         headerBuffer.clear();
+
+@@ -121,4 +136,3 @@
+         headerBuffer.putInt(packetSize);
+         headerBuffer.flip();
+-        IO.writeFully(fd, headerBuffer);
+     }

@@ -67,8 +67,10 @@ extension AppProjectionSmokeTests {
             let initial = try await displays(device)
             try #require(id > 0 && initial.displayIDs[probe.packageName] == id && initial.main == before.main)
             try await Task.sleep(for: .seconds(1))
-            func event(_ type: NSEvent.EventType, _ number: Int) throws -> NSEvent {
-                let point = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+            func event(_ type: NSEvent.EventType, _ number: Int, marker: Int? = nil) throws -> NSEvent {
+                let rect = view.inputController.videoRect(in: view.bounds.size)
+                let x = marker.map { rect.minX + (CGFloat($0) + 0.5) * rect.width / 256 } ?? rect.midX
+                let point = NSPoint(x: x, y: rect.midY)
                 return try #require(NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil),
                     modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                     windowNumber: window.windowNumber, context: nil, eventNumber: number, clickCount: 1, pressure: 1))
@@ -138,6 +140,53 @@ extension AppProjectionSmokeTests {
             }
             print("[Clicks] burst sent=\(sent) transitions=\(transitions)")
             #expect(sent == 12 && transitions == 12 && release == nil)
+
+            func dragMarker() -> Int? {
+                guard let frame = controller.latestTestFrame, CVPixelBufferGetPlaneCount(frame) == 2,
+                      CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return nil }
+                defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+                guard let pixels = CVPixelBufferGetBaseAddressOfPlane(frame, 0) else { return nil }
+                let row = CVPixelBufferGetHeightOfPlane(frame, 0) / 4 * CVPixelBufferGetBytesPerRowOfPlane(frame, 0)
+                let width = CVPixelBufferGetWidthOfPlane(frame, 0)
+                var result = 0
+                for i in 0..<8 {
+                    let x = (2 * i + 1) * width / 16
+                    if pixels.load(fromByteOffset: row + x, as: UInt8.self) > 128 { result |= 1 << i }
+                }
+                return result
+            }
+            // A unique code per input lets us match visible positions even if
+            // Android or the renderer coalesced some intermediate moves.
+            try await Task.sleep(for: .seconds(1))
+            try #require(front.canControl && front.displayID == id && front.foregroundApp?.id == probe.id)
+            let start = ProcessInfo.processInfo.systemUptime
+            var times = [Int: Double]()
+            var samples = [Int]()
+            var last = 48
+            var reversed = 0
+            var next = 49
+            view.mouseDown(with: try event(.leftMouseDown, 48, marker: 48))
+            while ProcessInfo.processInfo.systemUptime - start < 5 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if next <= 208 && now - start >= Double(next - 48) / 80 {
+                    times[next] = now
+                    view.mouseDragged(with: try event(.leftMouseDragged, next, marker: next))
+                    next += 1
+                } else if next == 209 && now - start >= 2.05 {
+                    view.mouseUp(with: try event(.leftMouseUp, next, marker: 208))
+                    next += 1
+                }
+                if let position = dragMarker(), position != last, let submitted = times[position] {
+                    if position < last { reversed += 1 }
+                    samples.append(Int((now - submitted) * 1000))
+                    last = position
+                }
+                if next == 210 && last == 208 { break }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            samples.sort()
+            print("[Drag] positions=\(samples.count) last=\(last) reversed=\(reversed) response_ms=\(samples)")
+            #expect(samples.count >= 10 && reversed == 0 && last == 208 && next == 210)
             root.requestUserStop()
             await root.cleanupTask?.value
             try await Task.sleep(for: .seconds(2))

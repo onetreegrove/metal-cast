@@ -267,6 +267,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             desktopMotion.finish()
             inputController.desktopMouse(.secondaryDown, at: convert(event.locationInWindow, from: nil), in: bounds.size)
             mirror.activateDesktopPane()
+            expectResponse()
             return
         }
         switch rightClickAction {

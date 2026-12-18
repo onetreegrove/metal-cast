@@ -36,13 +36,26 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     var rendererReady: Bool { renderer != nil }
     var lastPresentation: ContinuousClock.Instant? { renderer?.lastPresentation }
 
-    func expectInputResponse() {
-        renderer?.expectInputResponse()
+    private var desktopRefresh = 60
+
+    private func refreshDesktopRate() {
+        guard let mirror, mirror.isDesktop else { return }
+        let maximum = Int(mirror.options.selectedFps)
+        let refresh = mtkView.window?.screen?.maximumFramesPerSecond ?? 60
+        desktopRefresh = maximum > 0 ? min(maximum, refresh) : refresh
     }
 
-    func setDesktopFrameRate(for visibility: DesktopVisibility) {
+    func expectInputResponse() {
+        renderer?.expectInputResponse(fps: desktopRefresh)
+    }
+
+    func setDesktopFrameRate(for visibility: DesktopVisibility, limited: Bool) {
         switch visibility {
-        case .foreground: renderer?.setFrameRate(.unlimited)
+        case .foreground:
+            refreshDesktopRate()
+            // Network and software caps are already enforced by the encoder.
+            // Keep ordinary on-demand drawing, with no interaction burst.
+            renderer?.setFrameRate(limited ? .unlimited : .desktop)
         case .background: renderer?.setFrameRate(.background)
         case .occluded, .minimized: renderer?.setFrameRate(.suspended)
         }
@@ -793,6 +806,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     public func windowDidChangeBackingProperties(_ notification: Notification) { desktopCanvas?.resizeStreams() }
+    public func windowDidChangeScreen(_ notification: Notification) {
+        guard let mirror, mirror.isDesktop else { return }
+        for pane in mirror.desktopPanes { pane.mirrorWindowController?.refreshDesktopRate() }
+    }
     public func windowDidDeminiaturize(_ notification: Notification) {
         desktopCanvas?.updateVisibility()
         desktopCanvas?.resizeStreams()

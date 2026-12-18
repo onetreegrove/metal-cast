@@ -139,7 +139,7 @@ final class DesktopVideoGate: @unchecked Sendable {
 
     // Called serially by the socket reader. AnnexBParser suppresses duplicate
     // format notifications, so initialize each decoder from its first sample.
-    func decode(_ sample: CMSampleBuffer) {
+    func decode(_ sample: CMSampleBuffer, referenceOnly: Bool = false) {
         guard let description = CMSampleBufferGetFormatDescription(sample) else { return }
         lock.lock()
         guard let decoder, reference == .intact else { lock.unlock(); return }
@@ -147,7 +147,7 @@ final class DesktopVideoGate: @unchecked Sendable {
         format = description
         lock.unlock()
         if changed { decoder.updateFormatDescription(description) }
-        decoder.decode(sampleBuffer: sample)
+        decoder.decode(sampleBuffer: sample, referenceOnly: referenceOnly)
     }
 
     func deliver(from source: VTDecoder, _ action: () -> Void) {

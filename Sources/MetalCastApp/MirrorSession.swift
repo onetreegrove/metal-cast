@@ -227,9 +227,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                 installDecoder(in: controller)
             }
         }
-        mirrorWindowController?.setDesktopFrameRate(for: desktopVisibility)
-        let needsKeyFrame = desktopVideoGate.setSuspended(desktopVisibility.suspended)
         let cap = decoderMode == .software || networkFrameLimit
+        mirrorWindowController?.setDesktopFrameRate(for: desktopVisibility, limited: cap)
+        let needsKeyFrame = desktopVideoGate.setSuspended(desktopVisibility.suspended)
         let mode: DesktopVisibility = cap && desktopVisibility == .foreground ? .background : desktopVisibility
         desktopEncoder.update(mode, needsKeyFrame: needsKeyFrame) { [weak self] message in
             guard let self, isCurrent, isStreaming else { return }
@@ -300,14 +300,14 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     @discardableResult
     private func installDecoder(in controller: MirrorWindowController) -> VTDecoder {
-        let decoder = VTDecoder(softwareOnly: softwareOnly)
+        let decoder = VTDecoder(softwareOnly: softwareOnly, lowLatency: isDesktop)
         let gate = isDesktop ? desktopVideoGate : nil
         decoder.onModeChanged = { [weak self, weak decoder] mode in
             Task { @MainActor in
                 guard let self, let decoder, self.isCurrent, self.currentDecoder === decoder,
                       self.decoderMode != mode else { return }
                 self.decoderMode = mode
-                if self.desktopParent != nil {
+                if self.isDesktop {
                     if self.isStreaming { self.applyDesktopVisibility() }
                     self.canvas?.refreshTitles()
                 }
@@ -1003,7 +1003,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func receiveServerLog(_ fragment: String) {
         guard isCurrent else { return }
-        if isDesktop, desktopEncoder.receive(fragment), desktopParent != nil, isStreaming {
+        if isDesktop, desktopEncoder.receive(fragment), isStreaming {
             applyDesktopVisibility()
         }
         if !hasReceivedFirstFrame || (projection != nil && !appLaunchSent) {
@@ -1152,7 +1152,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                     telemetryAccumulator.recordVideoBytes(bytes, config: config)
                     return gate.accepts(config: config, keyFrame: keyFrame)
                 }
-                connection.onVideoData = { parser.parsePacket($0) }
+                connection.onDesktopVideoData = { packet, referenceOnly in
+                    parser.parsePacket(packet) { gate.decode($0, referenceOnly: referenceOnly) }
+                }
             } else {
                 connection.onVideoData = { chunk in
                     telemetryAccumulator.recordVideoBytes(chunk.count)
@@ -1239,9 +1241,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
             let desktop = isDesktop
             let decoder = installDecoder(in: winController)
-            if let gate {
-                parser.onSampleBuffer = { gate.decode($0) }
-            } else {
+            if gate == nil {
                 parser.onSampleBuffer = { [weak decoder] in decoder?.decode(sampleBuffer: $0) }
             }
 
@@ -1498,11 +1498,11 @@ final class MirrorSession: ObservableObject, Identifiable {
             desktopRetry.connected()
             desktopRoot.rememberDesktopBoot()
             mirrorWindowController?.scheduleDesktopResize()
+            // Even minimized restores need a decoded first frame to finish startup.
+            applyDesktopVisibility()
         }
         updateStreamingStatus()
         if let desktopParent, let app = projection?.app {
-            // Even minimized restores need a decoded first frame to finish startup.
-            applyDesktopVisibility()
             canvas?.refreshTitles()
             desktopParent.mirrorWindowController?.desktopWorkspace?.record(app.name, desktopRetry.attempt == 0 ? "已打开窗口" : "连接已恢复", symbol: "macwindow")
         }

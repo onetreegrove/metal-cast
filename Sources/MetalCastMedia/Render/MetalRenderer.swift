@@ -9,36 +9,67 @@ struct MetalFramePacer {
     var mode: MetalRenderer.FrameRate = .unlimited {
         didSet {
             pending = nil
-            if mode != .unlimited { interactive = nil }
+            interactive = nil
+            lastArrival = nil
+            fastIntervals = 0
         }
     }
     private(set) var pending: UInt64?
     private var sequence: UInt64 = 0
-    private var nextDraw: UInt64 = 0
-    private var interactive: (after: UInt64, until: UInt64)?
+    private var lastDraw: UInt64?
+    private var lastArrival: UInt64?
+    private var fastIntervals = 0
+    private var interactive: (after: UInt64, until: UInt64, interval: UInt64, next: UInt64?)?
 
-    mutating func expectResponse(after frame: UInt64, now: UInt64) {
-        guard mode == .unlimited else { return }
-        interactive = (frame, now + 350_000_000)
+    mutating func expectResponse(after frame: UInt64, now: UInt64, fps: Int = 60) {
+        guard mode == .desktop else { return }
+        // More pointer events must not push the first eligible frame forward.
+        let interval = 1_000_000_000 / UInt64(max(1, fps))
+        if let current = interactive, now < current.until {
+            interactive = (current.after, now + 650_000_000, interval, current.next)
+        } else {
+            interactive = (frame, now + 650_000_000, interval, nil)
+        }
     }
 
     mutating func takeImmediateDraw(frame: UInt64, now: UInt64) -> Bool {
-        guard let request = interactive, request.after != frame else { return false }
-        interactive = nil
-        return now <= request.until && mode == .unlimited
+        guard let request = interactive, now < request.until, request.after != frame else { return false }
+        interactive?.after = frame
+        return true
     }
 
     mutating func request(now: UInt64) -> (ticket: UInt64, deadline: UInt64)? {
+        var deadline = now
+        if mode == .desktop {
+            // Coalesce idle UI updates at 30 Hz. A sustained animation or
+            // video keeps the normal AppKit cadence even without user input.
+            fastIntervals = lastArrival.map { now - $0 < 32_000_000 } == true ? min(3, fastIntervals + 1) : 0
+            lastArrival = now
+            if let burst = interactive, now < burst.until {
+                if let next = burst.next {
+                    deadline = max(now, next)
+                } else {
+                    pending = nil // supersede a queued idle redraw only on new video
+                }
+                // Pace against the requested deadline. Adding the interval to
+                // actual draw time accumulates main-queue jitter on every frame.
+                if pending == nil { interactive?.next = deadline + burst.interval }
+            } else if fastIntervals < 3 {
+                if let lastDraw { deadline = max(now, lastDraw + 1_000_000_000 / 30) }
+            }
+        } else if mode == .background, let lastDraw {
+            deadline = max(now, lastDraw + 1_000_000_000 / 24)
+        }
         guard mode != .suspended, pending == nil else { return nil }
         sequence &+= 1
         pending = sequence
-        return (sequence, mode == .background ? max(now, nextDraw) : now)
+        return (sequence, deadline)
     }
 
     mutating func beginDraw(now: UInt64) -> Bool {
         pending = nil
         guard mode != .suspended else { return false }
-        nextDraw = now + 1_000_000_000 / 24
+        lastDraw = now
         return true
     }
 }
@@ -55,10 +86,14 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
     private var frameID: UInt64 = 0
-    public enum FrameRate: Sendable { case unlimited, background, suspended }
+    public enum FrameRate: Sendable { case unlimited, desktop, background, suspended }
     private var pacer = MetalFramePacer()
     private var drawFrameCount = 0
     private var lastPresented: ContinuousClock.Instant?
+    #if DEBUG
+    private var presentedSample: (id: UInt64, time: Double)?
+    var lastTestPresentation: (id: UInt64, time: Double)? { lock.withLock { presentedSample } }
+    #endif
 
     public var lastPresentation: ContinuousClock.Instant? {
         lock.lock()
@@ -200,9 +235,9 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         }
     }
 
-    /// Arm a single fresh frame. Never draw synchronously from an input handler.
-    public func expectInputResponse() {
-        lock.withLock { pacer.expectResponse(after: frameID, now: DispatchTime.now().uptimeNanoseconds) }
+    /// Extend a burst on fresh video only. No timer or synchronous drawing on input.
+    public func expectInputResponse(fps: Int = 60) {
+        lock.withLock { pacer.expectResponse(after: frameID, now: DispatchTime.now().uptimeNanoseconds, fps: fps) }
     }
 
     private func scheduleDrawLocked() {
@@ -257,6 +292,9 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func draw(in view: MTKView) {
         lock.lock()
         let pixelBuffer = pacer.beginDraw(now: DispatchTime.now().uptimeNanoseconds) ? latestPixelBuffer : nil
+        #if DEBUG
+        let id = frameID
+        #endif
         lock.unlock()
 
         guard let pixelBuffer,
@@ -362,6 +400,9 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
             guard let self, frame.presentedTime > 0 else { return }
             self.lock.lock()
             self.lastPresented = .now
+            #if DEBUG
+            self.presentedSample = (id, frame.presentedTime)
+            #endif
             self.lock.unlock()
         }
         commandBuffer.present(drawable)
