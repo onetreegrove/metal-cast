@@ -1,0 +1,418 @@
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+@@ -42,7 +42,16 @@
+     // Desktop network v1: uint32 probe id, uint8 bandwidth percentage.
+     public static final int TYPE_DESKTOP_NETWORK = 0x84;
+     public static final int TYPE_DESKTOP_TIMED_INPUT = 0x85;
++    public static final int TYPE_DIRECT = 0x86;
++    public static final int TYPE_REPLAY = 0x87;
+     int traceId;
++
++    static ControlMessage direct(int type, long seq, byte[] body) {
++        ControlMessage msg = createEmpty(type);
++        msg.sequence = seq;
++        msg.data = body;
++        return msg;
++    }
+     private int desktopPercent;
+
+     public static ControlMessage createDesktopNetwork(int sequence, int percent) {
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+@@ -22,8 +22,8 @@
+     // read or delay. Compare everything except X/Y, including pointer id,
+     // pressure, resolution and buttons. Tagged samples are boundaries too.
+     private static final class InputBuffer extends BufferedInputStream {
+-        InputBuffer(InputStream input) {
+-            super(input);
++        InputBuffer(InputStream input, int capacity) {
++            super(input, capacity);
+         }
+
+         void skipStaleMotion() {
+@@ -44,7 +44,11 @@
+     private boolean timed;
+
+     public ControlMessageReader(InputStream rawInputStream) {
+-        buffer = new InputBuffer(rawInputStream);
++        this(rawInputStream, 8192);
++    }
++
++    ControlMessageReader(InputStream rawInputStream, int capacity) {
++        buffer = new InputBuffer(rawInputStream, capacity);
+         dis = new DataInputStream(buffer);
+     }
+
+@@ -54,6 +58,17 @@
+         }
+         int type = dis.readUnsignedByte();
+         switch (type) {
++            case ControlMessage.TYPE_DIRECT:
++                byte[] offer = new byte[69];
++                dis.readFully(offer);
++                return ControlMessage.direct(type, 0, offer);
++            case ControlMessage.TYPE_REPLAY:
++                long id = dis.readInt() & 0xffffffffL;
++                int size = dis.readUnsignedByte();
++                if (size < 21 || size > 74) throw new ControlProtocolException("Invalid input batch");
++                byte[] body = new byte[size];
++                dis.readFully(body);
++                return ControlMessage.direct(type, id, body);
+             case ControlMessage.TYPE_DESKTOP_NETWORK:
+                 return ControlMessage.createDesktopNetwork(dis.readInt(), dis.readUnsignedByte());
+             case ControlMessage.TYPE_DESKTOP_TIMED_INPUT:
+--- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+@@ -243,6 +243,7 @@
+             SystemClock.sleep(500);
+         }
+
++        if (surfaceCapture instanceof NewDisplayCapture) DirectInput.prioritize();
+         boolean alive = true;
+         while (!Thread.currentThread().isInterrupted() && alive) {
+             alive = handleEvent();
+@@ -284,6 +285,7 @@
+             } catch (IOException e) {
+                 Ln.e("Controller error", e);
+             } finally {
++                closeDirect();
+                 Ln.d("Controller stopped");
+                 if (uhidManager != null) {
+                     uhidManager.closeAll();
+@@ -299,6 +301,7 @@
+
+     @Override
+     public void stop() {
++        closeDirect();
+         if (keepActiveThread != null) {
+             keepActiveThread.interrupt();
+         }
+@@ -317,6 +320,41 @@
+         }
+         if (sender != null) {
+             sender.join();
++        }
++    }
++
++    private DirectInput direct;
++    private boolean closing;
++
++    private synchronized void openDirect(byte[] offer) {
++        if (!closing && direct == null && supportsInputEvents && surfaceCapture instanceof NewDisplayCapture) {
++            direct = new DirectInput(this::injectPointer);
++            direct.start(offer, sender);
++        }
++    }
++
++    private synchronized void closeDirect() {
++        closing = true;
++        if (direct != null) direct.stop();
++    }
++
++    // Both paths use the same pointer state, coordinate mapper and display ID.
++    private synchronized void injectPointer(ControlMessage msg) {
++        if (closing) return;
++        int type = msg.getType();
++        if (supportsInputEvents) {
++            long received = msg.traceId == 0 ? 0 : System.nanoTime() / 1000;
++            boolean ok = type == ControlMessage.TYPE_INJECT_TOUCH_EVENT
++                    ? injectTouch(msg.getAction(), msg.getPointerId(), msg.getPosition(), msg.getPressure(), msg.getActionButton(), msg.getButtons())
++                    : injectScroll(msg.getPosition(), msg.getHScroll(), msg.getVScroll(), msg.getButtons());
++            if (msg.traceId != 0 && surfaceCapture instanceof NewDisplayCapture) {
++                long injected = System.nanoTime() / 1000;
++                CaptureControl control = surfaceCapture.getCaptureControl();
++                if (ok && control != null) {
++                    control.timeFramesUntil(injected + 2000000);
++                }
++                sender.send(DeviceMessage.desktopInput(msg.traceId, received, ok ? injected : 0));
++            }
+         }
+     }
+
+@@ -336,6 +374,12 @@
+
+         // Events for all sources (display or camera)
+         switch (type) {
++            case ControlMessage.TYPE_DIRECT:
++                openDirect(msg.getData());
++                return true;
++            case ControlMessage.TYPE_REPLAY:
++                if (direct != null) direct.deliver(msg.getSequence(), msg.getData());
++                return true;
+             case ControlMessage.TYPE_DESKTOP_NETWORK:
+                 if (surfaceCapture instanceof NewDisplayCapture) {
+                     CaptureControl control = surfaceCapture.getCaptureControl();
+@@ -382,20 +426,7 @@
+                     return true;
+                 case ControlMessage.TYPE_INJECT_TOUCH_EVENT:
+                 case ControlMessage.TYPE_INJECT_SCROLL_EVENT:
+-                    if (supportsInputEvents) {
+-                        long received = msg.traceId == 0 ? 0 : System.nanoTime() / 1000;
+-                        boolean ok = type == ControlMessage.TYPE_INJECT_TOUCH_EVENT
+-                                ? injectTouch(msg.getAction(), msg.getPointerId(), msg.getPosition(), msg.getPressure(), msg.getActionButton(), msg.getButtons())
+-                                : injectScroll(msg.getPosition(), msg.getHScroll(), msg.getVScroll(), msg.getButtons());
+-                        if (msg.traceId != 0 && surfaceCapture instanceof NewDisplayCapture) {
+-                            long injected = System.nanoTime() / 1000;
+-                            CaptureControl control = surfaceCapture.getCaptureControl();
+-                            if (ok && control != null) {
+-                                control.timeFramesUntil(injected + 2000000);
+-                            }
+-                            sender.send(DeviceMessage.desktopInput(msg.traceId, received, ok ? injected : 0));
+-                        }
+-                    }
++                    injectPointer(msg);
+                     return true;
+                 case ControlMessage.TYPE_BACK_OR_SCREEN_ON:
+                     if (supportsInputEvents) {
+--- a/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessage.java
+@@ -7,6 +7,16 @@
+
+     public static final int TYPE_DESKTOP_NETWORK = 0x84;
+     public static final int TYPE_DESKTOP_INPUT = 0x85;
++    public static final int TYPE_DIRECT = 0x86;
++
++    static DeviceMessage direct(int port, byte[] publicKey) {
++        DeviceMessage msg = new DeviceMessage();
++        msg.type = TYPE_DIRECT;
++        msg.sequence = port;
++        msg.data = publicKey;
++        return msg;
++    }
++
+     long receivedUs;
+     long injectedUs;
+
+--- a/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessageWriter.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessageWriter.java
+@@ -23,6 +23,10 @@
+         int type = msg.getType();
+         dos.writeByte(type);
+         switch (type) {
++            case DeviceMessage.TYPE_DIRECT:
++                dos.writeShort((int) msg.getSequence());
++                dos.write(msg.getData());
++                break;
+             case DeviceMessage.TYPE_DESKTOP_INPUT:
+                 dos.writeInt((int) msg.getSequence());
+                 dos.writeLong(msg.receivedUs);
+--- /dev/null
++++ b/server/src/main/java/com/genymobile/scrcpy/control/DirectInput.java
+@@ -0,0 +1,181 @@
++package com.genymobile.scrcpy.control;
++
++import java.io.ByteArrayInputStream;
++import java.io.Closeable;
++import java.io.DataInputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.math.BigInteger;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.security.KeyFactory;
++import java.security.KeyPair;
++import java.security.KeyPairGenerator;
++import java.security.MessageDigest;
++import java.security.interfaces.ECPublicKey;
++import java.security.spec.ECGenParameterSpec;
++import java.security.spec.ECPoint;
++import java.security.spec.ECPublicKeySpec;
++import java.util.Arrays;
++
++import javax.crypto.Cipher;
++import javax.crypto.KeyAgreement;
++import javax.crypto.spec.GCMParameterSpec;
++import javax.crypto.spec.SecretKeySpec;
++
++/** One authenticated pointer stream per virtual display. The authenticated
++ * ADB control connection supplies both ephemeral public keys and the bind IP.
++ * No arbitrary scrcpy commands or device settings are accepted on the socket. */
++final class DirectInput {
++    interface Sink {
++        void inject(ControlMessage message);
++    }
++
++    private final Sink sink;
++    private volatile boolean stopped;
++    private volatile ServerSocket listener;
++    private volatile Socket client;
++    private long applied;
++
++    DirectInput(Sink sink) {
++        this.sink = sink;
++    }
++
++    static void prioritize() {
++        try {
++            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
++        } catch (RuntimeException ignored) {
++            // Vendor policies may disallow raising the priority of a shell process.
++        }
++    }
++
++    void start(byte[] offer, DeviceMessageSender sender) {
++        Thread t = new Thread(() -> {
++            try {
++                serve(offer, sender);
++            } catch (Exception ignored) {
++                // Closing the socket returns the client to the ordinary ADB path.
++            } finally {
++                close(listener);
++                close(client);
++            }
++        }, "desktop-pointer");
++        t.setDaemon(true);
++        t.start();
++    }
++
++    private static void close(Closeable resource) {
++        if (resource != null) {
++            try {
++                resource.close();
++            } catch (IOException ignored) {
++                // Concurrent stop.
++            }
++        }
++    }
++
++    void stop() {
++        stopped = true;
++        close(listener);
++        close(client);
++    }
++
++    private static void putCoordinate(byte[] out, int start, BigInteger number) {
++        byte[] bytes = number.toByteArray();
++        int n = Math.min(32, bytes.length);
++        System.arraycopy(bytes, bytes.length - n, out, start + 32 - n, n);
++    }
++
++    static SecretKeySpec agree(KeyPair local, byte[] pub) throws Exception {
++        if (pub.length != 65 || pub[0] != 4) throw new IOException("Public key");
++        ECPoint point = new ECPoint(new BigInteger(1, Arrays.copyOfRange(pub, 1, 33)), new BigInteger(1, Arrays.copyOfRange(pub, 33, 65)));
++        ECPublicKeySpec spec = new ECPublicKeySpec(point, ((ECPublicKey) local.getPublic()).getParams());
++        KeyAgreement agreement = KeyAgreement.getInstance("ECDH");
++        agreement.init(local.getPrivate());
++        agreement.doPhase(KeyFactory.getInstance("EC").generatePublic(spec), true);
++        // ANSI X9.63 KDF, SHA-256, one block.
++        MessageDigest hash = MessageDigest.getInstance("SHA-256");
++        hash.update(agreement.generateSecret());
++        hash.update(new byte[]{0, 0, 0, 1});
++        return new SecretKeySpec(hash.digest("MetalCast pointer v1".getBytes(StandardCharsets.UTF_8)), "AES");
++    }
++
++    static byte[] crypt(Cipher cipher, int mode, SecretKeySpec key, boolean reply, long seq, byte[] data) throws Exception {
++        byte[] iv = ByteBuffer.allocate(12).putInt(reply ? 0x01000000 : 0).putLong(seq).array();
++        cipher.init(mode, key, new GCMParameterSpec(128, iv));
++        return cipher.doFinal(data);
++    }
++
++    private void serve(byte[] offer, DeviceMessageSender sender) throws Exception {
++        InetAddress address = InetAddress.getByAddress(Arrays.copyOf(offer, 4));
++        if (!address.isSiteLocalAddress()) return;
++        listener = new ServerSocket();
++        if (stopped) return;
++        listener.bind(new InetSocketAddress(address, 0), 1);
++        listener.setSoTimeout(2500);
++        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
++        generator.initialize(new ECGenParameterSpec("secp256r1"));
++        KeyPair local = generator.generateKeyPair();
++        SecretKeySpec key = agree(local, Arrays.copyOfRange(offer, 4, 69));
++        ECPoint mine = ((ECPublicKey) local.getPublic()).getW();
++        byte[] pub = new byte[65];
++        pub[0] = 4;
++        putCoordinate(pub, 1, mine.getAffineX());
++        putCoordinate(pub, 33, mine.getAffineY());
++        sender.send(DeviceMessage.direct(listener.getLocalPort(), pub));
++        client = listener.accept();
++        listener.close();
++        if (stopped) return;
++        client.setTcpNoDelay(true);
++        client.setSoTimeout(2000);
++        DataInputStream in = new DataInputStream(client.getInputStream());
++        OutputStream out = client.getOutputStream();
++        Cipher read = Cipher.getInstance("AES/GCM/NoPadding");
++        Cipher ack = Cipher.getInstance("AES/GCM/NoPadding");
++        for (long seq = 0; !stopped && seq <= 0xffffffffL; ++seq) {
++            int length = in.readUnsignedByte();
++            if (seq == 0 ? length != 16 : length < 37 || length > 90) return;
++            byte[] frame = new byte[length];
++            in.readFully(frame);
++            byte[] body = crypt(read, Cipher.DECRYPT_MODE, key, false, seq, frame);
++            if (seq == 0) {
++                client.setSoTimeout(0);
++                prioritize();
++            } else {
++                deliver(seq, body);
++            }
++            out.write(crypt(ack, Cipher.ENCRYPT_MODE, key, true, seq, new byte[0]));
++        }
++    }
++
++    // ADB can replay the tail while the original TCP record is in flight.
++    // Commit under the same lock as injection, never on read or receipt.
++    synchronized void deliver(long sequence, byte[] body) throws IOException {
++        if (stopped || sequence <= applied) return;
++        if (sequence != applied + 1) throw new IOException("Input order");
++        int length = recordLength(body, 0);
++        if (length < body.length && length + recordLength(body, length) != body.length) {
++            throw new IOException("Input batch");
++        }
++        ControlMessageReader parser = new ControlMessageReader(new ByteArrayInputStream(body), 74);
++        ControlMessage first = parser.read();
++        ControlMessage second = length < body.length ? parser.read() : null;
++        sink.inject(first);
++        if (second != null) sink.inject(second);
++        applied = sequence;
++    }
++
++    private static int recordLength(byte[] data, int pos) throws IOException {
++        if (pos >= data.length) throw new IOException("Empty input");
++        int prefix = (data[pos] & 0xff) == ControlMessage.TYPE_DESKTOP_TIMED_INPUT ? 5 : 0;
++        if (pos + prefix >= data.length) throw new IOException("Input prefix");
++        int type = data[pos + prefix] & 0xff;
++        int size = type == ControlMessage.TYPE_INJECT_TOUCH_EVENT ? 32 : type == ControlMessage.TYPE_INJECT_SCROLL_EVENT ? 21 : 0;
++        if (size == 0 || pos + prefix + size > data.length) throw new IOException("Invalid pointer record");
++        return prefix + size;
++    }
++}
+--- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+@@ -125,6 +125,7 @@
+                 Ln.i("MetalCast desktop encoder v1 ready");
+                 Ln.i("MetalCast desktop network v1 ready");
+                 Ln.i("MetalCast desktop timing v1 ready");
++                Ln.i("MetalCast direct input v1 ready");
+             }
+             streamer.writeVideoHeader();
+
+@@ -154,6 +155,10 @@
+                     // original real-time priority, fps ceiling and bit budget.
+                     format.setInteger(MediaFormat.KEY_LATENCY, 0);
+                     format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
++                    // Avoid a synthetic idle repeat competing with the first
++                    // real UI update. Preserve the first-frame recovery repeat.
++                    format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
++                    format.setFloat(MediaFormat.KEY_OPERATING_RATE, maxFps > 0 ? maxFps : 60f);
+                 }
+                 if (suspend) {
+                     // Devices ignoring the hint still get the 1 fps cap.
+@@ -169,7 +174,14 @@
+                     mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                     surface = mediaCodec.createInputSurface();
+
++                    if (interactive && Build.VERSION.SDK_INT >= 30) {
++                        try {
++                            surface.setFrameRate(maxFps > 0 ? maxFps : 60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
++                        } catch (RuntimeException ignored) {
++                            // Some vendor surfaces do not support a cadence hint.
++                        }
++                    }
+                     capture.start(surface);
+                     captureStarted = true;
+
+                     mediaCodec.start();

@@ -59,6 +59,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
     package var onDesktopVideoData: (@Sendable (Data, Bool, DesktopTiming.Picture?) -> Void)?
     package let desktopTiming: DesktopTiming?
     private var motion: DesktopMotionWrites?
+    private var directHost: IPv4Address?
+    private var direct: DesktopDirectInput?
+    private var adbGesture = false
     public var onAudioData: (@Sendable (Data) -> Void)?
     public var onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
     public var onControlReady: (@Sendable () -> Void)?
@@ -219,6 +222,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             } else if self.controlEnabled && ((!self.audioEnabled && index == 2) || (self.audioEnabled && index == 3)) {
                 self.controlConnection = connection
                 self.readControlStream(connection)
+                self.negotiateInputIfReady()
             }
         }
     }
@@ -459,11 +463,50 @@ public final class ScrcpyConnection: @unchecked Sendable {
             }
             if case .desktopInput(let sequence, let arrived, let injected) = msg {
                 desktopTiming?.acknowledge(sequence, arrived: arrived, injected: injected)
+            } else if case .desktopDirect(let port, let peer) = msg {
+                direct?.accept(port: port, peer: peer)
             } else {
                 onDeviceMessage?(msg)
             }
         }
     }
+
+    // The log banner and ADB reverse connections may arrive in either order.
+    package func offerDirectInput(serial: String) {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["METALCAST_ADB_INPUT"] == "1" { return }
+        #endif
+        queue.async { [weak self] in
+            guard let self, self.directHost == nil, self.motion != nil, !self.hasDisconnected else { return }
+            self.directHost = DesktopDirectInput.address(serial)
+            self.negotiateInputIfReady()
+        }
+    }
+
+    private func negotiateInputIfReady() {
+        guard let directHost, direct == nil, controlConnection != nil, !hasDisconnected else { return }
+        let link = DesktopDirectInput(host: directHost, queue: queue, fallback: { [weak self] in
+            self?.writeProtocol($0)
+        }, status: { [weak self] ready in
+            self?.desktopTiming?.setDirect(ready)
+        })
+        self.direct = link
+        writeProtocol(link.offer())
+    }
+
+    // Auxiliary protocol writes do not participate in motion completion accounting.
+    private func writeProtocol(_ data: Data) {
+        guard !hasDisconnected, let controlConnection else { return }
+        controlConnection.send(content: data, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.handleDisconnect() }
+        })
+    }
+
+    #if DEBUG
+    package func interruptDirectInputForTest() {
+        queue.async { [weak self] in self?.direct?.stop(recover: true) }
+    }
+    #endif
 
     /// Sends a control message to the Android device
     public func sendControlMessage(_ message: ControlMessage, completion: (@Sendable (Bool) -> Void)? = nil) {
@@ -511,6 +554,17 @@ public final class ScrcpyConnection: @unchecked Sendable {
             }
             data.append(packet.data)
         }
+        // Only pointer events use the direct path. A gesture begun on ADB
+        // must finish there even if the handshake completes mid-drag.
+        let pointer = batch.allSatisfy { $0.kind != nil || $0.motion }
+        if pointer && !adbGesture && completion == nil && direct?.send(data) == true {
+            if let pending = motion?.completed() { write([pending], to: control) }
+            return
+        }
+        for packet in batch {
+            if packet.kind == .down { adbGesture = true }
+            if packet.kind == .up { adbGesture = false }
+        }
         sendData(data, to: control, completion: completion)
     }
 
@@ -526,6 +580,8 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private func handleDisconnect() {
         guard !hasDisconnected else { return }
         hasDisconnected = true
+        direct?.stop(recover: false)
+        direct = nil
         playbackControl.disconnected()
         onDisconnected?()
     }
@@ -536,6 +592,8 @@ public final class ScrcpyConnection: @unchecked Sendable {
             channelTimeout?.cancel()
             channelTimeout = nil
             playbackControl.disconnected()
+            direct?.stop(recover: false)
+            direct = nil
             listener?.cancel()
             listener = nil
             videoConnection?.cancel()

@@ -6,6 +6,19 @@ import VideoToolbox
 
 @Suite("Media")
 struct MediaTests {
+    @Test("A consistently slow display returns to normal pacing before retrying")
+    func displayRecovery() {
+        var policy = MetalPresentationPolicy()
+        policy.record(submitted: 1, presented: 1.050)
+        policy.record(submitted: 2, presented: 2.020)
+        policy.record(submitted: 3, presented: 3.050)
+        policy.record(submitted: 4, presented: 4.050)
+        #expect(policy.eligible(5))
+        policy.record(submitted: 5, presented: 5.050)
+        #expect(!policy.eligible(6))
+        #expect(policy.eligible(21))
+    }
+
     @Test("Input promotes fresh frames, extends the burst and cancels a pending idle redraw")
     func interactivePacing() throws {
         var pacer = MetalFramePacer()

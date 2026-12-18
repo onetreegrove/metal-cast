@@ -107,6 +107,8 @@ cat <<EOF > "$APP_DIR/Contents/Info.plist"
     <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>连接已授权的 Android 设备，通过局域网加密传输远程桌面触控事件。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

@@ -5,6 +5,7 @@ public enum DeviceMessage: Sendable {
     case ackClipboard(sequence: UInt64)
     case desktopNetwork(sequence: UInt32, bitrate: Int32)
     case desktopInput(sequence: UInt32, arrived: Int64, injected: Int64)
+    case desktopDirect(port: UInt16, peer: Data)
     case unknown(type: UInt8)
 
     public static func parse(from data: Data) -> (message: DeviceMessage?, bytesConsumed: Int) {
@@ -43,6 +44,10 @@ public enum DeviceMessage: Sendable {
                 let injected = bytes.loadUnaligned(fromByteOffset: 13, as: Int64.self).bigEndian
                 return (.desktopInput(sequence: sequence, arrived: arrived, injected: injected), 21)
             }
+        case 0x86:
+            guard data.count >= 68 else { return (nil, 0) }
+            let port = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: UInt16.self).bigEndian }
+            return (.desktopDirect(port: port, peer: Data(data[3..<68])), 68)
         default:
             return (.unknown(type: type), 1)
         }

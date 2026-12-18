@@ -31,6 +31,7 @@ git -C "$repo" apply --directory="${work#"$repo/"}" "$here/metalcast.patch"
 git -C "$repo" apply --directory="${work#"$repo/"}" "$here/network.patch"
 git -C "$repo" apply --directory="${work#"$repo/"}" "$here/interaction.patch"
 git -C "$repo" apply --directory="${work#"$repo/"}" "$here/timing.patch"
+git -C "$repo" apply --directory="${work#"$repo/"}" "$here/direct-input.patch"
 mkdir -p gen/com/genymobile/scrcpy classes
 cat > gen/com/genymobile/scrcpy/BuildConfig.java <<JAVA
 package com.genymobile.scrcpy;

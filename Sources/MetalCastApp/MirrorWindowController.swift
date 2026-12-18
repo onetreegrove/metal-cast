@@ -73,6 +73,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public private(set) var mtkView: MirrorMTKView!
     private let rendererLock = NSLock()
     nonisolated(unsafe) private var _renderer: MetalRenderer?
+    #if DEBUG
+    nonisolated(unsafe) private var testPresentationProbe: (@Sendable (CVPixelBuffer, Int64) -> Void)?
+    func observeTestPresentations(_ callback: (@Sendable (CVPixelBuffer, Int64) -> Void)?) {
+        rendererLock.withLock { testPresentationProbe = callback }
+    }
+    private struct TestFrame: @unchecked Sendable { let image: CVPixelBuffer }
+    #endif
     private var renderer: MetalRenderer? {
         get {
             rendererLock.lock()
@@ -914,6 +921,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     nonisolated func renderFrame(_ pixelBuffer: CVPixelBuffer, timing: DesktopTiming.Picture?) {
         rendererLock.lock()
         let activeRenderer = _renderer
+        #if DEBUG
+        let probe = testPresentationProbe
+        #endif
         let removePreview = waitingForDesktopFrame
         waitingForDesktopFrame = false
         // Android can align a resize request to the encoder's constraints.
@@ -927,11 +937,18 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             }
         }
         rendererLock.unlock()
-        if let timing {
-            activeRenderer?.enqueueFrame(pixelBuffer) { timing.presented(at: $0) }
-        } else {
-            activeRenderer?.enqueueFrame(pixelBuffer)
+        var presented: (@Sendable (Int64) -> Void)?
+        if let timing { presented = { timing.presented(at: $0) } }
+        #if DEBUG
+        if let probe {
+            let frame = TestFrame(image: pixelBuffer)
+            presented = { time in
+                timing?.presented(at: time)
+                probe(frame.image, time)
+            }
         }
+        #endif
+        activeRenderer?.enqueueFrame(pixelBuffer, onPresented: presented)
         if removePreview {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.renderer?.latestFrame() != nil else { return }

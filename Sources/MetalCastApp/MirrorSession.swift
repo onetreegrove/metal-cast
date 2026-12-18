@@ -1007,6 +1007,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         if isDesktop {
             let changed = desktopEncoder.receive(fragment)
             if desktopEncoder.supportsTiming { connection?.desktopTiming?.enable() }
+            if desktopEncoder.supportsDirect && device.isWifi { connection?.offerDirectInput(serial: device.serial) }
             if changed && isStreaming { applyDesktopVisibility() }
         }
         if !hasReceivedFirstFrame || (projection != nil && !appLaunchSent) {

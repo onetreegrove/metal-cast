@@ -74,6 +74,24 @@ struct MetalFramePacer {
     }
 }
 
+// Some external displays stall with a two-drawable queue. Use measured
+// submit-to-present time only; network jitter must not disable this path.
+struct MetalPresentationPolicy {
+    private var late = 0
+    private var retryAfter: Double = 0
+
+    func eligible(_ now: Double) -> Bool { now >= retryAfter }
+
+    mutating func record(submitted: Double, presented: Double) {
+        guard presented >= submitted, eligible(submitted) else { return }
+        late = presented - submitted >= 0.040 ? late + 1 : 0
+        if late >= 3 {
+            retryAfter = presented + 15
+            late = 0
+        }
+    }
+}
+
 public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     public let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -81,6 +99,45 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     private let cacheLock = NSLock()
     private var textureCache: CVMetalTextureCache?
     private weak var metalView: MTKView?
+    private var policy = MetalPresentationPolicy()
+    private var fastLayer = false
+    @MainActor private var syncRestore: Task<Void, Never>?
+    @MainActor private var restoreAfter = ContinuousClock.now
+    #if DEBUG
+    private let useLowLatencyLayer = ProcessInfo.processInfo.environment["METALCAST_SYNC_LAYER"] != "1"
+    #endif
+
+    // Change the drawable queue only on the main thread, outside draw(in:).
+    // Keep the normal compositor policy for background and idle animation.
+    @MainActor private func interactivePresent(_ view: MTKView) {
+        #if DEBUG
+        guard useLowLatencyLayer else { return }
+        #endif
+        guard let layer = view.layer as? CAMetalLayer, !layer.presentsWithTransaction else { return }
+        guard lock.withLock({ policy.eligible(CACurrentMediaTime()) }) else {
+            restoreAfter = .now
+            return
+        }
+        restoreAfter = .now + .milliseconds(650)
+        guard syncRestore == nil, layer.displaySyncEnabled else { return }
+        let original = layer.maximumDrawableCount
+        layer.maximumDrawableCount = 2
+        layer.displaySyncEnabled = false
+        lock.withLock { fastLayer = true }
+        syncRestore = Task { @MainActor [weak self, weak layer] in
+            while let deadline = self?.restoreAfter, deadline > .now {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+            }
+            layer?.maximumDrawableCount = original
+            layer?.displaySyncEnabled = true
+            self?.finishInteractivePresent()
+        }
+    }
+
+    @MainActor private func finishInteractivePresent() {
+        lock.withLock { fastLayer = false }
+        syncRestore = nil
+    }
 
     // Atomic latest frame slot for zero-latency drop-frame rendering
     private let lock = NSLock()
@@ -258,6 +315,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
             guard let immediate else { return }
             if immediate, !view.inLiveResize, view.window?.occlusionState.contains(.visible) == true,
                !view.isHiddenOrHasHiddenAncestor {
+                self.interactivePresent(view)
                 view.draw()
             } else {
                 view.needsDisplay = true
@@ -300,6 +358,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         lock.lock()
         let pixelBuffer = pacer.beginDraw(now: DispatchTime.now().uptimeNanoseconds) ? latestPixelBuffer : nil
         let onPresented = latestPresentationCallback
+        let started = fastLayer ? CACurrentMediaTime() : nil
         #if DEBUG
         let id = frameID
         #endif
@@ -408,6 +467,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
             guard let self, frame.presentedTime > 0 else { return }
             onPresented?(Int64(frame.presentedTime * 1_000_000))
             self.lock.lock()
+            if let started { self.policy.record(submitted: started, presented: frame.presentedTime) }
             self.lastPresented = .now
             #if DEBUG
             self.presentedSample = (id, frame.presentedTime)

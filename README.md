@@ -102,11 +102,17 @@
 - 定制服务端对前台编码请求零延迟和零 B 帧，设备拒绝时重试原参数。较小的视频包将帧头和数据一起写入，减少 ADB 分段传输。交互提帧发生在 Mac 绘制端，不会因每次输入重启 Android 编码器。实际帧率仍受 Android 画面更新、编码器和网络限制。
 - 同一次读取已收到下一张完整画面时，旧画面仍参与参考帧解码，跳过图像输出。每个桌面窗口最多同时异步提交两帧，迟到的旧帧不会覆盖新帧。可按[点击、拖动和 Metal 呈现测试](docs/DESKTOP_STRESS.md#远程桌面的点击回归)分段检查延迟。
 
+**局域网触控直连**
+
+- Wi-Fi 远程桌面使用局域网 IPv4 地址连接设备时，支持此功能的服务端会自动协商独立的加密 TCP 通道。左键、右键、悬停、拖动和滚轮使用直连。视频、键盘、剪贴板及管理命令仍通过 ADB 传输。控制中心会显示「触控 · 加密直连」或「触控 · ADB 回退」。
+- macOS 可能提示本地网络访问。拒绝访问、路由不通、服务端版本较旧、使用主机名或 USB 连接时，仍可通过原有 ADB 通道操作。无需开放固定端口。局域网直连不替代 ADB 授权，两条通道仍共用 Wi-Fi 无线链路。
+- 前台虚拟屏对支持的 Android 设备请求匹配输出帧率，并降低空闲重复帧频率。Mac 在交互时使用双缓冲并暂时关闭 Metal 图层的显示同步。若连续 3 次提交到呈现达到 40 毫秒，恢复常规模式，15 秒后可以重试。停止交互后自动恢复原图层设置。
+
 **输入到首帧**
 
 - 在远程桌面控制中心或连接诊断中，查看当前窗口近 30 秒的中位数、P95、最慢操作和解码 FPS。最慢样本按 Mac 排队、上行、Android 注入、等待出帧、编码、下行、解码和 Metal 呈现拆分。上行和下行分别为估算值，两段合计不依赖设备时钟对齐。
 - 每个窗口最多保留 96 次输入的计时信息。按下和松开分别采样，连续拖动和滚动每 80 毫秒最多采一次。只统计 Android 注入后时间戳合格且最终呈现的首帧。应用真正执行操作可能更晚。静止画面或设备时间戳异常时可能只显示回执。未声明支持计时的服务端使用原协议。
-- Wi-Fi 下优先发送按键和点击。Mac 合并待发的同类移动，Android 跳过缓冲区内已过时的连续移动，松手前保留最后位置。码率调整在 Android 回执线程执行，避免阻塞触控读取。详见[真机与虚拟屏测试](docs/DESKTOP_STRESS.md#高刷新率和全链路延迟)。
+- Wi-Fi 下优先发送按键和点击。Mac 合并待发的同类移动，Android 跳过缓冲区内已过时的连续移动，松手前保留最后位置。码率调整在 Android 回执线程执行，避免阻塞触控读取。详见[真机与虚拟屏测试](docs/DESKTOP_STRESS.md#高刷新率和全链路延迟)和[触控直连对照](docs/DESKTOP_STRESS.md#触控直连与实际呈现对照)。
 
 **自由窗口的后台资源占用**
 
@@ -351,7 +357,7 @@ metal-cast/
 
 仓库已包含远程桌面图标工具 `Resources/desktop-icons.jar`。修改 [图标工具源码](AndroidHelper/icons/DesktopIcons.java) 后，使用 JDK 21、Android SDK 35 和 Build Tools 35.0.0 运行 `bash AndroidHelper/icons/build.sh` 重新生成。该工具按批次临时运行，读取当前个人用户的应用图标，结束后清理临时文件，无需安装 APK。
 
-原版服务包来自 [scrcpy 5.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.1) 和 [4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)，校验值见 [ScrcpyServer.swift](Sources/MetalCastCore/ADB/ScrcpyServer.swift)。两版远程桌面服务端均已随仓库提供。需要重新生成 5.1 版本时，准备包含 `v5.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v5.1)，使用 JDK 21、Android SDK 37.2 和 Build Tools 37.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录依次应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch)、[网络补丁](AndroidHelper/desktop-server/network.patch)、[交互补丁](AndroidHelper/desktop-server/interaction.patch) 和 [输入计时补丁](AndroidHelper/desktop-server/timing.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。生成兼容版时使用含 `v4.1` 标签的仓库，运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy 4.1`，输出为 `Resources/desktop-server-4.1.jar`。
+原版服务包来自 [scrcpy 5.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.1) 和 [4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)，校验值见 [ScrcpyServer.swift](Sources/MetalCastCore/ADB/ScrcpyServer.swift)。两版远程桌面服务端均已随仓库提供。需要重新生成 5.1 版本时，准备包含 `v5.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v5.1)，使用 JDK 21、Android SDK 37.2 和 Build Tools 37.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录依次应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch)、[网络补丁](AndroidHelper/desktop-server/network.patch)、[交互补丁](AndroidHelper/desktop-server/interaction.patch)、[输入计时补丁](AndroidHelper/desktop-server/timing.patch) 和 [触控直连补丁](AndroidHelper/desktop-server/direct-input.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。生成兼容版时使用含 `v4.1` 标签的仓库，运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy 4.1`，输出为 `Resources/desktop-server-4.1.jar`。
 
 ### 1. 一键编译并打包 Release 应用（推荐）
 ```bash

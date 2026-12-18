@@ -67,7 +67,7 @@ package final class DesktopTiming: @unchecked Sendable {
         package let present: Double?
         package var total: Double { queue + uplink + inject + capture + encode + downlink + decode + (present ?? 0) }
         package var longestStage: String {
-            let stages = [("发送排队", queue), ("ADB 往返", uplink + downlink), ("注入", inject),
+            let stages = [("发送排队", queue), ("上下行传输", uplink + downlink), ("注入", inject),
                           ("等帧", capture), ("编码", encode), ("解码", decode), ("呈现", present ?? 0)]
             return stages.max { $0.1 < $1.1 }!.0
         }
@@ -75,6 +75,7 @@ package final class DesktopTiming: @unchecked Sendable {
 
     package struct Report: Sendable {
         package let supported: Bool
+        package let direct: Bool?
         package let rtt: Double?
         package let timeouts, rejected, merged: Int
         package let samples: [Sample]
@@ -84,6 +85,7 @@ package final class DesktopTiming: @unchecked Sendable {
     package static var now: Int64 { Int64(DispatchTime.now().uptimeNanoseconds / 1000) }
     private let lock = NSLock()
     private var enabled = false
+    private var direct: Bool?
     private var sequence: UInt32 = 0
     private var inputs = [Input]()
     private var recent = [Stamp]()
@@ -91,6 +93,7 @@ package final class DesktopTiming: @unchecked Sendable {
     private var merged = 0
 
     package func enable() { lock.withLock { enabled = true } }
+    func setDirect(_ ready: Bool) { lock.withLock { direct = ready } }
     func mergedMotion() { lock.withLock { merged += 1 } }
 
     /// A frame shown after restoring a hidden window cannot measure an
@@ -172,7 +175,9 @@ package final class DesktopTiming: @unchecked Sendable {
     }
 
     package func report(at now: Int64 = DesktopTiming.now) -> Report {
-        let (enabled, events, merged) = lock.withLock { (self.enabled, inputs.filter { now - $0.sent <= 30_000_000 }, self.merged) }
+        let (enabled, direct, events, merged) = lock.withLock {
+            (self.enabled, self.direct, inputs.filter { now - $0.sent <= 30_000_000 }, self.merged)
+        }
         let clocks = events.compactMap { e -> (rtt: Int64, offset: Int64)? in
             guard let a = e.arrived, let b = e.injected, b > 0, let ack = e.ack else { return nil }
             let rtt = ack - e.sent - (b - a)
@@ -188,7 +193,7 @@ package final class DesktopTiming: @unchecked Sendable {
                           capture: ms(f.pts - b), encode: ms(f.encoded - f.pts), downlink: ms(transport - up),
                           decode: ms(f.decoded - f.received), present: f.presented.map { ms($0 - f.decoded) })
         }
-        return Report(supported: enabled, rtt: clocks.last.map { ms($0.rtt) },
+        return Report(supported: enabled, direct: direct, rtt: clocks.last.map { ms($0.rtt) },
                       timeouts: events.filter { $0.ack == nil && now - $0.sent >= 2_000_000 }.count,
                       rejected: events.filter { $0.injected == 0 }.count, merged: merged, samples: samples)
     }

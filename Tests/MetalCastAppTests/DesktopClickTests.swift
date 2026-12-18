@@ -25,7 +25,7 @@ extension AppProjectionSmokeTests {
         let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
         let probe = try #require(apps.first { $0.packageName == "com.justonetree.metalcast.touchprobe" })
         let single = env["METALCAST_TOUCH_SINGLE"] == "1"
-        let presentDrag = env["METALCAST_TOUCH_PRESENT"] == "1"
+        let presentDrag = env["METALCAST_TOUCH_PRESENT"] == "1" || env["METALCAST_TOUCH_BENCH"] == "1"
         try #require(!presentDrag || single)
         let clock = single ? nil : apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem }
         try #require(single || clock != nil)
@@ -82,6 +82,120 @@ extension AppProjectionSmokeTests {
                 return try #require(NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil),
                     modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                     windowNumber: window.windowNumber, context: nil, eventNumber: number, clickCount: 1, pressure: 1))
+            }
+            if env["METALCAST_TOUCH_BENCH"] == "1" {
+                try #require(single)
+                let observer = DesktopInteractionProbe()
+                controller.observeTestPresentations { observer.record($0, at: $1) }
+                defer { controller.observeTestPresentations(nil); window.orderOut(nil) }
+                let screen = try #require(NSScreen.main)
+                window.ignoresMouseEvents = true
+                window.level = .floating
+                // Dim the small non-activating panel during the alternating test.
+                window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+                window.alphaValue = 0.10
+                window.setFrameOrigin(.init(x: screen.visibleFrame.maxX - window.frame.width - 10,
+                                            y: screen.visibleFrame.minY + 10))
+                window.orderFrontRegardless()
+                try await Task.sleep(for: .seconds(1))
+                try #require(window.occlusionState.contains(.visible))
+                let connection = try #require(front.connection)
+                let metrics = try #require(connection.desktopTiming)
+                metrics.endPresentationInterval()
+                // A blocked listener falls back after the handshake deadline.
+                // Normal user input continues on ADB throughout negotiation.
+                if env["METALCAST_EXPECT_DIRECT"] != nil {
+                    let timeout = ContinuousClock.now + .seconds(4)
+                    while metrics.report().direct == nil && ContinuousClock.now < timeout {
+                        try await Task.sleep(for: .milliseconds(30))
+                    }
+                }
+                let initialLink = metrics.report().direct
+                print("[Bench] direct=\(String(describing: initialLink))")
+                if let expected = env["METALCAST_EXPECT_DIRECT"] {
+                    try #require(initialLink == (expected == "1"))
+                }
+                var press = [Double](), release = [Double]()
+                for i in 0..<32 {
+                    try #require(window.occlusionState.contains(.visible))
+                    try #require(front.canControl && front.displayID == id && front.foregroundApp?.id == probe.id)
+                    let original = try #require(white() as Bool?)
+                    _ = observer.take()
+                    let beforeFrames = front.receivedVideo.frames
+                    let beforeDecoded = controller.testFrameID
+                    let down = DesktopTiming.now
+                    view.mouseDown(with: try event(.leftMouseDown, i))
+                    try await Task.sleep(for: .milliseconds(45))
+                    let up = DesktopTiming.now
+                    view.mouseUp(with: try event(.leftMouseUp, i))
+                    var shown: Int64?
+                    while DesktopTiming.now - up < 1_200_000 && shown == nil {
+                        try await Task.sleep(for: .milliseconds(4))
+                        shown = observer.take().first { $0.time >= up && $0.white != original }?.time
+                    }
+                    if shown == nil {
+                        let diag = metrics.report()
+                        print("[Stall] tap=\(i) visible=\(window.occlusionState.contains(.visible)) decodedChange=\(white() == !original) received=\(front.receivedVideo.frames - beforeFrames) decoded=\(controller.testFrameID - beforeDecoded) direct=\(String(describing: diag.direct)) replies=\(String(describing: diag.rtt)) samples=\(diag.samples.count) shown=\(diag.visible.count)")
+                    }
+                    let stamp = try #require(shown)
+                    press.append(Double(stamp - down) / 1000)
+                    release.append(Double(stamp - up) / 1000)
+                    try await Task.sleep(for: .milliseconds(110))
+                }
+                DesktopInteractionProbe.summary("down", press)
+                DesktopInteractionProbe.summary("up", release)
+                DesktopInteractionProbe.stages("up", metrics.report().visible.filter { $0.kind == .up })
+                var lags = [Double]()
+                for round in 0..<3 {
+                    try #require(window.occlusionState.contains(.visible))
+                    try #require(front.canControl && front.displayID == id && front.foregroundApp?.id == probe.id)
+                    _ = observer.take()
+                    let beforeFrames = front.receivedVideo.frames
+                    let beforeDecoded = controller.testFrameID
+                    var moves = [Int: Int64]()
+                    view.mouseDown(with: try event(.leftMouseDown, 48, marker: 48))
+                    let base = ContinuousClock.now
+                    for pos in 49...208 {
+                        try await Task.sleep(until: base + .microseconds((pos - 48) * 12_500), clock: .continuous)
+                        moves[pos] = DesktopTiming.now
+                        view.mouseDragged(with: try event(.leftMouseDragged, pos, marker: pos))
+                        if round == 1 && pos == 109 && env["METALCAST_INTERRUPT_DIRECT"] == "1" {
+                            connection.interruptDirectInputForTest()
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(45))
+                    view.mouseUp(with: try event(.leftMouseUp, 209, marker: 208))
+                    try await Task.sleep(for: .milliseconds(450))
+                    var last = 48
+                    var count = 0
+                    for frame in observer.take() {
+                        guard let sent = moves[frame.position], sent <= frame.time, frame.position != last else { continue }
+                        try #require(frame.position > last)
+                        last = frame.position
+                        lags.append(Double(frame.time - sent) / 1000)
+                        count += 1
+                    }
+                    print("[Bench] drag round=\(round) distinct=\(count) last=\(last)")
+                    if last != 208 {
+                        let diag = metrics.report()
+                        print("[Stall] drag=\(round) visible=\(window.occlusionState.contains(.visible)) received=\(front.receivedVideo.frames - beforeFrames) decoded=\(controller.testFrameID - beforeDecoded) direct=\(String(describing: diag.direct)) replies=\(String(describing: diag.rtt)) samples=\(diag.samples.count) shown=\(diag.visible.count)")
+                    }
+                    try #require(last == 208 && count > 20)
+                }
+                DesktopInteractionProbe.summary("drag", lags)
+                let report = metrics.report()
+                DesktopInteractionProbe.stages("drag", report.visible.filter { $0.kind == .drag })
+                print("[Bench] finalDirect=\(String(describing: report.direct))")
+                if initialLink == true { try #require(report.direct == (env["METALCAST_INTERRUPT_DIRECT"] != "1")) }
+                print("[Bench] lost=\(report.timeouts) rejected=\(report.rejected)")
+                try #require(report.timeouts == 0 && report.rejected == 0)
+                window.orderOut(nil)
+                root.requestUserStop()
+                await root.cleanupTask?.value
+                try await Task.sleep(for: .seconds(2))
+                let after = try await displays(device)
+                try #require(after.main == before.main && after.used.isDisjoint(with: packages))
+                return
             }
             if env["METALCAST_REFRESH_TEST"] == "1" {
                 try #require(front.canControl && front.foregroundApp?.id == probe.id && front.displayID == id)

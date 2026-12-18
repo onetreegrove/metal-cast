@@ -71,6 +71,10 @@ private struct DesktopInputStats: View {
                 Spacer()
                 Text(String(format: "%.1f FPS 解码", pane.liveTelemetry.fps))
             }
+            if let direct = report.direct {
+                Text(direct ? "触控 · 加密直连" : "触控 · ADB 回退")
+                    .foregroundStyle(.secondary)
+            }
             if let slow = shown.last {
                 let p95 = shown[(shown.count * 95 - 1) / 100]
                 let median = (shown[(shown.count - 1) / 2].total + shown[shown.count / 2].total) / 2
