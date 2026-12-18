@@ -416,6 +416,7 @@ extension AppProjectionSmokeTests {
             try await waitUntil { child.canControl && root.canControl }
             let b = try #require(canvas.pane(for: child))
             try #require(a.video.window === window && b.video.window === window)
+            try #require(primary.desktopEncoder.supported && child.desktopEncoder.supported)
             #expect(a.frame == beforeLaunch && primary.mirrorWindowController?.desktopResolution() == beforeResolution)
             #expect(root.activePane === child)
             // Tiling must be an explicit, one-shot operation even if used before opening another app.
@@ -430,6 +431,7 @@ extension AppProjectionSmokeTests {
             #expect(root.activePane === primary && root.desktopChildren.count == 2 && manager.sessions.count == 1)
             #expect(child.desktopVisibility == .background && primary.desktopVisibility == .foreground)
             let start = b.frame
+            try await waitUntil { child.desktopEncoder.requested == .background }
             try #require(a.video.frame.height > a.video.frame.width && b.video.frame.width > b.video.frame.height)
             try await waitUntil {
                 let left = a.video.inputController.deviceSize, right = b.video.inputController.deviceSize
@@ -506,6 +508,48 @@ extension AppProjectionSmokeTests {
             canvas.toggleDesktop()
             #expect(!canvas.showingDesktop && root.activePane === child && !a.isHidden && !b.isHidden)
             #expect(b.frame == start && !a.frame.intersects(b.frame))
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["METALCAST_PROFILE_DESKTOP"] == "1" {
+                // Same content and resolution for each sample. Only scroll the
+                // idle Settings list on the test display, never tap a control.
+                func measure(_ state: DesktopVisibility) async throws -> Double {
+                    try await waitUntil { primary.desktopEncoder.requested == state }
+                    try await Task.sleep(for: .seconds(1))
+                    try #require(primary.desktopVisibility == state && primary.displayID == first && primary.canControl)
+                    let rect = a.video.bounds
+                    let before = primary.receivedVideo
+                    let start = ContinuousClock.now
+                    for i in 0..<300 {
+                        a.video.inputController.handleScroll(
+                            at: CGPoint(x: rect.midX, y: rect.height * 0.67), in: rect.size,
+                            deltaX: 0, deltaY: (i / 30) % 2 == 0 ? -6 : 6, hasPreciseDeltas: true)
+                        try await Task.sleep(until: start + .nanoseconds((i + 1) * 1_000_000_000 / 60), clock: .continuous)
+                    }
+                    let after = primary.receivedVideo
+                    let duration = start.duration(to: .now).components
+                    let seconds = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+                    let fps = Double(after.frames - before.frames) / seconds
+                    let kbps = Double(after.bytes - before.bytes) * 0.008 / seconds
+                    print("[Encoder] \(state) \(fps) fps, \(kbps) kbps, \(a.video.inputController.deviceSize)")
+                    return fps
+                }
+                canvas.activate(primary)
+                let foreground = try await measure(.foreground)
+                canvas.activate(child)
+                let background = try await measure(.background)
+                b.place(a.frame)
+                canvas.updateVisibility()
+                let covered = try await measure(.occluded)
+                canvas.minimize(primary)
+                let minimized = try await measure(.minimized)
+                canvas.activate(primary)
+                canvas.tile()
+                let restored = try await measure(.foreground)
+                #expect(background <= 21 && covered <= 4 && minimized <= 2)
+                #expect(foreground > covered && restored > covered && primary.displayID == first)
+                canvas.activate(child)
+            }
+            #endif
             try click("最小化", on: b)
             #expect(root.activePane === primary && b.isHidden && a.frame == tiledPrimary)
             canvas.toggleDesktop()
@@ -515,13 +559,14 @@ extension AppProjectionSmokeTests {
             #expect(root.activePane == nil && root.desktopPanes.count == 2)
             #expect(root.desktopPollInterval == .seconds(12))
             #expect(primary.desktopVisibility == .minimized && child.desktopVisibility == .minimized)
-            // Force real video traffic even on a static page. The hidden stream
-            // must drain it, suppress decode, then recover on its original display.
-            try await Task.sleep(for: .milliseconds(1100))
+            // A suspended Android input surface need not emit any frames, even
+            // after an encoder reset. Verify recovery without requiring traffic.
+            try await waitUntil {
+                child.desktopEncoder.requested == .minimized && primary.desktopEncoder.requested == .minimized
+            }
+            try await Task.sleep(for: .milliseconds(600))
             let paused = child.frameProgress
             let transport = try #require(child.connection)
-            transport.sendControlMessage(.resetVideo)
-            try await waitUntil { child.frameProgress.video != paused.video }
             try await Task.sleep(for: .milliseconds(400))
             #expect(child.frameProgress.decoded == paused.decoded)
             let wake = ContinuousClock.now
@@ -529,8 +574,9 @@ extension AppProjectionSmokeTests {
             #expect(root.desktopPollInterval == .seconds(1) && child.desktopVisibility == .foreground)
             try await waitUntil { child.frameProgress.decoded != paused.decoded }
             #expect(child.displayID == second && child.connection === transport && child.canControl)
+            #expect(child.desktopEncoder.requested == .foreground && child.desktopEncoder.supported)
             try await waitUntil { !child.needsDesktopPasteCheck }
-            print("[Panes] video received without decode while minimized, woke #\(second) in \(wake.duration(to: .now)) including foreground check")
+            print("[Panes] decoder paused while minimized, woke #\(second) in \(wake.duration(to: .now)) including foreground check")
             #expect(!b.isHidden && a.isHidden && root.activePane === child && b.frame == start)
             primary.activateDesktopPane()
             #expect(a.frame == tiledPrimary && b.frame == start)

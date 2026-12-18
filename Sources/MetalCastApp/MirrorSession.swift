@@ -48,8 +48,18 @@ private final class StreamTelemetryAccumulator: @unchecked Sendable {
     private var width: Int = 0
     private var height: Int = 0
 
-    func recordVideoBytes(_ count: Int) {
+    #if DEBUG
+    // Live tests must measure packets before the Mac decoder drops hidden frames.
+    private var incoming = (frames: 0, bytes: 0)
+    var receivedVideo: (frames: Int, bytes: Int) { lock.withLock { incoming } }
+    #endif
+
+    func recordVideoBytes(_ count: Int, config: Bool = false) {
         lock.lock()
+        #if DEBUG
+        incoming.bytes += count
+        if !config && count > 0 { incoming.frames += 1 }
+        #endif
         if count > 0 { lastVideo = .now }
         videoBytes += count
         lock.unlock()
@@ -166,6 +176,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     private(set) var desktopVisibility: DesktopVisibility = .foreground
     private lazy var desktopVideoGate = DesktopVideoGate()
+    private(set) lazy var desktopEncoder = DesktopEncoder()
 
     func setDesktopVisibility(_ visibility: DesktopVisibility) {
         guard desktopParent != nil, desktopVisibility != visibility else { return }
@@ -178,10 +189,10 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     private func applyDesktopVisibility() {
         mirrorWindowController?.setDesktopFrameRate(for: desktopVisibility)
-        if desktopVideoGate.setSuspended(desktopVisibility.suspended) {
-            // Restart the encoder on the same virtual display. The Android
-            // task, input channel and last presented frame stay in place.
-            connection?.sendControlMessage(.resetVideo)
+        let needsKeyFrame = desktopVideoGate.setSuspended(desktopVisibility.suspended)
+        desktopEncoder.update(desktopVisibility, needsKeyFrame: needsKeyFrame) { [weak self] message in
+            guard let self, isCurrent, isStreaming else { return }
+            connection?.sendControlMessage(message)
         }
     }
 
@@ -228,6 +239,9 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var hasControlChannel = false
     @Published private(set) var isScreenOffState = false
     private let telemetryAccumulator = StreamTelemetryAccumulator()
+    #if DEBUG
+    var receivedVideo: (frames: Int, bytes: Int) { telemetryAccumulator.receivedVideo }
+    #endif
     var frameProgress: FrameProgress {
         telemetryAccumulator.progress(presented: mirrorWindowController?.lastPresentation)
     }
@@ -687,7 +701,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func focusChanged(isKey: Bool) { owner?.focusChanged(self, isKey: isKey) }
 
-    static func resolveServerPath() -> String? {
+    static func resolveServerPath(desktopPane: Bool = false) -> String? {
         let candidates: [String?] = [
             Bundle.main.resourcePath.map { "\($0)/scrcpy-server" },
             Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/scrcpy-server").path,
@@ -700,6 +714,10 @@ final class MirrorSession: ObservableObject, Identifiable {
 
         for path in candidates.compactMap({ $0 }) {
             if FileManager.default.fileExists(atPath: path) {
+                if desktopPane {
+                    let custom = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("desktop-server.jar")
+                    if FileManager.default.isReadableFile(atPath: custom.path) { return custom.path }
+                }
                 return path
             }
         }
@@ -776,6 +794,9 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func receiveServerLog(_ fragment: String) {
         guard isCurrent else { return }
+        if desktopParent != nil, desktopEncoder.receive(fragment), isStreaming {
+            applyDesktopVisibility()
+        }
         if !hasReceivedFirstFrame || (projection != nil && !appLaunchSent) {
             startupLog.append(fragment)
         }
@@ -863,7 +884,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
         do {
             // 1. 推送 scrcpy-server.jar
-            guard let serverLocalPath = Self.resolveServerPath() else {
+            guard let serverLocalPath = Self.resolveServerPath(desktopPane: desktopParent != nil) else {
                 stop(failure: "未找到 scrcpy-server 资源文件")
                 return
             }
@@ -907,7 +928,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             )
             if desktopParent != nil {
                 connection.admitVideoPacket = { [desktopVideoGate] bytes, config, keyFrame in
-                    telemetryAccumulator.recordVideoBytes(bytes)
+                    telemetryAccumulator.recordVideoBytes(bytes, config: config)
                     return desktopVideoGate.accepts(config: config, keyFrame: keyFrame)
                 }
                 connection.onVideoData = { parser.parsePacket($0) }
@@ -1361,6 +1382,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         phase = .stopping
         let panes = desktopChildren
         for pane in panes { pane.stop() }
+        if desktopParent != nil { desktopEncoder.cancel() }
         desktopParent?.canvas?.detach(self)
         hasControlChannel = false
         let launch = launchTask

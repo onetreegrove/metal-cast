@@ -62,6 +62,57 @@ struct RemoteDesktopTests {
         #expect(permits(8200, key: true))
     }
 
+    @Test("Only a desktop server advertising encoder v1 receives rate commands")
+    func desktopEncoderProtocol() throws {
+        let stock = try #require(MirrorSession.resolveServerPath())
+        let desktop = try #require(MirrorSession.resolveServerPath(desktopPane: true))
+        #expect(stock.hasSuffix("/scrcpy-server"))
+        #expect(desktop.hasSuffix("/desktop-server.jar"))
+        let encoder = DesktopEncoder()
+        var packets = [Data]()
+        let send: @MainActor (ControlMessage) -> Void = { packets.append($0.serialize()) }
+        encoder.update(.minimized, needsKeyFrame: false, send: send)
+        encoder.update(.foreground, needsKeyFrame: true, send: send)
+        #expect(packets == [Data([17])])
+        #expect(!encoder.receive("[server] INFO: MetalCast desktop enc"))
+        #expect(encoder.receive("oder v1 ready\n[server] INFO: New display"))
+        #expect(encoder.supported)
+        for (index, state) in [DesktopVisibility.foreground, .background, .occluded, .minimized].enumerated() {
+            let command = ControlMessage.desktopVideo(state.encoderMode)
+            #expect(command.serialize() == Data([UInt8(0x80 + index)]))
+            #expect(!AppProjection(app: first).permits(command))
+        }
+        encoder.update(.background, needsKeyFrame: true, send: send)
+        #expect(packets == [Data([17]), Data([0x81])])
+        #expect(encoder.receive("[server] WARN: MetalCast desktop encoder v1 disabled\n"))
+        encoder.update(.foreground, needsKeyFrame: true, send: send)
+        #expect(packets.last == Data([17]) && !encoder.supported)
+    }
+
+    @Test("Quick focus changes cancel downgrades and waking triggers exactly one refresh")
+    func desktopEncoderPacing() async {
+        let encoder = DesktopEncoder()
+        _ = encoder.receive("[server] INFO: MetalCast desktop encoder v1 ready\n")
+        var packets = [Data]()
+        let send: @MainActor (ControlMessage) -> Void = { packets.append($0.serialize()) }
+        encoder.update(.background, needsKeyFrame: false, send: send)
+        encoder.update(.foreground, needsKeyFrame: false, send: send)
+        encoder.update(.occluded, needsKeyFrame: false, send: send)
+        encoder.update(.minimized, needsKeyFrame: false, send: send)
+        #expect(packets.isEmpty)
+        await encoder.pending?.value
+        #expect(packets == [Data([0x83])])
+        encoder.update(.background, needsKeyFrame: true, send: send)
+        encoder.update(.foreground, needsKeyFrame: false, send: send)
+        encoder.update(.foreground, needsKeyFrame: false, send: send)
+        #expect(packets == [Data([0x83]), Data([0x81]), Data([0x80])])
+        encoder.update(.minimized, needsKeyFrame: false, send: send)
+        let pending = encoder.pending
+        encoder.cancel()
+        await pending?.value
+        #expect(packets.count == 3)
+    }
+
     @Test("Activity polling backs off while idle or hidden")
     func desktopPolling() {
         #expect(DesktopVisibility.pollInterval(visible: true, idle: .seconds(5)) == .seconds(1))

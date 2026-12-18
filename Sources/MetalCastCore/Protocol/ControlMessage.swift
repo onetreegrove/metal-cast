@@ -16,7 +16,13 @@ public enum ControlMessage: Sendable {
     case rotateDevice
     case startApp(AndroidApp, forceStop: Bool = false)
     case resetVideo
+    case desktopVideo(DesktopVideoMode)
     case resizeDisplay(Size)
+
+    /// Private extension advertised by the MetalCast desktop server only.
+    public enum DesktopVideoMode: UInt8, Sendable {
+        case foreground = 0x80, background = 0x81, occluded = 0x82, minimized = 0x83
+    }
 
     public enum KeyAction: UInt8, Sendable {
         case down = 0
@@ -152,6 +158,9 @@ public enum ControlMessage: Sendable {
 
         case .resetVideo:
             data.append(17) // scrcpy 4.1 TYPE_RESET_VIDEO
+
+        case .desktopVideo(let mode):
+            data.append(mode.rawValue)
 
         case .resizeDisplay(let size):
             guard size.width > 0, size.height > 0 else { return Data() }

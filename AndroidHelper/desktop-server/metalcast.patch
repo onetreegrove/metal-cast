@@ -1,0 +1,204 @@
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+index 777873b..7c97aed 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+@@ -1,5 +1,7 @@
+ package com.genymobile.scrcpy.control;
+
++// Modified by MetalCast for per-display encoder pacing (desktop protocol v1).
++
+ import com.genymobile.scrcpy.model.Position;
+
+ /**
+@@ -31,6 +33,12 @@ public final class ControlMessage {
+     public static final int TYPE_RESIZE_DISPLAY = 21;
+     public static final int TYPE_SCAN_FILE = 22;
+
++    // Private one-byte commands, advertised only for the desktop server.
++    public static final int TYPE_DESKTOP_FOREGROUND = 0x80;
++    public static final int TYPE_DESKTOP_BACKGROUND = 0x81;
++    public static final int TYPE_DESKTOP_OCCLUDED = 0x82;
++    public static final int TYPE_DESKTOP_MINIMIZED = 0x83;
++
+     public static final long SEQUENCE_INVALID = 0;
+
+     public static final int COPY_KEY_NONE = 0;
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+index b2591d6..09f7084 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+@@ -1,5 +1,7 @@
+ package com.genymobile.scrcpy.control;
+
++// Modified by MetalCast for per-display encoder pacing (desktop protocol v1).
++
+ import com.genymobile.scrcpy.model.Position;
+ import com.genymobile.scrcpy.util.Binary;
+
+@@ -46,6 +48,10 @@ public class ControlMessageReader {
+             case ControlMessage.TYPE_COLLAPSE_PANELS:
+             case ControlMessage.TYPE_ROTATE_DEVICE:
+             case ControlMessage.TYPE_OPEN_HARD_KEYBOARD_SETTINGS:
++            case ControlMessage.TYPE_DESKTOP_FOREGROUND:
++            case ControlMessage.TYPE_DESKTOP_BACKGROUND:
++            case ControlMessage.TYPE_DESKTOP_OCCLUDED:
++            case ControlMessage.TYPE_DESKTOP_MINIMIZED:
+             case ControlMessage.TYPE_RESET_VIDEO:
+             case ControlMessage.TYPE_CAMERA_ZOOM_IN:
+             case ControlMessage.TYPE_CAMERA_ZOOM_OUT:
+diff --git a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+index 55d6e11..2abf4c1 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+@@ -1,5 +1,7 @@
+ package com.genymobile.scrcpy.control;
+
++// Modified by MetalCast for per-display encoder pacing (desktop protocol v1).
++
+ import com.genymobile.scrcpy.AndroidVersions;
+ import com.genymobile.scrcpy.AsyncProcessor;
+ import com.genymobile.scrcpy.CleanUp;
+@@ -334,6 +336,20 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
+
+         // Events for all sources (display or camera)
+         switch (type) {
++            case ControlMessage.TYPE_DESKTOP_FOREGROUND:
++            case ControlMessage.TYPE_DESKTOP_BACKGROUND:
++            case ControlMessage.TYPE_DESKTOP_OCCLUDED:
++            case ControlMessage.TYPE_DESKTOP_MINIMIZED:
++                if (surfaceCapture instanceof NewDisplayCapture) {
++                    CaptureControl control = surfaceCapture.getCaptureControl();
++                    if (control != null) {
++                        int fps = type == ControlMessage.TYPE_DESKTOP_FOREGROUND ? 0
++                                : type == ControlMessage.TYPE_DESKTOP_BACKGROUND ? 20
++                                : type == ControlMessage.TYPE_DESKTOP_OCCLUDED ? 3 : 1;
++                        control.setDesktopFps(fps);
++                    }
++                }
++                return true;
+             case ControlMessage.TYPE_RESET_VIDEO:
+                 resetVideo();
+                 return true;
+diff --git a/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java b/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
+index 7933ea7..4e6b94e 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
+@@ -1,5 +1,7 @@
+ package com.genymobile.scrcpy.video;
+
++// Modified by MetalCast for per-display encoder pacing (desktop protocol v1).
++
+ import android.media.MediaCodec;
+
+ public class CaptureControl {
+@@ -10,6 +12,19 @@ public class CaptureControl {
+     public static final int RESET_REASON_CLIENT_RESIZED = 1 << 3;
+
+     private int reset = 0;
++    private int desktopFps;
++
++    public synchronized int getDesktopFps() {
++        return desktopFps;
++    }
++
++    public synchronized void setDesktopFps(int fps) {
++        if (desktopFps != fps) {
++            desktopFps = fps;
++            // Signal EOS on the encoder thread. Keep the existing VirtualDisplay.
++            reset(RESET_REASON_CLIENT_RESET);
++        }
++    }
+
+     // Current instance of MediaCodec to "interrupt" on reset
+     private MediaCodec runningMediaCodec;
+diff --git a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+index 539681b..b325620 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+@@ -1,5 +1,7 @@
+ package com.genymobile.scrcpy.video;
+
++// Modified by MetalCast for per-display encoder pacing (desktop protocol v1).
++
+ import com.genymobile.scrcpy.AndroidVersions;
+ import com.genymobile.scrcpy.AsyncProcessor;
+ import com.genymobile.scrcpy.Options;
+@@ -70,10 +72,25 @@ public class SurfaceEncoder implements AsyncProcessor {
+         this.ignoreVideoEncoderConstraints = options.getIgnoreVideoEncoderConstraints();
+     }
+
++    private MediaFormat desktopFormat(Codec codec, int limit) {
++        float fps = maxFps > 0 ? Math.min(maxFps, limit) : limit;
++        // Keep the bit budget per frame close to the original. Do not increase
++        // either the user's frame rate or bit rate, even for very low presets.
++        float nominalFps = maxFps > 0 ? Math.min(maxFps, 60) : 60;
++        int budget = Math.max(256000, Math.round(videoBitRate * fps / nominalFps));
++        MediaFormat format = createFormat(codec.getMimeType(), Math.min(videoBitRate, budget), fps, codecOptions);
++        format.setInteger(MediaFormat.KEY_FRAME_RATE, Math.max(1, Math.round(fps)));
++        if (limit <= 3) {
++            format.removeKey(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER);
++        }
++        return format;
++    }
++
+     private void streamCapture() throws IOException, ConfigurationException {
+         Codec codec = streamer.getCodec();
+         MediaCodec mediaCodec = createMediaCodec(codec, encoderName);
+-        MediaFormat format = createFormat(codec.getMimeType(), videoBitRate, maxFps, codecOptions);
++        boolean desktop = capture instanceof NewDisplayCapture;
++        boolean canSuspend = true;
+
+         MediaCodecInfo.VideoCapabilities caps;
+         int alignment;
+@@ -99,6 +116,9 @@ public class SurfaceEncoder implements AsyncProcessor {
+         try {
+             boolean alive;
+
++            if (desktop) {
++                Ln.i("MetalCast desktop encoder v1 ready");
++            }
+             streamer.writeVideoHeader();
+
+             int retainedResetReasons = 0;
+@@ -117,6 +137,14 @@ public class SurfaceEncoder implements AsyncProcessor {
+                 capture.prepare();
+                 Size size = capture.getSize();
+
++                int limit = desktop ? captureControl.getDesktopFps() : 0;
++                MediaFormat format = limit == 0 ? createFormat(codec.getMimeType(), videoBitRate, maxFps, codecOptions)
++                                                : desktopFormat(codec, limit);
++                boolean suspend = limit == 1 && canSuspend;
++                if (suspend) {
++                    // Devices ignoring the hint still get the 1 fps cap.
++                    format.setInteger(MediaFormat.KEY_CREATE_INPUT_SURFACE_SUSPENDED, 1);
++                }
+                 format.setInteger(MediaFormat.KEY_WIDTH, size.getWidth());
+                 format.setInteger(MediaFormat.KEY_HEIGHT, size.getHeight());
+
+@@ -132,6 +160,9 @@ public class SurfaceEncoder implements AsyncProcessor {
+
+                     mediaCodec.start();
+                     mediaCodecStarted = true;
++                    if (desktop) {
++                        Ln.i("MetalCast desktop encoder cap=" + limit + " suspend=" + suspend + " bitrate=" + format.getInteger(MediaFormat.KEY_BIT_RATE));
++                    }
+
+                     // Set the MediaCodec instance to "interrupt" (by signaling an EOS) on reset
+                     captureControl.setRunningMediaCodec(mediaCodec);
+@@ -158,7 +189,15 @@ public class SurfaceEncoder implements AsyncProcessor {
+                         throw e;
+                     }
+                     Ln.e("Capture/encoding error: " + e.getClass().getName() + ": " + e.getMessage());
+-                    if (!prepareRetry(caps, size)) {
++                    if (suspend && !(e instanceof IOException)) {
++                        canSuspend = false;
++                        Ln.w("MetalCast desktop suspend unavailable, retrying at 1 fps");
++                    } else if (limit != 0 && !(e instanceof IOException)) {
++                        // Some vendor encoders reject low nominal frame rates.
++                        // Reconfigure with the original settings on this display.
++                        desktop = false;
++                        Ln.w("MetalCast desktop encoder v1 disabled");
++                    } else if (!prepareRetry(caps, size)) {
+                         throw e;
+                     }
+                     // Keep the current resetReasons flags for the retry

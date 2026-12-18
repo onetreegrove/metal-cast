@@ -76,7 +76,7 @@ fi
 # 2. 复制内置通用 adb, scrcpy-server、应用图标与预设键鼠映射配置
 cp Resources/adb "$APP_DIR/Contents/Resources/"
 cp Resources/scrcpy-server "$APP_DIR/Contents/Resources/"
-cp Resources/desktop-icons.jar "$APP_DIR/Contents/Resources/"
+cp Resources/desktop-icons.jar Resources/desktop-server.jar "$APP_DIR/Contents/Resources/"
 cp Resources/MetalCastHelper.apk Resources/MetalCastHelper.version "$APP_DIR/Contents/Resources/"
 cp -R Resources/keymap "$APP_DIR/Contents/Resources/"
 cp Resources/AppIcon.icns "$APP_DIR/Contents/Resources/"

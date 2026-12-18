@@ -94,13 +94,20 @@
 
 「同屏切换」和「系统自由窗口」使用底部任务栏，点击四格按钮或按 `⌘K` 选择应用。各布局都按需加载设备图标，读取失败时显示应用名称的首字。在应用内容区，鼠标悬停和右键会传给 Android，由应用决定是否响应。左键保留触控操作。
 
-**退出与保存**
-
 **自由窗口的后台资源占用**
 
-- 当前窗口按投屏设置显示。其他仍可见的窗口以及 Mac 失去焦点后的桌面，视频绘制频率上限为每秒 24 帧。部分遮挡的窗口仍会更新。
-- 最小化、显示桌面、画面被一个或多个窗口完全遮挡，或整个桌面被 macOS 判定为不可见时，Mac 暂停绘制，持续半秒后跳过视频帧解码。恢复时先显示保留的画面。如果期间跳过了帧，会在原虚拟屏请求新关键帧。Android 应用和视频连接保持运行，手机仍可能编码并传输视频。
+| 窗口状态 | Android 编码策略 | Mac 显示策略 |
+|---|---|---|
+| 当前窗口 | 沿用投屏帧率与码率 | 正常显示 |
+| 其他可见窗口、桌面失焦 | 最高 20 FPS | 最多每秒绘制 24 次 |
+| 画面完全被遮挡、整个桌面不可见 | 最高 3 FPS | 暂停绘制和解码 |
+| 最小化、显示桌面 | 请求暂停编码输入，设备忽略或拒绝时尝试 1 FPS | 暂停绘制和解码 |
+
+- 切到后台或隐藏约半秒后再调整编码器，同时按比例降低目标码率，保留用户原有的上限。切回前台时立即恢复原设置，沿用虚拟屏和应用任务。Mac 在隐藏时立即暂停绘制，半秒后跳过视频帧解码。恢复时先显示保留的画面，再接收新的关键帧。
+- 只有自由窗口使用定制的 scrcpy 服务端。缺少该文件、服务端未声明支持或设备拒绝低帧率配置时，仍保留 Mac 端节流。实际帧率、码率和节能效果取决于设备编码器和画面变化。
 - 所有应用窗口共用一次 ADB 前台应用和方向查询。操作时约每秒一次，空闲 6 秒后约每 4 秒一次，全部隐藏后约每 12 秒一次。恢复操作时提前查询，关闭最后一个应用后停止这项查询。空闲后进行中文输入或粘贴时，先复核目标应用与粘贴权限。
+
+**退出与保存**
 
 关闭或最小化最后一个自由窗口后，桌面和程序坞仍然保留。要退出整个桌面，请点击菜单栏最左侧的红色关闭按钮，或在设备控制中心点击「关闭远程桌面」。所有应用窗口（包括已最小化的窗口）都会随之关闭。**关窗前请保存内容。** Android 可能把主屏上已有的应用任务移到虚拟屏，释放虚拟屏时其中的任务可能结束。MetalCast 不会强制停止应用进程。
 
@@ -112,6 +119,8 @@
 
 ```bash
 METALCAST_PANES_TRANSPORT=ID swift test --filter liveDesktopPanes
+# 可选压测会在虚拟屏内上下滚动设置列表，分档输出解码前的视频帧率和传输速率
+METALCAST_PROFILE_DESKTOP=1 METALCAST_PANES_TRANSPORT=ID swift test --filter liveDesktopPanes
 METALCAST_DESKTOP_TRANSPORT=ID swift test --filter liveRemoteDesktop
 METALCAST_DESKTOP_NATIVE=1 METALCAST_DESKTOP_TRANSPORT=ID swift test --filter liveRemoteDesktop
 ```
@@ -244,7 +253,8 @@ metal-cast/
 ├── build_app.sh                # Release 原生应用一键打包脚本
 ├── Resources/                  # 内置通用架构二进制依赖
 │   ├── adb                     # Universal adb (x86_64 + arm64)
-│   └── scrcpy-server           # scrcpy 协议服务端 JAR
+│   ├── desktop-server.jar      # 自由窗口专用，支持动态调帧
+│   └── scrcpy-server           # 其他模式使用的原版服务端
 ├── Sources/
 │   ├── MetalCastCore/          # 核心通信协议、ADB 进程与二进制消息编解码
 │   │   ├── ADB/                # ADB 进程派生与多设备扫描管理
@@ -279,6 +289,8 @@ metal-cast/
 - **构建工具**：Xcode 14.0+ / Swift 5.9+
 
 仓库已包含远程桌面图标工具 `Resources/desktop-icons.jar`。修改 [图标工具源码](AndroidHelper/icons/DesktopIcons.java) 后，使用 JDK 21、Android SDK 35 和 Build Tools 35.0.0 运行 `bash AndroidHelper/icons/build.sh` 重新生成。该工具按批次临时运行，读取当前个人用户的应用图标，结束后清理临时文件，无需安装 APK。
+
+自由窗口专用服务端已随仓库提供。需要重新生成时，准备包含 `v4.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v4.1)，使用 JDK 21、Android SDK 35 和 Build Tools 35.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。
 
 ### 1. 一键编译并打包 Release 应用（推荐）
 ```bash

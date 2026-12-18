@@ -1,7 +1,17 @@
 import Foundation
+import MetalCastCore
 
 enum DesktopVisibility {
     case foreground, background, occluded, minimized
+
+    var encoderMode: ControlMessage.DesktopVideoMode {
+        switch self {
+        case .foreground: return .foreground
+        case .background: return .background
+        case .occluded: return .occluded
+        case .minimized: return .minimized
+        }
+    }
 
     var suspended: Bool { self == .occluded || self == .minimized }
 
@@ -37,6 +47,61 @@ enum DesktopVisibility {
     static func pollInterval(visible: Bool, idle: Duration) -> Duration {
         guard visible else { return .seconds(12) }
         return idle < .seconds(6) ? .seconds(1) : .seconds(4)
+    }
+}
+
+/// Only the patched server understands the private control bytes. A stock
+/// scrcpy server would close the control socket on an unknown command.
+@MainActor
+final class DesktopEncoder {
+    private(set) var supported = false
+    private(set) var requested: DesktopVisibility = .foreground
+    private var log = ""
+    private(set) var pending: Task<Void, Never>?
+
+    /// adb may split a server log line across several reads.
+    func receive(_ fragment: String) -> Bool {
+        log += fragment
+        defer { log = String(log.suffix(80)) }
+        let wasSupported = supported
+        if log.contains("[server] WARN: MetalCast desktop encoder v1 disabled") {
+            cancel()
+            supported = false
+            requested = .foreground
+            log = ""
+        } else if log.contains("[server] INFO: MetalCast desktop encoder v1 ready") {
+            supported = true
+            log = ""
+        }
+        return supported != wasSupported
+    }
+
+    func cancel() {
+        pending?.cancel()
+        pending = nil
+    }
+
+    func update(_ visibility: DesktopVisibility, needsKeyFrame: Bool, send: @escaping @MainActor (ControlMessage) -> Void) {
+        cancel()
+        guard supported, visibility != requested else {
+            if needsKeyFrame { send(.resetVideo) }
+            return
+        }
+        // Every change reconfigures MediaCodec and produces a fresh key frame.
+        // Upgrades are immediate. Coalesce brief focus changes and drag overlaps.
+        if needsKeyFrame || visibility == .foreground || (requested.suspended && !visibility.suspended) {
+            requested = visibility
+            send(.desktopVideo(visibility.encoderMode))
+            return
+        }
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        pending = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.pending = nil
+            self.requested = visibility
+            send(.desktopVideo(visibility.encoderMode))
+        }
     }
 }
 
