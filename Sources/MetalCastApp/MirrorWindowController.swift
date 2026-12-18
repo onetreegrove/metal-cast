@@ -908,6 +908,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     nonisolated public func renderFrame(_ pixelBuffer: CVPixelBuffer) {
+        renderFrame(pixelBuffer, timing: nil)
+    }
+
+    nonisolated func renderFrame(_ pixelBuffer: CVPixelBuffer, timing: DesktopTiming.Picture?) {
         rendererLock.lock()
         let activeRenderer = _renderer
         let removePreview = waitingForDesktopFrame
@@ -923,7 +927,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             }
         }
         rendererLock.unlock()
-        activeRenderer?.enqueueFrame(pixelBuffer)
+        if let timing {
+            activeRenderer?.enqueueFrame(pixelBuffer) { timing.presented(at: $0) }
+        } else {
+            activeRenderer?.enqueueFrame(pixelBuffer)
+        }
         if removePreview {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.renderer?.latestFrame() != nil else { return }
@@ -1301,6 +1309,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     #if DEBUG
     var latestTestFrame: CVPixelBuffer? { renderer?.latestFrame() }
+    var testFrameID: UInt64 { renderer?.previewSource()?.id ?? 0 }
     #endif
 
     func releaseDesktopFrames() {

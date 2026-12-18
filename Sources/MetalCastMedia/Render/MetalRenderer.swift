@@ -85,6 +85,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     // Atomic latest frame slot for zero-latency drop-frame rendering
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
+    private var latestPresentationCallback: (@Sendable (Int64) -> Void)?
     private var frameID: UInt64 = 0
     public enum FrameRate: Sendable { case unlimited, desktop, background, suspended }
     private var pacer = MetalFramePacer()
@@ -220,8 +221,13 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
 
     /// Enqueues the latest decoded frame; overwrites older unrendered frames instantly
     public func enqueueFrame(_ pixelBuffer: CVPixelBuffer) {
+        enqueueFrame(pixelBuffer, onPresented: nil)
+    }
+
+    public func enqueueFrame(_ pixelBuffer: CVPixelBuffer, onPresented: (@Sendable (Int64) -> Void)?) {
         lock.lock()
         latestPixelBuffer = pixelBuffer
+        latestPresentationCallback = onPresented
         frameID &+= 1
         scheduleDrawLocked()
         lock.unlock()
@@ -279,6 +285,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func clear() {
         lock.lock()
         latestPixelBuffer = nil
+        latestPresentationCallback = nil
         pacer.mode = .suspended
         lock.unlock()
 
@@ -292,6 +299,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func draw(in view: MTKView) {
         lock.lock()
         let pixelBuffer = pacer.beginDraw(now: DispatchTime.now().uptimeNanoseconds) ? latestPixelBuffer : nil
+        let onPresented = latestPresentationCallback
         #if DEBUG
         let id = frameID
         #endif
@@ -398,6 +406,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         // A decoded frame and even a committed command buffer need not reach the screen.
         drawable.addPresentedHandler { [weak self] frame in
             guard let self, frame.presentedTime > 0 else { return }
+            onPresented?(Int64(frame.presentedTime * 1_000_000))
             self.lock.lock()
             self.lastPresented = .now
             #if DEBUG

@@ -1,6 +1,7 @@
 import Foundation
 import VideoToolbox
 import CoreMedia
+import MetalCastCore
 
 /// The desktop submits serially on its own video queue. Two requests may
 /// overlap. If VT falls behind, the next submission must finish inline.
@@ -30,6 +31,8 @@ public final class VTDecoder: @unchecked Sendable {
     private var lastRecoveryTime: CFAbsoluteTime = 0
     private var isInvalidated = false
     public var onPixelBuffer: ((CVPixelBuffer) -> Void)?
+    package var onTimedPixelBuffer: ((CVPixelBuffer, DesktopTiming.Picture?) -> Void)?
+    private var pictures = [UInt: DesktopTiming.Picture]()
     public var onFrameDecoded: ((_ decodeLatencyMs: Double) -> Void)?
 
     public enum Mode: String, Sendable {
@@ -86,6 +89,8 @@ public final class VTDecoder: @unchecked Sendable {
         decompressionSession = nil
         lastFormatDesc = nil
         onPixelBuffer = nil
+        onTimedPixelBuffer = nil
+        pictures.removeAll()
         onFrameDecoded = nil
         lock.unlock()
 
@@ -103,6 +108,8 @@ public final class VTDecoder: @unchecked Sendable {
         decompressionSession = nil
         lastFormatDesc = nil
         onPixelBuffer = nil
+        onTimedPixelBuffer = nil
+        pictures.removeAll()
         onFrameDecoded = nil
         lock.unlock()
 
@@ -145,9 +152,13 @@ public final class VTDecoder: @unchecked Sendable {
                 // freshness check with delivery, independently of the VT lock.
                 if decoder.lowLatency { decoder.outputLock.lock() }
                 defer { if decoder.lowLatency { decoder.outputLock.unlock() } }
+                var picture: DesktopTiming.Picture?
                 if decoder.lowLatency {
-                    let token = status == noErr && imageBuffer != nil ? sourceFrameRefCon.map { UInt(bitPattern: $0) } : nil
-                    let deliver = decoder.lock.withLock { decoder.window.complete(output: token) }
+                    let token = sourceFrameRefCon.map { UInt(bitPattern: $0) }
+                    let deliver = decoder.lock.withLock {
+                        if let token { picture = decoder.pictures.removeValue(forKey: token) }
+                        return decoder.window.complete(output: status == noErr && imageBuffer != nil ? token : nil)
+                    }
                     if status == noErr && !deliver { return }
                 }
                 guard status == noErr else { decoder.decoderFailed(status); return }
@@ -155,6 +166,7 @@ public final class VTDecoder: @unchecked Sendable {
                 decoder.lock.lock()
                 decoder.errors = 0
                 let handler = decoder.isInvalidated ? nil : decoder.onPixelBuffer
+                let timedHandler = decoder.isInvalidated ? nil : decoder.onTimedPixelBuffer
                 let latencyHandler = decoder.isInvalidated ? nil : decoder.onFrameDecoded
                 decoder.lock.unlock()
                 if let latencyHandler, let sourceFrameRefCon {
@@ -164,6 +176,7 @@ public final class VTDecoder: @unchecked Sendable {
                     latencyHandler(latencyMs)
                 }
                 handler?(buffer)
+                timedHandler?(buffer, picture)
             },
             decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
         )
@@ -204,14 +217,14 @@ public final class VTDecoder: @unchecked Sendable {
         decode(sampleBuffer: sampleBuffer, referenceOnly: false)
     }
 
-    package func decode(sampleBuffer: CMSampleBuffer, referenceOnly: Bool) {
+    package func decode(sampleBuffer: CMSampleBuffer, referenceOnly: Bool, picture: DesktopTiming.Picture? = nil) {
         lock.lock()
         guard !isInvalidated, let session = decompressionSession else { lock.unlock(); return }
         let flags: VTDecodeFrameFlags = lowLatency ? window.submit(referenceOnly: referenceOnly)
             : [._EnableAsynchronousDecompression, ._1xRealTimePlayback]
-        lock.unlock()
-
         let startToken = UInt(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds) | 1
+        if lowLatency, !referenceOnly, let picture { pictures[startToken] = picture }
+        lock.unlock()
         let frameRefcon = referenceOnly ? nil : UnsafeMutableRawPointer(bitPattern: startToken)
 
         var flagOut: VTDecodeInfoFlags = []
@@ -225,7 +238,10 @@ public final class VTDecoder: @unchecked Sendable {
 
         if status != noErr && lowLatency {
             // VT guarantees no callback on a synchronous submission error.
-            _ = lock.withLock { window.complete(output: nil) }
+            lock.withLock {
+                pictures[startToken] = nil
+                _ = window.complete(output: nil)
+            }
             decoderFailed(status)
         } else if status != noErr, onFailure != nil {
             decoderFailed(status)

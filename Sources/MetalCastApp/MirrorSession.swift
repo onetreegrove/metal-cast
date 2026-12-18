@@ -202,6 +202,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     func setDesktopVisibility(_ visibility: DesktopVisibility) {
         guard desktopParent != nil, desktopVisibility != visibility else { return }
         let resuming = desktopVisibility.suspended && !visibility.suspended
+        if visibility.suspended { connection?.desktopTiming?.endPresentationInterval() }
         desktopVisibility = visibility
         if device.isWifi { desktopRoot.desktopNetwork.clear(id) }
         guard isStreaming else { return }
@@ -321,9 +322,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
         }
-        decoder.onPixelBuffer = { [weak controller, weak decoder] buffer in
+        decoder.onTimedPixelBuffer = { [weak controller, weak decoder] buffer, timing in
             if let gate, let decoder {
-                gate.deliver(from: decoder) { controller?.renderFrame(buffer) }
+                gate.deliver(from: decoder) { controller?.renderFrame(buffer, timing: timing?.decoded()) }
             } else if gate == nil {
                 controller?.renderFrame(buffer)
             }
@@ -1003,8 +1004,10 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func receiveServerLog(_ fragment: String) {
         guard isCurrent else { return }
-        if isDesktop, desktopEncoder.receive(fragment), isStreaming {
-            applyDesktopVisibility()
+        if isDesktop {
+            let changed = desktopEncoder.receive(fragment)
+            if desktopEncoder.supportsTiming { connection?.desktopTiming?.enable() }
+            if changed && isStreaming { applyDesktopVisibility() }
         }
         if !hasReceivedFirstFrame || (projection != nil && !appLaunchSent) {
             startupLog.append(fragment)
@@ -1145,15 +1148,15 @@ final class MirrorSession: ObservableObject, Identifiable {
                 audioEnabled: options.isAudioEnabled,
                 controlEnabled: launchControl,
                 inputLease: displayLease,
-                independentVideo: isDesktop
+                independentVideo: isDesktop, wirelessDesktop: isDesktop && device.isWifi
             )
             if let gate {
                 connection.admitVideoPacket = { bytes, config, keyFrame in
                     telemetryAccumulator.recordVideoBytes(bytes, config: config)
                     return gate.accepts(config: config, keyFrame: keyFrame)
                 }
-                connection.onDesktopVideoData = { packet, referenceOnly in
-                    parser.parsePacket(packet) { gate.decode($0, referenceOnly: referenceOnly) }
+                connection.onDesktopVideoData = { packet, referenceOnly, picture in
+                    parser.parsePacket(packet) { gate.decode($0, referenceOnly: referenceOnly, picture: picture) }
                 }
             } else {
                 connection.onVideoData = { chunk in

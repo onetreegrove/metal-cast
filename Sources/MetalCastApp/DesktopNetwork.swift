@@ -106,12 +106,26 @@ final class DesktopNetwork: ObservableObject {
     private var nextPoll = ContinuousClock.now
     private var nextProbe = ContinuousClock.now
     private var measuredPane: UUID?
+    private var reliefUntil: ContinuousClock.Instant?
+    @Published private(set) var relieving = false
+    var effectivePercent: UInt8 { relieving ? min(link.percent, 75) : link.percent }
+
+    func adjustForInput(pressure: Bool, now: ContinuousClock.Instant) {
+        if pressure { reliefUntil = now + .seconds(3) }
+        let active = reliefUntil.map { now < $0 } ?? false
+        if active != relieving { relieving = active }
+    }
+
+    private func resetRelief() {
+        reliefUntil = nil
+        if relieving { relieving = false }
+    }
 
     var summary: String {
         switch state {
         case .idle, .unsupported: return state.rawValue
         case .fixed: return "\(link.summary) · 固定码率"
-        case .measuring: return "\(link.summary) · \(link.percent)%"
+        case .measuring: return "\(link.summary) · \(effectivePercent)%"
         }
     }
 
@@ -123,6 +137,7 @@ final class DesktopNetwork: ObservableObject {
         budgets[id] = nil
         pending[id] = nil
         if measuredPane == id {
+            resetRelief()
             link.invalidateSample()
             measuredPane = nil
             target = nil
@@ -133,6 +148,7 @@ final class DesktopNetwork: ObservableObject {
     }
 
     func pause() {
+        resetRelief()
         pending.removeAll()
         budgets.removeAll()
         measuredPane = nil
@@ -179,24 +195,27 @@ final class DesktopNetwork: ObservableObject {
         for pane in eligible { pane.setNetworkFrameLimit(link.limitFrames) }
         // A hidden, replaced or no longer selected window cannot penalize its peers.
         if measuredPane != primary.id {
+            resetRelief()
             if let id = measuredPane { pending[id] = nil }
             measuredPane = primary.id
             nextProbe = now
         }
         receivedMbps = primary.liveTelemetry.bitrateMbps
+        adjustForInput(pressure: primary.connection?.desktopTiming?.transportPressure() == true, now: now)
+        let percent = effectivePercent
         target = confirmedRate(for: primary.id)
         state = budgets[primary.id]?.rate == -1 ? .fixed : .measuring
         for pane in eligible where pending[pane.id] == nil {
             let budget = budgets[pane.id]
-            let dirty = budget?.percent != link.percent && budget?.rate != -1
+            let dirty = budget?.percent != percent && budget?.rate != -1
             // A rate change can block in MediaCodec.setParameters. Use only
             // steady-state echoes for RTT; don't feed setup costs back into pacing.
             let measure = primary === pane && now >= nextProbe && !dirty
             guard measure || dirty else { continue }
             if measure { nextProbe = now + .seconds(2) }
             sequence &+= 1
-            pending[pane.id] = Probe(sequence: sequence, sent: now, percent: link.percent, measure: measure)
-            pane.connection?.sendControlMessage(.desktopNetwork(sequence: sequence, percent: link.percent))
+            pending[pane.id] = Probe(sequence: sequence, sent: now, percent: percent, measure: measure)
+            pane.connection?.sendControlMessage(.desktopNetwork(sequence: sequence, percent: percent))
         }
     }
 

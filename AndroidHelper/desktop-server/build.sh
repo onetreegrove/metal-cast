@@ -30,6 +30,7 @@ cd "$work"
 git -C "$repo" apply --directory="${work#"$repo/"}" "$here/metalcast.patch"
 git -C "$repo" apply --directory="${work#"$repo/"}" "$here/network.patch"
 git -C "$repo" apply --directory="${work#"$repo/"}" "$here/interaction.patch"
+git -C "$repo" apply --directory="${work#"$repo/"}" "$here/timing.patch"
 mkdir -p gen/com/genymobile/scrcpy classes
 cat > gen/com/genymobile/scrcpy/BuildConfig.java <<JAVA
 package com.genymobile.scrcpy;
@@ -48,6 +49,8 @@ find gen server/src/main/java -name '*.java' | LC_ALL=C sort > sources
 javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$platform" \
     -cp "$tools/core-lambda-stubs.jar" -d classes @sources
 find classes -name '*.class' | LC_ALL=C sort > dex-input
+javac --release 11 -cp "classes:$platform" -d tests "$here/tests/TimingTest.java"
+java -ea -cp "classes:tests:$platform" com.genymobile.scrcpy.control.TimingTest
 "$tools/d8" --release --min-api 29 --lib "$platform" --output . @dex-input
 sed "s/scrcpy v5.1/scrcpy v$version/" "$here/NOTICE" > NOTICE
 # Include attribution inside the distributed JAR. Normalize timestamps for repeat builds.

@@ -182,7 +182,7 @@ private final class StressTrace {
         let state = front.liveTelemetry
         let rate = network.confirmedRate(for: front.id) ?? 0
         let other = network.confirmedRate(for: back.id) ?? 0
-        let line = "\(seconds(start.duration(to: .now))),\(phase),\(network.link.percent),\(rate),\(other)," +
+        let line = "\(seconds(start.duration(to: .now))),\(phase),\(network.effectivePercent),\(rate),\(other)," +
             "\(mbps),\(fps),\(state.fps),\(back.liveTelemetry.bitrateMbps),\(state.decodeLatencyMs),\(gap * 1000)," +
             "\(usage.residentMiB),\(usage.descriptors),\(usage.threads),\(network.link.limitFrames ? 1 : 0),\(monitor.warning == nil ? 0 : 1),\(monitor.trendSamples)\n"
         try file.write(contentsOf: Data(line.utf8))

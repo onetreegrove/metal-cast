@@ -13,8 +13,10 @@ final class DesktopMotion {
     private var next = ContinuousClock.now
     private var latest: (() -> Void)?
     private var pending: Task<Void, Never>?
+    private var limited = false
 
-    func submit(_ movement: Kind, now: ContinuousClock.Instant = .now, send: @escaping () -> Void) {
+    func submit(_ movement: Kind, limited: Bool = false, now: ContinuousClock.Instant = .now, send: @escaping () -> Void) {
+        self.limited = limited
         if kind != movement {
             finish()
             next = now
@@ -36,7 +38,8 @@ final class DesktopMotion {
 
     private func deliver(_ now: ContinuousClock.Instant) {
         pending = nil
-        next = now + .nanoseconds(1_000_000_000 / (kind == .hover ? 60 : 120))
+        let rate = kind == .hover ? 60 : 120
+        next = now + .nanoseconds(1_000_000_000 / (limited ? rate / 2 : rate))
         let send = latest
         latest = nil
         send?()
@@ -72,10 +75,22 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     private var trackingArea: NSTrackingArea?
     private var pressIndicator: CALayer?
     private let desktopMotion = DesktopMotion()
+    private var slowInputLink: Bool {
+        guard let mirror, mirror.device.isWifi else { return false }
+        let network = mirror.desktopRoot.desktopNetwork
+        return network.relieving || network.link.percent < 100
+    }
 
     private func expectResponse() {
         guard let mirror, mirror.isDesktop else { return }
         mirror.mirrorWindowController?.expectInputResponse()
+    }
+
+    private func eventTime(_ event: NSEvent) -> Int64? {
+        guard mirror?.isDesktop == true else { return nil }
+        let age = ProcessInfo.processInfo.systemUptime - event.timestamp
+        guard age >= 0, age < 5 else { return nil }
+        return DesktopTiming.now - Int64(age * 1_000_000)
     }
 
     public override var isFlipped: Bool { true }
@@ -230,7 +245,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
                 mirror.activateDesktopPane()
                 return
             }
-            let sent = inputController.handleMouseDown(at: location, in: bounds.size)
+            let sent = inputController.handleMouseDown(at: location, in: bounds.size, queued: eventTime(event))
             mirror.activateDesktopPane()
             if sent {
                 expectResponse()
@@ -249,7 +264,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         }
         let location = convert(event.locationInWindow, from: nil)
         desktopMotion.finish()
-        inputController.handleMouseUp(at: location, in: bounds.size)
+        inputController.handleMouseUp(at: location, in: bounds.size, queued: eventTime(event))
         expectResponse()
     }
 
@@ -265,7 +280,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
                 return
             }
             desktopMotion.finish()
-            inputController.desktopMouse(.secondaryDown, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            inputController.desktopMouse(.secondaryDown, at: convert(event.locationInWindow, from: nil), in: bounds.size, queued: eventTime(event))
             mirror.activateDesktopPane()
             expectResponse()
             return
@@ -284,7 +299,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         guard !isReadOnly else { return }
         if mirror?.isDesktop == true {
             desktopMotion.finish()
-            inputController.desktopMouse(.secondaryUp, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            inputController.desktopMouse(.secondaryUp, at: convert(event.locationInWindow, from: nil), in: bounds.size, queued: eventTime(event))
             expectResponse()
             return
         }
@@ -315,7 +330,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             guard let window, window.isKeyWindow, event.window === window, let content = window.contentView,
                   content.hitTest(content.convert(event.locationInWindow, from: nil)) === self else { return }
             let point = convert(event.locationInWindow, from: nil)
-            desktopMotion.submit(.hover) { [weak self] in
+            desktopMotion.submit(.hover, limited: mirror?.device.isWifi == true) { [weak self] in
                 guard let self, !isReadOnly, self.window?.isKeyWindow == true,
                       mirror?.desktopVisibility.suspended == false else { return }
                 inputController.desktopMouse(.hover, at: point, in: bounds.size)
@@ -335,9 +350,10 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         }
         let location = convert(event.locationInWindow, from: nil)
         if mirror?.isDesktop == true {
-            desktopMotion.submit(.drag) { [weak self] in
+            let queued = eventTime(event)
+            desktopMotion.submit(.drag, limited: slowInputLink) { [weak self] in
                 guard let self, !isReadOnly else { return }
-                inputController.handleMouseDragged(to: location, in: bounds.size)
+                inputController.handleMouseDragged(to: location, in: bounds.size, queued: queued)
                 expectResponse()
             }
         } else {
@@ -349,9 +365,10 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         guard !isReadOnly else { return }
         if mirror?.isDesktop == true {
             let point = convert(event.locationInWindow, from: nil)
-            desktopMotion.submit(.secondaryDrag) { [weak self] in
+            let queued = eventTime(event)
+            desktopMotion.submit(.secondaryDrag, limited: slowInputLink) { [weak self] in
                 guard let self, !isReadOnly else { return }
-                inputController.desktopMouse(.secondaryDrag, at: point, in: bounds.size)
+                inputController.desktopMouse(.secondaryDrag, at: point, in: bounds.size, queued: queued)
                 expectResponse()
             }
             return
@@ -388,7 +405,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             in: bounds.size,
             deltaX: event.scrollingDeltaX,
             deltaY: event.scrollingDeltaY,
-            hasPreciseDeltas: event.hasPreciseScrollingDeltas
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas, queued: eventTime(event)
         )
     }
 

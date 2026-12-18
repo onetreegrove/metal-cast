@@ -217,7 +217,7 @@ struct SessionDiagnosticsSheet: View {
 
                 if mirror.isDesktop {
                     DesktopRuntimeView(network: mirror.desktopRoot.desktopNetwork, resources: session.desktopResources,
-                                       wifi: mirror.device.isWifi)
+                                       root: mirror.desktopRoot, wifi: mirror.device.isWifi)
                 }
 
                 if let notice = mirror.codecNotice {

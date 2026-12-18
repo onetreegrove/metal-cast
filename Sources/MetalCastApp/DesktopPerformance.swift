@@ -58,6 +58,7 @@ enum DesktopVisibility {
 final class DesktopEncoder {
     private(set) var supported = false
     private(set) var supportsNetwork = false
+    private(set) var supportsTiming = false
     private(set) var requested: DesktopVisibility = .foreground
     private var log = ""
     private(set) var pending: Task<Void, Never>?
@@ -67,6 +68,7 @@ final class DesktopEncoder {
         log += fragment
         defer { log = String(log.suffix(80)) }
         if log.contains("[server] INFO: MetalCast desktop network v1 ready") { supportsNetwork = true }
+        if log.contains("[server] INFO: MetalCast desktop timing v1 ready") { supportsTiming = true }
         let wasSupported = supported
         if log.contains("[server] WARN: MetalCast desktop encoder v1 disabled") {
             cancel()
@@ -75,7 +77,6 @@ final class DesktopEncoder {
             log = ""
         } else if log.contains("[server] INFO: MetalCast desktop encoder v1 ready") {
             supported = true
-            log = ""
         }
         return supported != wasSupported
     }
@@ -139,7 +140,7 @@ final class DesktopVideoGate: @unchecked Sendable {
 
     // Called serially by the socket reader. AnnexBParser suppresses duplicate
     // format notifications, so initialize each decoder from its first sample.
-    func decode(_ sample: CMSampleBuffer, referenceOnly: Bool = false) {
+    func decode(_ sample: CMSampleBuffer, referenceOnly: Bool = false, picture: DesktopTiming.Picture? = nil) {
         guard let description = CMSampleBufferGetFormatDescription(sample) else { return }
         lock.lock()
         guard let decoder, reference == .intact else { lock.unlock(); return }
@@ -147,7 +148,7 @@ final class DesktopVideoGate: @unchecked Sendable {
         format = description
         lock.unlock()
         if changed { decoder.updateFormatDescription(description) }
-        decoder.decode(sampleBuffer: sample, referenceOnly: referenceOnly)
+        decoder.decode(sampleBuffer: sample, referenceOnly: referenceOnly, picture: picture)
     }
 
     func deliver(from source: VTDecoder, _ action: () -> Void) {

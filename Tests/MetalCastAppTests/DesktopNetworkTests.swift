@@ -5,6 +5,23 @@ import Testing
 
 @Suite("Desktop Wi-Fi adaptation and resource monitoring")
 struct DesktopNetworkTests {
+    @Test("Input relief expires, respects weak-link ceilings and resets on pause")
+    @MainActor func inputRelief() {
+        let net = DesktopNetwork()
+        let now = ContinuousClock.now
+        net.adjustForInput(pressure: true, now: now)
+        #expect(net.effectivePercent == 75 && net.link.percent == 100)
+        net.adjustForInput(pressure: false, now: now + .seconds(2))
+        #expect(net.relieving)
+        net.adjustForInput(pressure: false, now: now + .seconds(3))
+        #expect(net.effectivePercent == 100 && !net.relieving)
+        net.recordRTT(300)
+        net.adjustForInput(pressure: true, now: now + .seconds(4))
+        #expect(net.effectivePercent == 50)
+        net.pause()
+        #expect(net.effectivePercent == 100 && !net.relieving)
+    }
+
     @Test("Brief spikes are ignored, persistent latency cuts budget and recovery is gradual")
     func hysteresis() {
         var link = DesktopLink()
@@ -109,6 +126,10 @@ struct DesktopNetworkTests {
         _ = encoder.receive("[server] INFO: MetalCast desktop net")
         _ = encoder.receive("work v1 ready\n")
         #expect(encoder.supportsNetwork)
+        #expect(!encoder.supportsTiming)
+        _ = encoder.receive("[server] INFO: MetalCast desktop timing v")
+        _ = encoder.receive("1 ready\n")
+        #expect(encoder.supportsTiming)
         let command = ControlMessage.desktopNetwork(sequence: 0xFF112233, percent: 50)
         #expect(command.serialize() == Data([132, 255, 17, 34, 51, 50]))
         #expect(ControlMessage.desktopNetwork(sequence: 1, percent: 0).serialize().isEmpty)

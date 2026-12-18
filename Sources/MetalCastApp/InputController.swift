@@ -44,11 +44,11 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         send(message, source: .user)
     }
 
-    func send(_ message: ControlMessage, source: InputSource) {
-        _ = send([message], source: source, before: .infinity)
+    func send(_ message: ControlMessage, source: InputSource, queued: Int64? = nil) {
+        _ = send([message], source: source, before: .infinity, queued: queued)
     }
 
-    private func send(_ messages: [ControlMessage], source: InputSource, before deadline: Double) -> BatchResult {
+    private func send(_ messages: [ControlMessage], source: InputSource, before deadline: Double, queued: Int64? = nil) -> BatchResult {
         guard let connection, connection.inputAllowed else { return .unavailable }
         if let projection, source != .user || !messages.allSatisfy(projection.permits) { return .unavailable }
         if case .autoClick(let run) = source {
@@ -57,7 +57,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         for message in messages {
             if case .injectTouch(.down, _, _, _) = message, source == .user { onManualPress?() }
             recorder?.capture(message, source: source, at: Int(ScriptRunner.monotonicMS()))
-            connection.sendControlMessage(message)
+            connection.sendInput(message, queued: queued)
         }
         return .sent
     }
@@ -113,24 +113,24 @@ public final class InputController: ScriptSink, @unchecked Sendable {
 
     private var secondaryPoint: ControlMessage.Point?
 
-    func desktopMouse(_ action: ControlMessage.MouseAction, at point: CGPoint, in viewSize: CGSize) {
+    func desktopMouse(_ action: ControlMessage.MouseAction, at point: CGPoint, in viewSize: CGSize, queued: Int64? = nil) {
         guard projection?.desktop != nil, lastTouch == nil else { return }
         if action == .hover {
             guard secondaryPoint == nil else { return }
         } else if (action == .secondaryDown) != (secondaryPoint == nil) { return }
         guard let position = mapPoint(point, in: viewSize, clamped: secondaryPoint != nil) ?? secondaryPoint else { return }
         if action != .hover { secondaryPoint = action == .secondaryUp ? nil : position }
-        send(.injectMouse(action: action, position: position, resolution: resolutionSize), source: .user)
+        send(.injectMouse(action: action, position: position, resolution: resolutionSize), source: .user, queued: queued)
     }
 
-    func releaseManualTouch() {
+    func releaseManualTouch(queued: Int64? = nil) {
         if let position = secondaryPoint {
             secondaryPoint = nil
             send(.injectMouse(action: .secondaryUp, position: position, resolution: resolutionSize), source: .user)
         }
         guard let point = lastTouch else { return }
         lastTouch = nil
-        send(.injectTouch(action: .up, pointerId: genericFingerId, position: point, resolution: resolutionSize), source: .user)
+        send(.injectTouch(action: .up, pointerId: genericFingerId, position: point, resolution: resolutionSize), source: .user, queued: queued)
     }
 
     private var resolutionSize: ControlMessage.Size {
@@ -141,24 +141,24 @@ public final class InputController: ScriptSink, @unchecked Sendable {
     }
 
     @discardableResult
-    public func handleMouseDown(at point: CGPoint, in viewSize: CGSize) -> Bool {
+    public func handleMouseDown(at point: CGPoint, in viewSize: CGSize, queued: Int64? = nil) -> Bool {
         guard secondaryPoint == nil, let androidPoint = mapPoint(point, in: viewSize) else { return false }
         let down = ControlMessage.injectTouch(action: .down, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize)
-        guard case .sent = send([down], source: .user, before: .infinity) else { return false }
+        guard case .sent = send([down], source: .user, before: .infinity, queued: queued) else { return false }
         lastTouch = androidPoint
         return true
     }
 
-    public func handleMouseDragged(to point: CGPoint, in viewSize: CGSize) {
+    public func handleMouseDragged(to point: CGPoint, in viewSize: CGSize, queued: Int64? = nil) {
         guard lastTouch != nil, let androidPoint = mapPoint(point, in: viewSize, clamped: true) else { return }
         lastTouch = androidPoint
-        send(.injectTouch(action: .move, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
+        send(.injectTouch(action: .move, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user, queued: queued)
     }
 
-    public func handleMouseUp(at point: CGPoint, in viewSize: CGSize) {
+    public func handleMouseUp(at point: CGPoint, in viewSize: CGSize, queued: Int64? = nil) {
         guard lastTouch != nil else { return }
         lastTouch = mapPoint(point, in: viewSize, clamped: true) ?? lastTouch
-        releaseManualTouch()
+        releaseManualTouch(queued: queued)
     }
 
     public func handleScroll(
@@ -166,7 +166,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         in viewSize: CGSize,
         deltaX: CGFloat,
         deltaY: CGFloat,
-        hasPreciseDeltas: Bool = true
+        hasPreciseDeltas: Bool = true, queued: Int64? = nil
     ) {
         guard let androidPoint = mapPoint(point, in: viewSize) else { return }
 
@@ -178,7 +178,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         let hScrollI16 = Int16(clamping: Int(round(hNorm * 32767.0)))
         let vScrollI16 = Int16(clamping: Int(round(vNorm * 32767.0)))
 
-        send(.injectScroll(position: androidPoint, resolution: resolutionSize, hScroll: hScrollI16, vScroll: vScrollI16), source: .user)
+        send(.injectScroll(position: androidPoint, resolution: resolutionSize, hScroll: hScrollI16, vScroll: vScrollI16), source: .user, queued: queued)
     }
 
     public func sendBack() {

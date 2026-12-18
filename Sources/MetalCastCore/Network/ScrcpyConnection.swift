@@ -56,7 +56,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
     /// Called on the receive queue before copying a complete media or codec config packet.
     public var admitVideoPacket: (@Sendable (_ bytes: Int, _ config: Bool, _ keyFrame: Bool) -> Bool)?
     public var onVideoData: (@Sendable (Data) -> Void)?
-    package var onDesktopVideoData: (@Sendable (_ packet: Data, _ referenceOnly: Bool) -> Void)?
+    package var onDesktopVideoData: (@Sendable (Data, Bool, DesktopTiming.Picture?) -> Void)?
+    package let desktopTiming: DesktopTiming?
+    private var motion: DesktopMotionWrites?
     public var onAudioData: (@Sendable (Data) -> Void)?
     public var onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
     public var onControlReady: (@Sendable () -> Void)?
@@ -77,7 +79,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private var hasDisconnected = false
 
     public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true,
-                inputLease: DisplayInputLease? = nil, independentVideo: Bool = false) {
+                inputLease: DisplayInputLease? = nil, independentVideo: Bool = false, wirelessDesktop: Bool = false) {
+        desktopTiming = independentVideo ? DesktopTiming() : nil
+        motion = independentVideo && wirelessDesktop && inputLease == nil ? DesktopMotionWrites() : nil
         videoQueue = independentVideo ? DispatchQueue(label: "com.macscrcpy.desktop.video", qos: .userInteractive) : queue
         self.inputLease = inputLease
         self.port = port
@@ -313,7 +317,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 break
             }
 
-            let payloadStart = videoBuffer.startIndex + videoReadOffset + 12
+            var payloadStart = videoBuffer.startIndex + videoReadOffset + 12
             let payloadEnd = payloadStart + packetLen
             videoReadOffset += 12 + packetLen
             let config = (ptsFlags & (1 << 62)) != 0
@@ -321,7 +325,18 @@ public final class ScrcpyConnection: @unchecked Sendable {
             if admitVideoPacket?(packetLen, config, keyFrame) == false { continue }
             if let onDesktopVideoData {
                 let referenceOnly = !config && Self.hasNextPicture(in: videoBuffer, offset: videoReadOffset)
-                onDesktopVideoData(Data(videoBuffer[payloadStart..<payloadEnd]), referenceOnly)
+                var picture: DesktopTiming.Picture?
+                if !config && ptsFlags & (1 << 60) != 0 {
+                    guard packetLen > 8 else { continue }
+                    let output = videoBuffer.withUnsafeBytes {
+                        $0.loadUnaligned(fromByteOffset: payloadStart - videoBuffer.startIndex, as: Int64.self).bigEndian
+                    }
+                    payloadStart += 8
+                    if !referenceOnly {
+                        picture = desktopTiming?.picture(pts: Int64(ptsFlags & ((1 << 60) - 1)), encoded: output)
+                    }
+                }
+                onDesktopVideoData(Data(videoBuffer[payloadStart..<payloadEnd]), referenceOnly, picture)
             } else {
                 onVideoData?(Data(videoBuffer[payloadStart..<payloadEnd]))
             }
@@ -442,12 +457,21 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 controlBuffer.removeAll()
                 break
             }
-            onDeviceMessage?(msg)
+            if case .desktopInput(let sequence, let arrived, let injected) = msg {
+                desktopTiming?.acknowledge(sequence, arrived: arrived, injected: injected)
+            } else {
+                onDeviceMessage?(msg)
+            }
         }
     }
 
     /// Sends a control message to the Android device
     public func sendControlMessage(_ message: ControlMessage, completion: (@Sendable (Bool) -> Void)? = nil) {
+        sendInput(message, queued: nil, completion: completion)
+    }
+
+    package func sendInput(_ message: ControlMessage, queued eventTime: Int64?, completion: (@Sendable (Bool) -> Void)? = nil) {
+        let queued = eventTime ?? DesktopTiming.now
         let token = inputLease?.token()
         guard inputLease == nil || token != nil else { completion?(false); return }
         let data = message.serialize()
@@ -458,14 +482,45 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 completion?(false)
                 return
             }
-            control.send(content: data, completion: .contentProcessed { [weak self] error in
-                if let error {
-                    print("[ScrcpyConnection] Send failed: \(error)")
-                    self?.handleDisconnect()
-                }
-                completion?(error == nil)
-            })
+            guard self.desktopTiming != nil else {
+                self.sendData(data, to: control, completion: completion)
+                return
+            }
+            let packet = DesktopMotionWrites.Packet(message, data: data, queued: queued)
+            if var flow = self.motion {
+                let merged = flow.merged
+                let batch = flow.enqueue(packet, replaceable: completion == nil)
+                self.motion = flow
+                if flow.merged != merged { self.desktopTiming?.mergedMotion() }
+                guard !batch.isEmpty else { return }
+                self.write(batch, to: control, completion: completion)
+            } else {
+                self.write([packet], to: control, completion: completion)
+            }
         }
+    }
+
+    private func write(_ batch: [DesktopMotionWrites.Packet], to control: NWConnection,
+                       completion: (@Sendable (Bool) -> Void)? = nil) {
+        var data = Data()
+        for packet in batch {
+            if let kind = packet.kind, let id = desktopTiming?.begin(kind, queued: packet.queued) {
+                data.append(0x85)
+                var sequence = id.bigEndian
+                withUnsafeBytes(of: &sequence) { data.append(contentsOf: $0) }
+            }
+            data.append(packet.data)
+        }
+        sendData(data, to: control, completion: completion)
+    }
+
+    private func sendData(_ data: Data, to control: NWConnection, completion: (@Sendable (Bool) -> Void)?) {
+        control.send(content: data, completion: .contentProcessed { [weak self, weak control] error in
+            completion?(error == nil)
+            guard let self, let control, self.controlConnection === control, !self.hasDisconnected else { return }
+            if error != nil { self.handleDisconnect(); return }
+            if let pending = self.motion?.completed() { self.write([pending], to: control) }
+        })
     }
 
     private func handleDisconnect() {
@@ -489,6 +544,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             audioConnection = nil
             controlConnection?.cancel()
             controlConnection = nil
+            motion = nil
             incomingConnections.forEach { $0.cancel() }
             incomingConnections.removeAll()
             videoQueue.async { [self] in

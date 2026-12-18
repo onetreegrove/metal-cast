@@ -2,6 +2,14 @@
 // run loop and a non-activating gray panel, without ADB or a device.
 import MetalKit
 
+private final class Presentations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var times = [UInt64: Int64]()
+
+    func record(_ id: UInt64, _ micros: Int64) { lock.withLock { times[id] = micros } }
+    func time(_ id: UInt64) -> Int64? { lock.withLock { times[id] } }
+}
+
 @main
 @MainActor
 struct DesktopPresentation {
@@ -20,7 +28,7 @@ struct DesktopPresentation {
         app.run()
     }
 
-    enum Failure: Error { case unavailable, hidden, insufficientFrames }
+    enum Failure: Error { case unavailable, hidden, insufficientFrames, mismatchedTimestamp }
 
     static func measure() async throws {
         guard let screen = NSScreen.main else { throw Failure.unavailable }
@@ -50,6 +58,8 @@ struct DesktopPresentation {
         }
         guard panel.occlusionState.contains(.visible) else { throw Failure.hidden }
 
+        let callbacks = Presentations()
+        var nextID: UInt64 = 0
         for burst in [false, true] {
             renderer.setFrameRate(burst ? .desktop : .unlimited)
             var sent = [UInt64: Double]()
@@ -61,11 +71,16 @@ struct DesktopPresentation {
                 let now = CACurrentMediaTime()
                 if index < 120, now - start >= Double(index) / 60 {
                     if burst && index.isMultiple(of: 24) { renderer.expectInputResponse(fps: 60) }
-                    renderer.enqueueFrame(buffer)
+                    nextID += 1
+                    let id = nextID
+                    renderer.enqueueFrame(buffer) { callbacks.record(id, $0) }
                     index += 1
                     if index > 15, let id = renderer.previewSource()?.id { sent[id] = now }
                 }
                 if let frame = renderer.lastTestPresentation, frame.id > last, let time = sent[frame.id] {
+                    guard callbacks.time(frame.id) == Int64(frame.time * 1_000_000) else {
+                        throw Failure.mismatchedTimestamp
+                    }
                     last = frame.id
                     latency.append((frame.time - time) * 1000)
                 }

@@ -1,0 +1,248 @@
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+@@ -41,6 +41,8 @@
+
+     // Desktop network v1: uint32 probe id, uint8 bandwidth percentage.
+     public static final int TYPE_DESKTOP_NETWORK = 0x84;
++    public static final int TYPE_DESKTOP_TIMED_INPUT = 0x85;
++    int traceId;
+     private int desktopPercent;
+
+     public static ControlMessage createDesktopNetwork(int sequence, int percent) {
+--- a/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+@@ -18,15 +18,54 @@
+     public static final int CLIPBOARD_TEXT_MAX_LENGTH = MESSAGE_MAX_SIZE - 14; // type: 1 byte; sequence: 8 bytes; paste flag: 1 byte; length: 4 bytes
+     public static final int INJECT_TEXT_MAX_LENGTH = 300;
+
++    // Coalesce only complete, already buffered pointer moves. No extra
++    // read or delay. Compare everything except X/Y, including pointer id,
++    // pressure, resolution and buttons. Tagged samples are boundaries too.
++    private static final class InputBuffer extends BufferedInputStream {
++        InputBuffer(InputStream input) {
++            super(input);
++        }
++
++        void skipStaleMotion() {
++            while (count - pos >= 64 && buf[pos] == ControlMessage.TYPE_INJECT_TOUCH_EVENT
++                    && (buf[pos + 1] == 2 || buf[pos + 1] == 7)) {
++                for (int i = 0; i < 32; i++) {
++                    if ((i < 10 || i >= 18) && buf[pos + i] != buf[pos + 32 + i]) {
++                        return;
++                    }
++                }
++                pos += 32;
++            }
++        }
++    }
++
++    private final InputBuffer buffer;
+     private final DataInputStream dis;
++    private boolean timed;
+
+     public ControlMessageReader(InputStream rawInputStream) {
+-        dis = new DataInputStream(new BufferedInputStream(rawInputStream));
++        buffer = new InputBuffer(rawInputStream);
++        dis = new DataInputStream(buffer);
+     }
+
+     public ControlMessage read() throws IOException {
++        if (timed) {
++            buffer.skipStaleMotion();
++        }
+         int type = dis.readUnsignedByte();
+         switch (type) {
++            case ControlMessage.TYPE_DESKTOP_NETWORK:
++                return ControlMessage.createDesktopNetwork(dis.readInt(), dis.readUnsignedByte());
++            case ControlMessage.TYPE_DESKTOP_TIMED_INPUT:
++                int sequence = dis.readInt();
++                int input = dis.readUnsignedByte();
++                if (input != ControlMessage.TYPE_INJECT_TOUCH_EVENT && input != ControlMessage.TYPE_INJECT_SCROLL_EVENT) {
++                    throw new ControlProtocolException("Invalid desktop input type " + input);
++                }
++                ControlMessage tagged = input == ControlMessage.TYPE_INJECT_TOUCH_EVENT ? parseInjectTouchEvent() : parseInjectScrollEvent();
++                tagged.traceId = sequence;
++                timed = true;
++                return tagged;
+             case ControlMessage.TYPE_INJECT_KEYCODE:
+                 return parseInjectKeycode();
+             case ControlMessage.TYPE_INJECT_TEXT:
+@@ -48,8 +87,6 @@
+             case ControlMessage.TYPE_COLLAPSE_PANELS:
+             case ControlMessage.TYPE_ROTATE_DEVICE:
+             case ControlMessage.TYPE_OPEN_HARD_KEYBOARD_SETTINGS:
+-            case ControlMessage.TYPE_DESKTOP_NETWORK:
+-                return ControlMessage.createDesktopNetwork(dis.readInt(), dis.readUnsignedByte());
+             case ControlMessage.TYPE_DESKTOP_FOREGROUND:
+             case ControlMessage.TYPE_DESKTOP_BACKGROUND:
+             case ControlMessage.TYPE_DESKTOP_OCCLUDED:
+--- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+@@ -339,8 +339,12 @@
+             case ControlMessage.TYPE_DESKTOP_NETWORK:
+                 if (surfaceCapture instanceof NewDisplayCapture) {
+                     CaptureControl control = surfaceCapture.getCaptureControl();
+-                    int rate = control == null ? 0 : control.updateDesktopRate(msg.getDesktopPercent());
+-                    sender.send(DeviceMessage.createDesktopNetwork(msg.getSequence(), rate));
++                    // setParameters can block in vendor codecs. Resolve the
++                    // budget on the existing bounded reply queue, not here on
++                    // the input reader, and only acknowledge the applied rate.
++                    int percent = msg.getDesktopPercent();
++                    sender.send(DeviceMessage.createDesktopNetwork(msg.getSequence(),
++                            () -> control == null ? 0 : control.updateDesktopRate(percent)));
+                 }
+                 return true;
+             case ControlMessage.TYPE_DESKTOP_FOREGROUND:
+@@ -377,14 +381,20 @@
+                     }
+                     return true;
+                 case ControlMessage.TYPE_INJECT_TOUCH_EVENT:
+-                    if (supportsInputEvents) {
+-                        injectTouch(
+-                                msg.getAction(), msg.getPointerId(), msg.getPosition(), msg.getPressure(), msg.getActionButton(), msg.getButtons());
+-                    }
+-                    return true;
+                 case ControlMessage.TYPE_INJECT_SCROLL_EVENT:
+                     if (supportsInputEvents) {
+-                        injectScroll(msg.getPosition(), msg.getHScroll(), msg.getVScroll(), msg.getButtons());
++                        long received = msg.traceId == 0 ? 0 : System.nanoTime() / 1000;
++                        boolean ok = type == ControlMessage.TYPE_INJECT_TOUCH_EVENT
++                                ? injectTouch(msg.getAction(), msg.getPointerId(), msg.getPosition(), msg.getPressure(), msg.getActionButton(), msg.getButtons())
++                                : injectScroll(msg.getPosition(), msg.getHScroll(), msg.getVScroll(), msg.getButtons());
++                        if (msg.traceId != 0 && surfaceCapture instanceof NewDisplayCapture) {
++                            long injected = System.nanoTime() / 1000;
++                            CaptureControl control = surfaceCapture.getCaptureControl();
++                            if (ok && control != null) {
++                                control.timeFramesUntil(injected + 2000000);
++                            }
++                            sender.send(DeviceMessage.desktopInput(msg.traceId, received, ok ? injected : 0));
++                        }
+                     }
+                     return true;
+                 case ControlMessage.TYPE_BACK_OR_SCREEN_ON:
+--- a/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessage.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessage.java
+@@ -1,12 +1,26 @@
+ package com.genymobile.scrcpy.control;
++
++import java.util.function.IntSupplier;
+
+ // Modified by MetalCast for desktop network feedback.
+ public final class DeviceMessage {
+
+     public static final int TYPE_DESKTOP_NETWORK = 0x84;
+-    private int desktopRate;
++    public static final int TYPE_DESKTOP_INPUT = 0x85;
++    long receivedUs;
++    long injectedUs;
+
+-    public static DeviceMessage createDesktopNetwork(long sequence, int rate) {
++    public static DeviceMessage desktopInput(int id, long receivedUs, long injectedUs) {
++        DeviceMessage event = new DeviceMessage();
++        event.type = TYPE_DESKTOP_INPUT;
++        event.sequence = id;
++        event.receivedUs = receivedUs;
++        event.injectedUs = injectedUs;
++        return event;
++    }
++    private IntSupplier desktopRate;
++
++    public static DeviceMessage createDesktopNetwork(long sequence, IntSupplier rate) {
+         DeviceMessage event = new DeviceMessage();
+         event.type = TYPE_DESKTOP_NETWORK;
+         event.sequence = sequence;
+@@ -15,7 +29,7 @@
+     }
+
+     public int getDesktopRate() {
+-        return desktopRate;
++        return desktopRate.getAsInt();
+     }
+
+     public static final int TYPE_CLIPBOARD = 0;
+--- a/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessageWriter.java
++++ b/server/src/main/java/com/genymobile/scrcpy/control/DeviceMessageWriter.java
+@@ -23,6 +23,11 @@
+         int type = msg.getType();
+         dos.writeByte(type);
+         switch (type) {
++            case DeviceMessage.TYPE_DESKTOP_INPUT:
++                dos.writeInt((int) msg.getSequence());
++                dos.writeLong(msg.receivedUs);
++                dos.writeLong(msg.injectedUs);
++                break;
+             case DeviceMessage.TYPE_CLIPBOARD:
+                 String text = msg.getText();
+                 byte[] raw = text.getBytes(StandardCharsets.UTF_8);
+--- a/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
++++ b/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
+@@ -23,7 +23,13 @@
+     private final boolean sendStreamMeta;
+     private final boolean sendFrameMeta;
+
+-    private final ByteBuffer headerBuffer = ByteBuffer.allocate(12);
++    private final ByteBuffer headerBuffer = ByteBuffer.allocate(20);
++    private long outputTimeUs;
++
++    public void writeTimedVideo(ByteBuffer buffer, MediaCodec.BufferInfo info, long timeUs) throws IOException {
++        outputTimeUs = timeUs;
++        writePacket(buffer, info);
++    }
+     // MetalCast: keep each small video frame and its header in one socket
+     // write, so adb never needs another round trip for just the payload.
+     private ByteBuffer videoPacket;
+@@ -132,8 +138,14 @@
+             }
+         }
+
+-        headerBuffer.putLong(ptsAndFlags);
+-        headerBuffer.putInt(packetSize);
++        // Only after an explicit timed input. The extension is included in
++        // the payload length so the packet is still received atomically.
++        boolean timed = !config && outputTimeUs > 0;
++        headerBuffer.putLong(timed ? ptsAndFlags | (1L << 60) : ptsAndFlags);
++        headerBuffer.putInt(timed ? packetSize + 8 : packetSize);
++        if (timed) {
++            headerBuffer.putLong(outputTimeUs);
++        }
+         headerBuffer.flip();
+     }
+
+--- a/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
+@@ -14,6 +14,16 @@
+
+     private int reset = 0;
+     private int desktopFps;
++    private volatile long timingDeadlineUs;
++
++    public void timeFramesUntil(long deadlineUs) {
++        timingDeadlineUs = deadlineUs;
++    }
++
++    public long outputTimeUs() {
++        long now = System.nanoTime() / 1000;
++        return now <= timingDeadlineUs ? now : 0;
++    }
+
+     public synchronized int getDesktopFps() {
+         return desktopFps;
+--- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+@@ -124,6 +124,7 @@
+             if (desktop) {
+                 Ln.i("MetalCast desktop encoder v1 ready");
+                 Ln.i("MetalCast desktop network v1 ready");
++                Ln.i("MetalCast desktop timing v1 ready");
+             }
+             streamer.writeVideoHeader();
+
+@@ -325,7 +326,7 @@
+                     }
+
+                     ByteBuffer codecBuffer = codec.getOutputBuffer(outputBufferId);
+-                    streamer.writePacket(codecBuffer, bufferInfo);
++                    streamer.writeTimedVideo(codecBuffer, bufferInfo, isConfig ? 0 : captureControl.outputTimeUs());
+                 }
+             } finally {
+                 if (outputBufferId >= 0) {

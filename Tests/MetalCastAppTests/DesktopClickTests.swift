@@ -24,8 +24,12 @@ extension AppProjectionSmokeTests {
         let device = try #require(manager.devices.first { $0.transportId == transport && $0.state == .device })
         let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
         let probe = try #require(apps.first { $0.packageName == "com.justonetree.metalcast.touchprobe" })
-        let clock = try #require(apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem })
-        let packages: Set = [probe.packageName, clock.packageName]
+        let single = env["METALCAST_TOUCH_SINGLE"] == "1"
+        let presentDrag = env["METALCAST_TOUCH_PRESENT"] == "1"
+        try #require(!presentDrag || single)
+        let clock = single ? nil : apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem }
+        try #require(single || clock != nil)
+        let packages = Set([probe.packageName, clock?.packageName].compactMap { $0 })
         let before = try await displays(device)
         try #require(before.main != nil && before.used.isDisjoint(with: packages))
 
@@ -40,13 +44,17 @@ extension AppProjectionSmokeTests {
             let root = try #require(manager.desktop(for: device))
             try await wait { root.canControl }
             let canvas = try #require(root.canvas)
-            root.mirrorWindowController?.window?.setContentSize(.init(width: 1100, height: 692))
+            root.mirrorWindowController?.window?.setContentSize(presentDrag
+                ? .init(width: 640, height: 425) : .init(width: 1100, height: 692))
             try #require(root.openDesktopApp(probe))
             try await wait { root.activePane?.canControl == true }
             let front = try #require(root.activePane)
-            try #require(root.openDesktopApp(clock))
-            try await wait { root.activePane?.projection?.app.id == clock.id && root.activePane?.canControl == true }
-            let other = try #require(root.activePane)
+            var other: MirrorSession?
+            if let clock {
+                try #require(root.openDesktopApp(clock))
+                try await wait { root.activePane?.projection?.app.id == clock.id && root.activePane?.canControl == true }
+                other = root.activePane
+            }
             canvas.tile()
             canvas.activate(front)
             let view = try #require(canvas.pane(for: front)?.video)
@@ -61,9 +69,9 @@ extension AppProjectionSmokeTests {
                 let center = row * CVPixelBufferGetBytesPerRowOfPlane(frame, 0) + CVPixelBufferGetWidthOfPlane(frame, 0) / 2
                 return pixels.load(fromByteOffset: center, as: UInt8.self) > 128
             }
-            try await wait { front.foregroundApp?.id == probe.id && white() != nil && other.desktopEncoder.requested == .background }
+            try await wait { front.foregroundApp?.id == probe.id && white() != nil && (other == nil || other?.desktopEncoder.requested == .background) }
             let id = try #require(front.displayID)
-            try await verifyDisplays([front, other], transport: transport)
+            try await verifyDisplays(root.desktopPanes, transport: transport)
             let initial = try await displays(device)
             try #require(id > 0 && initial.displayIDs[probe.packageName] == id && initial.main == before.main)
             try await Task.sleep(for: .seconds(1))
@@ -75,11 +83,30 @@ extension AppProjectionSmokeTests {
                     modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                     windowNumber: window.windowNumber, context: nil, eventNumber: number, clickCount: 1, pressure: 1))
             }
-            for switching in [false, true] {
+            if env["METALCAST_REFRESH_TEST"] == "1" {
+                try #require(front.canControl && front.foregroundApp?.id == probe.id && front.displayID == id)
+                let rect = view.inputController.videoRect(in: view.bounds.size)
+                let trigger = CGPoint(x: rect.minX + rect.width * 0.2, y: rect.minY + rect.height * 0.2)
+                try #require(view.inputController.handleMouseDown(at: trigger, in: view.bounds.size))
+                view.inputController.handleMouseUp(at: trigger, in: view.bounds.size)
+                try await Task.sleep(for: .seconds(1))
+                let begin = ProcessInfo.processInfo.systemUptime
+                let initialFrames = front.receivedVideo.frames
+                let initialDecoded = controller.testFrameID
+                try await Task.sleep(for: .seconds(6))
+                let elapsed = ProcessInfo.processInfo.systemUptime - begin
+                let fps = Double(front.receivedVideo.frames - initialFrames) / elapsed
+                let decoded = Double(controller.testFrameID - initialDecoded) / elapsed
+                print("[Refresh] display=\(id) limit=\(front.options.selectedFps) video_fps=\(fps) decoded_fps=\(decoded)")
+                let minimum = Double(env["METALCAST_MIN_FPS"] ?? "0") ?? 0
+                #expect(fps >= minimum && decoded >= minimum && front.displayID == id)
+                try await Task.sleep(for: .seconds(2))
+            }
+            for switching in single ? [false] : [false, true] {
                 var responses = [Int]()
                 var downCost = [Double]()
                 for i in 0..<16 {
-                    if switching {
+                    if switching, let other {
                         canvas.activate(other)
                         try await Task.sleep(for: .milliseconds(850))
                         try #require(front.desktopEncoder.requested == .background)
@@ -157,8 +184,28 @@ extension AppProjectionSmokeTests {
             }
             // A unique code per input lets us match visible positions even if
             // Android or the renderer coalesced some intermediate moves.
+            if presentDrag {
+                // Keep the rapid tap test hidden. Show one isolated click and a drag.
+                front.connection?.desktopTiming?.endPresentationInterval()
+                let screen = try #require(NSScreen.main)
+                window.ignoresMouseEvents = true
+                window.level = .floating
+                window.setFrameOrigin(.init(x: screen.visibleFrame.maxX - window.frame.width - 10,
+                                            y: screen.visibleFrame.minY + 10))
+                window.orderFrontRegardless()
+            }
             try await Task.sleep(for: .seconds(1))
             try #require(front.canControl && front.displayID == id && front.foregroundApp?.id == probe.id)
+            if presentDrag {
+                let original = try #require(white() as Bool?)
+                view.mouseDown(with: try event(.leftMouseDown, 47))
+                try await Task.sleep(for: .milliseconds(45))
+                view.mouseUp(with: try event(.leftMouseUp, 47))
+                try await Task.sleep(for: .milliseconds(650))
+                try #require(white() == !original)
+                let shown = try #require(front.connection?.desktopTiming?.report().visible.last { $0.kind == .up })
+                print("[Present] release_ms=\(shown.total) stages=\(shown)")
+            }
             let start = ProcessInfo.processInfo.systemUptime
             var times = [Int: Double]()
             var samples = [Int]()
@@ -187,6 +234,25 @@ extension AppProjectionSmokeTests {
             samples.sort()
             print("[Drag] positions=\(samples.count) last=\(last) reversed=\(reversed) response_ms=\(samples)")
             #expect(samples.count >= 10 && reversed == 0 && last == 208 && next == 210)
+            try await Task.sleep(for: .milliseconds(350))
+            let timing = try #require(front.connection?.desktopTiming?.report())
+            if presentDrag {
+                window.orderOut(nil)
+                let frames = timing.visible.filter { $0.kind == .drag }.sorted { $0.total < $1.total }
+                try #require(frames.count >= 4)
+                let median = (frames[(frames.count - 1) / 2].total + frames[frames.count / 2].total) / 2
+                print("[Present] drag=\(frames.count) p50=\(median) p95=\(frames[(frames.count * 95 - 1) / 100].total) max=\(frames[frames.count - 1].total)")
+            }
+            print("[Trace] enabled=\(timing.supported) ack=\(String(describing: timing.rtt)) lost=\(timing.timeouts) rejected=\(timing.rejected) merged=\(timing.merged)")
+            for kind in [DesktopTiming.Kind.up, .drag] {
+                let matched = timing.samples.filter { $0.kind == kind }.sorted { $0.total < $1.total }
+                if let slow = matched.last {
+                    let p95 = matched[(matched.count * 95 - 1) / 100]
+                    print("[Trace] \(kind.rawValue) n=\(matched.count) p50=\(matched[matched.count / 2].total) p95=\(p95.total) max=\(slow.total) slow=\(slow)")
+                }
+                #expect(matched.count >= 4)
+            }
+            #expect(timing.supported && timing.rejected == 0 && timing.timeouts == 0)
             root.requestUserStop()
             await root.cleanupTask?.value
             try await Task.sleep(for: .seconds(2))
