@@ -1,5 +1,7 @@
 import Foundation
+import CoreMedia
 import MetalCastCore
+import MetalCastMedia
 
 enum DesktopVisibility {
     case foreground, background, occluded, minimized
@@ -112,6 +114,45 @@ final class DesktopVideoGate: @unchecked Sendable {
     private var suspendAt: ContinuousClock.Instant?
     private enum Reference { case intact, skipped, requested }
     private var reference = Reference.intact
+    private weak var decoder: VTDecoder?
+    private var format: CMVideoFormatDescription?
+
+    func install(_ decoder: VTDecoder) {
+        lock.withLock {
+            self.decoder = decoder
+            format = nil
+        }
+    }
+
+    /// Detach before invalidating asynchronously. Even if a static display
+    /// sent nothing while hidden, a new decoder needs a fresh reference frame.
+    func detach() {
+        lock.withLock {
+            decoder = nil
+            format = nil
+            suspendAt = .now
+            reference = .skipped
+        }
+    }
+
+    // Called serially by the socket reader. AnnexBParser suppresses duplicate
+    // format notifications, so initialize each decoder from its first sample.
+    func decode(_ sample: CMSampleBuffer) {
+        guard let description = CMSampleBufferGetFormatDescription(sample) else { return }
+        lock.lock()
+        guard let decoder, reference == .intact else { lock.unlock(); return }
+        let changed = format !== description
+        format = description
+        lock.unlock()
+        if changed { decoder.updateFormatDescription(description) }
+        decoder.decode(sampleBuffer: sample)
+    }
+
+    func deliver(from source: VTDecoder, _ action: () -> Void) {
+        lock.withLock {
+            if decoder === source { action() }
+        }
+    }
 
     /// Returns true once per interrupted stream to request a fresh encoder frame.
     func setSuspended(_ suspended: Bool, now: ContinuousClock.Instant = .now) -> Bool {

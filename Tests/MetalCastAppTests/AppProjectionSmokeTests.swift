@@ -491,7 +491,7 @@ extension AppProjectionSmokeTests {
             workspace.toggle(.overview)
             #expect(workspace.panel == .overview && window.firstResponder !== b.video)
             let preview = await child.mirrorWindowController?.desktopThumbnail()
-            #expect(preview != nil && (preview?.width ?? 0) <= 480 && (preview?.height ?? 0) <= 480)
+            #expect(preview != nil && (preview?.width ?? 0) <= 320 && (preview?.height ?? 0) <= 320)
             workspace.focus(child)
             #expect(workspace.panel == nil && root.activePane === child)
             canvas.cycle()
@@ -508,6 +508,39 @@ extension AppProjectionSmokeTests {
             canvas.toggleDesktop()
             #expect(!canvas.showingDesktop && root.activePane === child && !a.isHidden && !b.isHidden)
             #expect(b.frame == start && !a.frame.intersects(b.frame))
+            let primaryController = try #require(primary.mirrorWindowController)
+            let childController = try #require(child.mirrorWindowController)
+            // A narrow visible strip keeps the decoder alive even under pressure.
+            b.place(a.frame.offsetBy(dx: 12, dy: 0))
+            canvas.updateVisibility()
+            root.applyDesktopPressure(.critical)
+            #expect(primary.desktopVisibility == .background && !primary.desktopDecoderReleased)
+            #expect(child.desktopVisibility == .foreground && !child.desktopDecoderReleased)
+            root.applyDesktopPressure(.normal)
+            b.place(a.frame)
+            canvas.updateVisibility()
+            try #require(primary.desktopVisibility == .occluded && !primary.desktopDecoderReleased)
+            root.applyDesktopPressure(.warning)
+            try await waitUntil { primary.desktopDecoderReleased }
+            #expect(!primaryController.hasDesktopFrame && primary.desktopSnapshot.image != nil)
+            #expect(!child.desktopDecoderReleased && childController.hasDesktopFrame)
+            root.applyDesktopPressure(.critical)
+            #expect(primary.desktopSnapshot.image == nil && !child.desktopDecoderReleased)
+            root.applyDesktopPressure(.normal)
+            canvas.tile()
+            try await waitUntil { primaryController.hasDesktopFrame }
+            #expect(!primary.desktopDecoderReleased && primary.canControl && primary.displayID == first)
+            #expect(primaryController.mtkView.autoResizeDrawable && b.frame == start && a.frame == tiledPrimary)
+            // Reclaim immediately while a downgrade is still pending, then
+            // recover without relying on the sender having skipped any frame.
+            canvas.minimize(primary)
+            root.applyDesktopPressure(.critical)
+            #expect(primary.desktopDecoderReleased && !primaryController.hasDesktopFrame)
+            root.applyDesktopPressure(.normal)
+            canvas.activate(primary)
+            try await waitUntil { primaryController.hasDesktopFrame }
+            canvas.activate(child)
+            print("[Panes] warning and critical pressure reclaimed only hidden displays, restored original display")
             #if DEBUG
             if ProcessInfo.processInfo.environment["METALCAST_PROFILE_DESKTOP"] == "1" {
                 // Same content and resolution for each sample. Only scroll the
@@ -564,7 +597,12 @@ extension AppProjectionSmokeTests {
             try await waitUntil {
                 child.desktopEncoder.requested == .minimized && primary.desktopEncoder.requested == .minimized
             }
-            try await Task.sleep(for: .milliseconds(600))
+            try await waitUntil { primary.desktopDecoderReleased && child.desktopDecoderReleased }
+            #expect(!childController.hasDesktopFrame && !primaryController.hasDesktopFrame)
+            #expect(!b.video.autoResizeDrawable && b.video.drawableSize == CGSize(width: 1, height: 1))
+            let savedPreview = try #require(await childController.desktopThumbnail())
+            #expect(savedPreview === child.desktopSnapshot.image)
+            #expect(max(savedPreview.width, savedPreview.height) <= 320)
             let paused = child.frameProgress
             let transport = try #require(child.connection)
             try await Task.sleep(for: .milliseconds(400))
@@ -572,7 +610,8 @@ extension AppProjectionSmokeTests {
             let wake = ContinuousClock.now
             try #require(root.openDesktopApp(clock))
             #expect(root.desktopPollInterval == .seconds(1) && child.desktopVisibility == .foreground)
-            try await waitUntil { child.frameProgress.decoded != paused.decoded }
+            try await waitUntil { child.frameProgress.decoded != paused.decoded && childController.hasDesktopFrame }
+            #expect(!child.desktopDecoderReleased && b.video.autoResizeDrawable && b.video.drawableSize.width > 1)
             #expect(child.displayID == second && child.connection === transport && child.canControl)
             #expect(child.desktopEncoder.requested == .foreground && child.desktopEncoder.supported)
             try await waitUntil { !child.needsDesktopPasteCheck }

@@ -177,6 +177,12 @@ final class MirrorSession: ObservableObject, Identifiable {
     private(set) var desktopVisibility: DesktopVisibility = .foreground
     private lazy var desktopVideoGate = DesktopVideoGate()
     private(set) lazy var desktopEncoder = DesktopEncoder()
+    private(set) lazy var desktopSnapshot = DesktopSnapshot()
+    private(set) var desktopPressure: DesktopMemoryPressure = .normal
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var hiddenSince: ContinuousClock.Instant?
+    private var reclaimTask: Task<Void, Never>?
+    var desktopDecoderReleased: Bool { desktopParent != nil && isStreaming && currentDecoder == nil }
 
     func setDesktopVisibility(_ visibility: DesktopVisibility) {
         guard desktopParent != nil, desktopVisibility != visibility else { return }
@@ -188,12 +194,97 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     private func applyDesktopVisibility() {
+        if !desktopVisibility.suspended {
+            hiddenSince = nil
+            reclaimTask?.cancel()
+            reclaimTask = nil
+            if desktopDecoderReleased, let controller = mirrorWindowController {
+                controller.restoreDesktopFrames()
+                installDecoder(in: controller)
+            }
+        }
         mirrorWindowController?.setDesktopFrameRate(for: desktopVisibility)
         let needsKeyFrame = desktopVideoGate.setSuspended(desktopVisibility.suspended)
         desktopEncoder.update(desktopVisibility, needsKeyFrame: needsKeyFrame) { [weak self] message in
             guard let self, isCurrent, isStreaming else { return }
             connection?.sendControlMessage(message)
         }
+        if desktopVisibility.suspended { scheduleDesktopReclaim() }
+    }
+
+    private func watchDesktopMemory() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        pressureSource = source
+        source.setEventHandler { [weak self] in
+            guard let self, let source = self.pressureSource else { return }
+            self.applyDesktopPressure(DesktopMemoryPressure(source.data))
+        }
+        source.activate()
+    }
+
+    func applyDesktopPressure(_ pressure: DesktopMemoryPressure) {
+        guard desktopHost != nil, isCurrent else { return }
+        desktopPressure = pressure
+        for pane in desktopChildren where pane.isCurrent && pane.isStreaming {
+            if pressure == .critical || (pressure == .warning && !pane.desktopVisibility.suspended) {
+                pane.desktopSnapshot.purge()
+                pane.mirrorWindowController?.removeDesktopPreview()
+            }
+            if pane.desktopVisibility.suspended { pane.scheduleDesktopReclaim() }
+        }
+    }
+
+    private func scheduleDesktopReclaim() {
+        reclaimTask?.cancel()
+        reclaimTask = nil
+        guard let host = desktopParent, currentDecoder != nil,
+              let delay = host.desktopPressure.delay(for: desktopVisibility) else { return }
+        let since = hiddenSince ?? .now
+        hiddenSince = since
+        if host.desktopPressure == .critical {
+            releaseDesktopVideo()
+            return
+        }
+        reclaimTask = Task { [weak self] in
+            do { try await Task.sleep(until: since + delay, clock: .continuous) } catch { return }
+            guard !Task.isCancelled else { return }
+            _ = await self?.mirrorWindowController?.desktopThumbnail()
+            guard !Task.isCancelled else { return }
+            self?.releaseDesktopVideo()
+        }
+    }
+
+    private func releaseDesktopVideo() {
+        guard isCurrent, isStreaming, desktopVisibility.suspended, let decoder = currentDecoder else { return }
+        desktopVideoGate.detach()
+        currentDecoder = nil
+        decoder.invalidateAsync()
+        mirrorWindowController?.releaseDesktopFrames()
+        reclaimTask = nil
+    }
+
+    @discardableResult
+    private func installDecoder(in controller: MirrorWindowController) -> VTDecoder {
+        let decoder = VTDecoder()
+        let gate = desktopParent == nil ? nil : desktopVideoGate
+        decoder.onPixelBuffer = { [weak controller, weak decoder] buffer in
+            if let gate, let decoder {
+                gate.deliver(from: decoder) { controller?.renderFrame(buffer) }
+            } else if gate == nil {
+                controller?.renderFrame(buffer)
+            }
+        }
+        decoder.onFrameDecoded = { [weak self, weak decoder, telemetryAccumulator] latency in
+            let record = {
+                guard telemetryAccumulator.recordDecodedFrame(latencyMs: latency) else { return }
+                Task { @MainActor [weak self] in self?.receiveFirstFrame() }
+            }
+            if let gate, let decoder { gate.deliver(from: decoder, record) }
+            else if gate == nil { record() }
+        }
+        currentDecoder = decoder
+        gate?.install(decoder)
+        return decoder
     }
 
     private var lastMuMuInput: ContinuousClock.Instant?
@@ -841,6 +932,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             controller.bind(to: self)
             controller.setAlwaysOnTop(options.alwaysOnTop)
             controller.onClose = { [weak self] in self?.stop() }
+            watchDesktopMemory()
             statusMessage = "桌面已就绪"
             phase = .streaming
             if presentWindow { focus() }
@@ -910,7 +1002,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             // 2. 构建解码流水线与音频输出
             let targetVideoCodec: VideoCodec = (options.selectedCodec == "h265") ? .h265 : .h264
             let parser = AnnexBParser(codec: targetVideoCodec)
-            let decoder = VTDecoder()
+            let gate = desktopParent == nil ? nil : desktopVideoGate
             var localAudioPlayer: AudioPlayer?
             if options.isAudioEnabled {
                 let player = AudioPlayer()
@@ -926,10 +1018,10 @@ final class MirrorSession: ObservableObject, Identifiable {
                 controlEnabled: launchControl,
                 inputLease: displayLease
             )
-            if desktopParent != nil {
-                connection.admitVideoPacket = { [desktopVideoGate] bytes, config, keyFrame in
+            if let gate {
+                connection.admitVideoPacket = { bytes, config, keyFrame in
                     telemetryAccumulator.recordVideoBytes(bytes, config: config)
-                    return desktopVideoGate.accepts(config: config, keyFrame: keyFrame)
+                    return gate.accepts(config: config, keyFrame: keyFrame)
                 }
                 connection.onVideoData = { parser.parsePacket($0) }
             } else {
@@ -968,11 +1060,6 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
 
-            parser.onSampleBuffer = { [weak decoder] sample in
-                decoder?.decode(sampleBuffer: sample)
-            }
-
-            self.currentDecoder = decoder
             self.audioPlayer = localAudioPlayer
             self.connection = connection
 
@@ -1013,22 +1100,18 @@ final class MirrorSession: ObservableObject, Identifiable {
             }
 
             let desktop = isDesktop
-            decoder.onPixelBuffer = { [weak winController] pixelBuffer in
-                winController?.renderFrame(pixelBuffer)
-            }
-
-            decoder.onFrameDecoded = { [weak self] latencyMs in
-                guard telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs) else { return }
-                Task { @MainActor [weak self] in
-                    self?.receiveFirstFrame()
-                }
+            let decoder = installDecoder(in: winController)
+            if let gate {
+                parser.onSampleBuffer = { gate.decode($0) }
+            } else {
+                parser.onSampleBuffer = { [weak decoder] in decoder?.decode(sampleBuffer: $0) }
             }
 
             parser.onFormatDescription = { [weak winController, weak decoder] formatDesc in
                 let dim = CMVideoFormatDescriptionGetDimensions(formatDesc)
                 print("📐 [Session] 提取到视频格式描述: \(dim.width)x\(dim.height)")
                 telemetryAccumulator.recordResolution(width: Int(dim.width), height: Int(dim.height))
-                decoder?.updateFormatDescription(formatDesc)
+                if gate == nil { decoder?.updateFormatDescription(formatDesc) }
                 guard !desktop else { return }
                 DispatchQueue.main.async {
                     winController?.updateResolution(width: Int(dim.width), height: Int(dim.height))
@@ -1382,7 +1465,15 @@ final class MirrorSession: ObservableObject, Identifiable {
         phase = .stopping
         let panes = desktopChildren
         for pane in panes { pane.stop() }
-        if desktopParent != nil { desktopEncoder.cancel() }
+        pressureSource?.cancel()
+        pressureSource = nil
+        if desktopParent != nil {
+            reclaimTask?.cancel()
+            reclaimTask = nil
+            desktopSnapshot.purge()
+            desktopEncoder.cancel()
+            desktopVideoGate.detach()
+        }
         desktopParent?.canvas?.detach(self)
         hasControlChannel = false
         let launch = launchTask

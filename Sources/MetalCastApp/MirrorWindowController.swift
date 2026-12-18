@@ -12,6 +12,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     nonisolated private let desktop: DesktopConfiguration?
     // Accessed under rendererLock on the decode callback.
     nonisolated(unsafe) private var lastDecodedSize = CGSize.zero
+    nonisolated(unsafe) private var waitingForDesktopFrame = false
+    private var previewLayer: CALayer?
     private var resizeTask: Task<Void, Never>?
     private var lastResize: DisplaySize?
     private var desktopSheet: NSWindow?
@@ -887,6 +889,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     nonisolated public func renderFrame(_ pixelBuffer: CVPixelBuffer) {
         rendererLock.lock()
         let activeRenderer = _renderer
+        let removePreview = waitingForDesktopFrame
+        waitingForDesktopFrame = false
         // Android can align a resize request to the encoder's constraints.
         // Change touch mapping only once the first frame at the new size arrives.
         var changed: CGSize?
@@ -899,6 +903,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
         rendererLock.unlock()
         activeRenderer?.enqueueFrame(pixelBuffer)
+        if removePreview {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.renderer?.latestFrame() != nil else { return }
+                self.removeDesktopPreview()
+            }
+        }
         if let changed {
             DispatchQueue.main.async { [weak self] in
                 self?.updateResolution(width: Int(changed.width), height: Int(changed.height))
@@ -997,6 +1007,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        removeDesktopPreview()
         resizeTask?.cancel()
         if let desktopSheet { window?.endSheet(desktopSheet) }
         desktopPanel?.removeFromSuperview()
@@ -1257,18 +1268,47 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         mtkView.inputController.sendPower()
     }
 
-    /// A one-shot preview of our own decoded frame. Never read the Mac screen or write to disk.
     func desktopThumbnail() async -> CGImage? {
-        guard mirror?.desktopParent != nil, let buffer = renderer?.latestFrame() else { return nil }
-        let context = Self.sharedCIContext
-        let image = CIImage(cvPixelBuffer: buffer)
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let scale = min(1, 480 / max(image.extent.width, image.extent.height))
-                let preview = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                continuation.resume(returning: context.createCGImage(preview, from: preview.extent))
-            }
-        }
+        guard let mirror, let host = mirror.desktopParent, !isTornDown, host.desktopPressure != .critical else { return nil }
+        let cache = mirror.desktopSnapshot
+        guard let source = renderer?.previewSource() else { return cache.image }
+        return await cache.preview(of: source.buffer, frame: source.id)
+    }
+
+    var hasDesktopFrame: Bool { renderer?.latestFrame() != nil }
+
+    func releaseDesktopFrames() {
+        guard !isTornDown, mirror?.desktopParent != nil else { return }
+        removeDesktopPreview()
+        renderer?.clear()
+        // Keep the view (and therefore responder/gesture state), not its
+        // full-size backing textures. Android layout follows the view bounds.
+        mtkView.autoResizeDrawable = false
+        mtkView.drawableSize = CGSize(width: 1, height: 1)
+        mtkView.releaseDrawables()
+    }
+
+    func restoreDesktopFrames() {
+        guard let mirror, mirror.desktopParent != nil, !isTornDown else { return }
+        mtkView.autoResizeDrawable = true
+        let size = mtkView.convertToBacking(mtkView.bounds).size
+        if size.width > 0 && size.height > 0 { mtkView.drawableSize = size }
+        guard let image = mirror.desktopSnapshot.image else { return }
+        let layer = CALayer()
+        layer.contents = image
+        layer.contentsGravity = .resizeAspect
+        layer.backgroundColor = NSColor.black.cgColor
+        layer.frame = mtkView.bounds
+        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        mtkView.layer?.addSublayer(layer)
+        previewLayer = layer
+        rendererLock.withLock { waitingForDesktopFrame = true }
+    }
+
+    func removeDesktopPreview() {
+        rendererLock.withLock { waitingForDesktopFrame = false }
+        previewLayer?.removeFromSuperlayer()
+        previewLayer = nil
     }
 
     public func toolbarDidClickScreenshot() {

@@ -176,7 +176,7 @@ struct DesktopOverlay: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(maximum: 450), spacing: 18), count: count), spacing: 18) {
                         ForEach(panes) { pane in
                             if let app = pane.projection?.app {
-                                DesktopWindowPreview(workspace: workspace, pane: pane, app: app, height: height)
+                                DesktopWindowPreview(workspace: workspace, pane: pane, app: app, height: height, snapshot: pane.desktopSnapshot)
                             }
                         }
                     }
@@ -193,7 +193,7 @@ private struct DesktopWindowPreview: View {
     @ObservedObject var pane: MirrorSession
     let app: AndroidApp
     let height: CGFloat
-    @State private var image: CGImage?
+    @ObservedObject var snapshot: DesktopSnapshot
     @State private var hovered = false
 
     var body: some View {
@@ -201,7 +201,7 @@ private struct DesktopWindowPreview: View {
             VStack(spacing: 8) {
                 ZStack {
                     Color.black.opacity(0.45)
-                    if let image { Image(decorative: image, scale: 1).resizable().scaledToFit() }
+                    if let image = snapshot.image { Image(decorative: image, scale: 1).resizable().scaledToFit() }
                     else { Image(systemName: "macwindow").font(.largeTitle) }
                 }
                 .frame(height: height).clipShape(RoundedRectangle(cornerRadius: 10))
@@ -218,7 +218,7 @@ private struct DesktopWindowPreview: View {
         .buttonStyle(.plain).onHover { hovered = $0 }
         .contextMenu { DesktopAppMenu(workspace: workspace, app: app) }
         .task(id: pane.isStreaming) {
-            if pane.isStreaming { image = await pane.mirrorWindowController?.desktopThumbnail() }
+            if pane.isStreaming { _ = await pane.mirrorWindowController?.desktopThumbnail() }
         }
     }
 }

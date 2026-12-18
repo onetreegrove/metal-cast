@@ -39,6 +39,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     // Atomic latest frame slot for zero-latency drop-frame rendering
     private let lock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
+    private var frameID: UInt64 = 0
     public enum FrameRate: Sendable { case unlimited, background, suspended }
     private var pacer = MetalFramePacer()
     private var drawFrameCount = 0
@@ -171,6 +172,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func enqueueFrame(_ pixelBuffer: CVPixelBuffer) {
         lock.lock()
         latestPixelBuffer = pixelBuffer
+        frameID &+= 1
         scheduleDrawLocked()
         lock.unlock()
     }
@@ -204,7 +206,11 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         return latestPixelBuffer
     }
 
-    /// Releases any retained frame and flushes texture cache on teardown.
+    public func previewSource() -> (buffer: CVPixelBuffer, id: UInt64)? {
+        lock.withLock { latestPixelBuffer.map { ($0, frameID) } }
+    }
+
+    /// Releases the frame and flushes textures during suspension or teardown.
     public func clear() {
         lock.lock()
         latestPixelBuffer = nil
