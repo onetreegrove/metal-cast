@@ -3,6 +3,55 @@ import MetalKit
 import MetalCastCore
 import MetalCastMedia
 
+/// Only motion is replaceable. A button boundary always runs immediately,
+/// flushing the final drag point or discarding a stale hover.
+@MainActor
+final class DesktopMotion {
+    enum Kind { case hover, drag, secondaryDrag }
+
+    private var kind: Kind?
+    private var next = ContinuousClock.now
+    private var latest: (() -> Void)?
+    private var pending: Task<Void, Never>?
+
+    func submit(_ movement: Kind, now: ContinuousClock.Instant = .now, send: @escaping () -> Void) {
+        if kind != movement {
+            finish()
+            next = now
+        }
+        kind = movement
+        latest = send
+        if now >= next {
+            pending?.cancel()
+            deliver(now)
+        } else if pending == nil {
+            let deadline = next
+            pending = Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.deliver(.now)
+            }
+        }
+    }
+
+    private func deliver(_ now: ContinuousClock.Instant) {
+        pending = nil
+        next = now + .nanoseconds(1_000_000_000 / (kind == .hover ? 60 : 120))
+        let send = latest
+        latest = nil
+        send?()
+    }
+
+    func finish() {
+        pending?.cancel()
+        pending = nil
+        let drag = kind == .hover ? nil : latest
+        kind = nil
+        latest = nil
+        drag?()
+    }
+}
+
 public final class MirrorMTKView: MTKView, NSTextInputClient {
     public let inputController = InputController()
     public let gameInputController = GameInputController()
@@ -11,7 +60,9 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     weak var mirror: MirrorSession?
 
     func endManualInput() {
+        desktopMotion.finish()
         inputController.releaseManualTouch()
+        pressIndicator?.removeAllAnimations()
         markedTextStorage = ""
         inputContext?.discardMarkedText()
     }
@@ -19,6 +70,13 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     public var rightClickAction: MirrorRightClickAction = .back
     private var markedTextStorage: String = ""
     private var trackingArea: NSTrackingArea?
+    private var pressIndicator: CALayer?
+    private let desktopMotion = DesktopMotion()
+
+    private func expectResponse() {
+        guard let mirror, mirror.isDesktop else { return }
+        mirror.mirrorWindowController?.expectInputResponse()
+    }
 
     public override var isFlipped: Bool { true }
     public override var acceptsFirstResponder: Bool { true }
@@ -123,16 +181,65 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     // MARK: - Mouse Events
 
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        guard let mirror, mirror.isDesktop else { return super.acceptsFirstMouse(for: event) }
+        return !isReadOnly && mirror.canControl && !mirror.isPaneMinimized && window?.attachedSheet == nil
+    }
+
+    // A short, local acknowledgement of the press. This is a layer, not an
+    // event target or an extra video frame. Repeated clicks reuse one layer.
+    private func acknowledgePress(at point: CGPoint) {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let ring = pressIndicator ?? CALayer()
+        if pressIndicator == nil {
+            ring.bounds = CGRect(x: 0, y: 0, width: 20, height: 20)
+            ring.cornerRadius = 10
+            ring.borderWidth = 1.5
+            ring.borderColor = NSColor.white.withAlphaComponent(0.9).cgColor
+            ring.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.35).cgColor
+            ring.shadowOpacity = 0.35
+            ring.shadowOffset = .zero
+            ring.shadowRadius = 2
+            ring.opacity = 0
+            layer.addSublayer(ring)
+            pressIndicator = ring
+        }
+        ring.position = convertToLayer(point)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.duration = 0.18
+        ring.add(fade, forKey: "press")
+        CATransaction.commit()
+    }
+
     public override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         guard !isReadOnly else { return }
         if gameInputController.handleMouseDown(button: 0) {
             return
         }
         let location = convert(event.locationInWindow, from: nil)
-        mirror?.activateDesktopPane()
-        mirror?.recordMuMuInput()
-        inputController.handleMouseDown(at: location, in: bounds.size)
+        if let mirror, mirror.isDesktop {
+            desktopMotion.finish()
+            // Each virtual screen owns a distinct input socket. Submit the
+            // press before raising the pane can reconfigure its encoder.
+            guard mirror.canControl, !mirror.isPaneMinimized else {
+                mirror.activateDesktopPane()
+                return
+            }
+            let sent = inputController.handleMouseDown(at: location, in: bounds.size)
+            mirror.activateDesktopPane()
+            if sent {
+                expectResponse()
+                acknowledgePress(at: location)
+            }
+        } else {
+            mirror?.recordMuMuInput()
+            inputController.handleMouseDown(at: location, in: bounds.size)
+        }
     }
 
     public override func mouseUp(with event: NSEvent) {
@@ -141,18 +248,25 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return
         }
         let location = convert(event.locationInWindow, from: nil)
+        desktopMotion.finish()
         inputController.handleMouseUp(at: location, in: bounds.size)
+        expectResponse()
     }
 
     public override func rightMouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         guard !isReadOnly else { return }
         if gameInputController.handleMouseDown(button: 1) {
             return
         }
-        if mirror?.isDesktop == true {
-            mirror?.activateDesktopPane()
+        if let mirror, mirror.isDesktop {
+            guard mirror.canControl, !mirror.isPaneMinimized else {
+                mirror.activateDesktopPane()
+                return
+            }
+            desktopMotion.finish()
             inputController.desktopMouse(.secondaryDown, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            mirror.activateDesktopPane()
             return
         }
         switch rightClickAction {
@@ -168,7 +282,9 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     public override func rightMouseUp(with event: NSEvent) {
         guard !isReadOnly else { return }
         if mirror?.isDesktop == true {
+            desktopMotion.finish()
             inputController.desktopMouse(.secondaryUp, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            expectResponse()
             return
         }
         if gameInputController.handleMouseUp(button: 1) {
@@ -197,7 +313,12 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             // Multiple tracking areas can overlap. Only forward moves to the visible pane.
             guard let window, window.isKeyWindow, event.window === window, let content = window.contentView,
                   content.hitTest(content.convert(event.locationInWindow, from: nil)) === self else { return }
-            inputController.desktopMouse(.hover, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            let point = convert(event.locationInWindow, from: nil)
+            desktopMotion.submit(.hover) { [weak self] in
+                guard let self, !isReadOnly, self.window?.isKeyWindow == true,
+                      mirror?.desktopVisibility.suspended == false else { return }
+                inputController.desktopMouse(.hover, at: point, in: bounds.size)
+            }
             return
         }
         if gameInputController.handleMouseMove(deltaX: event.deltaX, deltaY: event.deltaY) {
@@ -212,13 +333,26 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return
         }
         let location = convert(event.locationInWindow, from: nil)
-        inputController.handleMouseDragged(to: location, in: bounds.size)
+        if mirror?.isDesktop == true {
+            desktopMotion.submit(.drag) { [weak self] in
+                guard let self, !isReadOnly else { return }
+                inputController.handleMouseDragged(to: location, in: bounds.size)
+                expectResponse()
+            }
+        } else {
+            inputController.handleMouseDragged(to: location, in: bounds.size)
+        }
     }
 
     public override func rightMouseDragged(with event: NSEvent) {
         guard !isReadOnly else { return }
         if mirror?.isDesktop == true {
-            inputController.desktopMouse(.secondaryDrag, at: convert(event.locationInWindow, from: nil), in: bounds.size)
+            let point = convert(event.locationInWindow, from: nil)
+            desktopMotion.submit(.secondaryDrag) { [weak self] in
+                guard let self, !isReadOnly else { return }
+                inputController.desktopMouse(.secondaryDrag, at: point, in: bounds.size)
+                expectResponse()
+            }
             return
         }
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
@@ -240,6 +374,10 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     public override func scrollWheel(with event: NSEvent) {
         guard !isReadOnly else { return }
         mirror?.recordDesktopInteraction()
+        if mirror?.isDesktop == true {
+            desktopMotion.finish()
+            expectResponse()
+        }
         if gameInputController.isGameModeActive && !gameInputController.isCursorTemporarilyReleased {
             return
         }
@@ -272,6 +410,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return
         }
 
+        expectResponse()
         // 3. If IME is composing, let Cocoa IME handle all keys (including Space, Enter, Backspace)
         if hasMarkedText() {
             interpretKeyEvents([event])

@@ -112,14 +112,11 @@ public final class InputController: ScriptSink, @unchecked Sendable {
     private var lastTouch: ControlMessage.Point?
 
     private var secondaryPoint: ControlMessage.Point?
-    private var lastHover: TimeInterval = 0
 
     func desktopMouse(_ action: ControlMessage.MouseAction, at point: CGPoint, in viewSize: CGSize) {
         guard projection?.desktop != nil, lastTouch == nil else { return }
         if action == .hover {
-            let now = ProcessInfo.processInfo.systemUptime
-            guard secondaryPoint == nil, now - lastHover >= 1.0 / 90 else { return }
-            lastHover = now
+            guard secondaryPoint == nil else { return }
         } else if (action == .secondaryDown) != (secondaryPoint == nil) { return }
         guard let position = mapPoint(point, in: viewSize, clamped: secondaryPoint != nil) ?? secondaryPoint else { return }
         if action != .hover { secondaryPoint = action == .secondaryUp ? nil : position }
@@ -143,11 +140,13 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         return ControlMessage.Size(width: safeW, height: safeH)
     }
 
-    public func handleMouseDown(at point: CGPoint, in viewSize: CGSize) {
-        guard secondaryPoint == nil else { return }
-        guard let androidPoint = mapPoint(point, in: viewSize, clamped: false) else { return }
+    @discardableResult
+    public func handleMouseDown(at point: CGPoint, in viewSize: CGSize) -> Bool {
+        guard secondaryPoint == nil, let androidPoint = mapPoint(point, in: viewSize) else { return false }
+        let down = ControlMessage.injectTouch(action: .down, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize)
+        guard case .sent = send([down], source: .user, before: .infinity) else { return false }
         lastTouch = androidPoint
-        send(.injectTouch(action: .down, pointerId: genericFingerId, position: androidPoint, resolution: resolutionSize), source: .user)
+        return true
     }
 
     public func handleMouseDragged(to point: CGPoint, in viewSize: CGSize) {

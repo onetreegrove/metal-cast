@@ -36,6 +36,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     var rendererReady: Bool { renderer != nil }
     var lastPresentation: ContinuousClock.Instant? { renderer?.lastPresentation }
 
+    func expectInputResponse() {
+        renderer?.expectInputResponse()
+    }
+
     func setDesktopFrameRate(for visibility: DesktopVisibility) {
         switch visibility {
         case .foreground: renderer?.setFrameRate(.unlimited)
@@ -1277,6 +1281,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     var hasDesktopFrame: Bool { renderer?.latestFrame() != nil }
+
+    #if DEBUG
+    var latestTestFrame: CVPixelBuffer? { renderer?.latestFrame() }
+    #endif
 
     func releaseDesktopFrames() {
         guard !isTornDown, mirror?.desktopParent != nil else { return }

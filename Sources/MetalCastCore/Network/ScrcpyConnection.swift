@@ -47,6 +47,11 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.macscrcpy.connection", qos: .userInteractive)
 
+    // Parse and submit desktop video on its own serial queue. A slow keyframe
+    // must not block control writes or RTT replies. Keep one receive in flight.
+    private let videoQueue: DispatchQueue
+    private var videoStopped = false
+
     public var onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)?
     /// Called on the receive queue before copying a complete media or codec config packet.
     public var admitVideoPacket: (@Sendable (_ bytes: Int, _ config: Bool, _ keyFrame: Bool) -> Bool)?
@@ -71,7 +76,8 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private var hasDisconnected = false
 
     public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true,
-                inputLease: DisplayInputLease? = nil) {
+                inputLease: DisplayInputLease? = nil, independentVideo: Bool = false) {
+        videoQueue = independentVideo ? DispatchQueue(label: "com.macscrcpy.desktop.video", qos: .userInteractive) : queue
         self.inputLease = inputLease
         self.port = port
         self.audioEnabled = audioEnabled
@@ -197,7 +203,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                     }
                 }
             }
-            connection.start(queue: self.queue)
+            connection.start(queue: index == 1 ? self.videoQueue : self.queue)
 
             if index == 1 {
                 self.videoConnection = connection
@@ -214,7 +220,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     private func readVideoStream(_ connection: NWConnection) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
-            guard let self = self else { return }
+            guard let self, !self.videoStopped else { return }
 
             if let data = content, !data.isEmpty {
                 self.videoBuffer.append(data)
@@ -223,7 +229,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
             if isComplete || error != nil {
                 print("[Video Socket #1] 连接关闭或出错: \(String(describing: error))")
-                self.handleDisconnect()
+                self.queue.async { [weak self] in self?.handleDisconnect() }
             } else {
                 self.readVideoStream(connection)
             }
@@ -468,21 +474,24 @@ public final class ScrcpyConnection: @unchecked Sendable {
             controlConnection = nil
             incomingConnections.forEach { $0.cancel() }
             incomingConnections.removeAll()
-            videoBuffer.removeAll()
-            videoReadOffset = 0
+            videoQueue.async { [self] in
+                videoStopped = true
+                videoBuffer.removeAll()
+                videoReadOffset = 0
+                isHeaderReceived = false
+                admitVideoPacket = nil
+                onVideoData = nil
+                onDeviceName = nil
+            }
             audioBuffer.removeAll()
             audioReadOffset = 0
             controlBuffer.removeAll()
-            isHeaderReceived = false
             isAudioHeaderReceived = false
             isAudioDisabledByDevice = false
             hasDisconnected = true
             onControlReady = nil
             onAudioUnavailable = nil
-            admitVideoPacket = nil
-            onVideoData = nil
             onAudioData = nil
-            onDeviceName = nil
             onDisconnected = nil
             onDeviceMessage = nil
         }

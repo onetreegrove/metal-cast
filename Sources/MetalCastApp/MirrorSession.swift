@@ -1144,7 +1144,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 port: 0,
                 audioEnabled: options.isAudioEnabled,
                 controlEnabled: launchControl,
-                inputLease: displayLease
+                inputLease: displayLease,
+                independentVideo: isDesktop
             )
             if let gate {
                 connection.admitVideoPacket = { bytes, config, keyFrame in

@@ -1,0 +1,152 @@
+import AppKit
+import CoreVideo
+import MetalCastCore
+import Testing
+@testable import MetalCastApp
+
+#if DEBUG
+extension AppProjectionSmokeTests {
+    // The only click target is the offline fixture. Measure its actual black/white
+    // transition rather than the next arbitrary frame or a network ping.
+    @Test("Desktop click to corresponding decoded frame",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_TOUCH_TRANSPORT"] != nil))
+    func liveDesktopClicks() async throws {
+        _ = NSApplication.shared
+        let env = ProcessInfo.processInfo.environment
+        let transport = try #require(env["METALCAST_TOUCH_TRANSPORT"])
+        try #require(env["METALCAST_MOCK_RENDERER"] == nil)
+        let suite = "MetalCast.Click.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        manager.useLegacyScrcpy = legacy
+        await manager.refreshDevices(includeWirelessScan: false)
+        let device = try #require(manager.devices.first { $0.transportId == transport && $0.state == .device })
+        let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
+        let probe = try #require(apps.first { $0.packageName == "com.justonetree.metalcast.touchprobe" })
+        let clock = try #require(apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem })
+        let packages: Set = [probe.packageName, clock.packageName]
+        let before = try await displays(device)
+        try #require(before.main != nil && before.used.isDisjoint(with: packages))
+
+        func wait(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(25)
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(30)) }
+            try #require(condition(), "Timed out during click setup \(manager.failures)")
+        }
+
+        do {
+            try #require(manager.startDesktop(on: device, configuration: .init(longEdge: 1600, mode: .windows)))
+            let root = try #require(manager.desktop(for: device))
+            try await wait { root.canControl }
+            let canvas = try #require(root.canvas)
+            root.mirrorWindowController?.window?.setContentSize(.init(width: 1100, height: 692))
+            try #require(root.openDesktopApp(probe))
+            try await wait { root.activePane?.canControl == true }
+            let front = try #require(root.activePane)
+            try #require(root.openDesktopApp(clock))
+            try await wait { root.activePane?.projection?.app.id == clock.id && root.activePane?.canControl == true }
+            let other = try #require(root.activePane)
+            canvas.tile()
+            canvas.activate(front)
+            let view = try #require(canvas.pane(for: front)?.video)
+            let window = try #require(view.window)
+            let controller = try #require(front.mirrorWindowController)
+            func white() -> Bool? {
+                guard let frame = controller.latestTestFrame, CVPixelBufferGetPlaneCount(frame) == 2,
+                      CVPixelBufferLockBaseAddress(frame, .readOnly) == kCVReturnSuccess else { return nil }
+                defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+                guard let pixels = CVPixelBufferGetBaseAddressOfPlane(frame, 0) else { return nil }
+                let row = CVPixelBufferGetHeightOfPlane(frame, 0) / 2
+                let center = row * CVPixelBufferGetBytesPerRowOfPlane(frame, 0) + CVPixelBufferGetWidthOfPlane(frame, 0) / 2
+                return pixels.load(fromByteOffset: center, as: UInt8.self) > 128
+            }
+            try await wait { front.foregroundApp?.id == probe.id && white() != nil && other.desktopEncoder.requested == .background }
+            let id = try #require(front.displayID)
+            try await verifyDisplays([front, other], transport: transport)
+            let initial = try await displays(device)
+            try #require(id > 0 && initial.displayIDs[probe.packageName] == id && initial.main == before.main)
+            try await Task.sleep(for: .seconds(1))
+            func event(_ type: NSEvent.EventType, _ number: Int) throws -> NSEvent {
+                let point = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+                return try #require(NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: number, clickCount: 1, pressure: 1))
+            }
+            for switching in [false, true] {
+                var responses = [Int]()
+                var downCost = [Double]()
+                for i in 0..<16 {
+                    if switching {
+                        canvas.activate(other)
+                        try await Task.sleep(for: .milliseconds(850))
+                        try #require(front.desktopEncoder.requested == .background)
+                    }
+                    try #require(front.canControl && front.displayID == id && front.foregroundApp?.id == probe.id)
+                    let point = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+                    for offset in (0..<6).reversed() {
+                        view.inputController.desktopMouse(.hover, at: .init(x: point.x + CGFloat(offset), y: point.y), in: view.bounds.size)
+                        try await Task.sleep(for: .milliseconds(12))
+                    }
+                    let old = try #require(white() as Bool?)
+                    let down = try event(.leftMouseDown, i)
+                    #expect(view.acceptsFirstMouse(for: down))
+                    let begin = ProcessInfo.processInfo.systemUptime
+                    view.mouseDown(with: down)
+                    downCost.append((ProcessInfo.processInfo.systemUptime - begin) * 1000)
+                    try await Task.sleep(for: .milliseconds(45))
+                    view.mouseUp(with: try event(.leftMouseUp, i))
+                    try #require(root.activePane === front)
+                    while white() != !old && ProcessInfo.processInfo.systemUptime - begin < 1.5 {
+                        try await Task.sleep(for: .milliseconds(3))
+                    }
+                    if white() == !old {
+                        responses.append(Int((ProcessInfo.processInfo.systemUptime - begin) * 1000))
+                    }
+                    try await Task.sleep(for: .milliseconds(160))
+                }
+                let sorted = responses.sorted()
+                print("[Clicks] switched=\(switching) success=\(sorted.count)/16 down_us=\(downCost.map { Int($0 * 1000) }.sorted()) response_ms=\(sorted)")
+                #expect(sorted.count == 16)
+            }
+            // Send the next press before the previous response is necessarily
+            // visible. Check every decoded transition, not just the final color.
+            var color = try #require(white() as Bool?)
+            var transitions = 0
+            var nextPress = ContinuousClock.now
+            var release: ContinuousClock.Instant?
+            var sent = 0
+            let deadline = nextPress + .seconds(5)
+            while ContinuousClock.now < deadline {
+                let now = ContinuousClock.now
+                if let due = release, now >= due {
+                    view.mouseUp(with: try event(.leftMouseUp, sent))
+                    release = nil
+                } else if sent < 12, release == nil, now >= nextPress {
+                    try #require(front.canControl && front.displayID == id && front.foregroundApp?.id == probe.id)
+                    sent += 1
+                    view.mouseDown(with: try event(.leftMouseDown, sent))
+                    release = now + .milliseconds(45)
+                    nextPress = now + .milliseconds(150)
+                }
+                if let value = white(), value != color {
+                    transitions += 1
+                    color = value
+                }
+                if sent == 12 && release == nil && transitions == 12 { break }
+                try await Task.sleep(for: .milliseconds(3))
+            }
+            print("[Clicks] burst sent=\(sent) transitions=\(transitions)")
+            #expect(sent == 12 && transitions == 12 && release == nil)
+            root.requestUserStop()
+            await root.cleanupTask?.value
+            try await Task.sleep(for: .seconds(2))
+            let after = try await displays(device)
+            #expect(after.main == before.main && after.used.isDisjoint(with: packages))
+        } catch {
+            await manager.stopAllAndAwaitCleanup(timeout: 20)
+            throw error
+        }
+    }
+}
+#endif

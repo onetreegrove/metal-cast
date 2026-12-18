@@ -36,7 +36,7 @@ struct AppProjectionSmokeTests {
         let id = try #require(device.transportId)
         let output = try await ADBProcessRunner.shared.run(
             args: ["-t", id, "shell",
-                   "dumpsys activity activities | grep -E '^Display #|topResumedActivity=|ActivityRecord.*(com.android.settings|com.android.deskclock|com.android.calendar|com.coloros.calculator|com.coloros.alarmclock)/'"],
+                   "dumpsys activity activities | grep -E '^Display #|topResumedActivity=|ActivityRecord.*(com.android.settings|com.android.deskclock|com.android.calendar|com.coloros.calculator|com.coloros.alarmclock|com.justonetree.metalcast.touchprobe)/'"],
             timeout: 12)
         try #require(output.exitCode == 0)
         var state = Displays()
@@ -46,7 +46,7 @@ struct AppProjectionSmokeTests {
                 current = Int(line.dropFirst("Display #".count).prefix(while: \.isNumber))
             }
             for package in ["com.android.settings", "com.android.deskclock", "com.android.calendar",
-                            "com.coloros.calculator", "com.coloros.alarmclock"] where line.contains(package + "/") {
+                            "com.coloros.calculator", "com.coloros.alarmclock", "com.justonetree.metalcast.touchprobe"] where line.contains(package + "/") {
                 state.used.insert(package)
                 if line.contains("topResumedActivity=") { state.displayIDs[package] = current }
             }

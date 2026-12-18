@@ -107,6 +107,46 @@ struct RegressionTests {
         #expect(try await sockets[4].readExact(back.serialize().count, timeout: 2) == back.serialize())
     }
 
+    @Test("A stalled desktop decoder cannot hold a down/up pair behind a video frame")
+    func desktopControlWhileVideoBlocked() async throws {
+        let stream = ScrcpyConnection(port: 0, audioEnabled: false, independentVideo: true)
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        stream.onVideoData = { _ in
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 4)
+        }
+        defer { resume.signal(); stream.stop() }
+        let port = try await stream.startListening()
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: port)
+        let video = ADBSocketConnection(endpoint: endpoint)
+        let control = ADBSocketConnection(endpoint: endpoint)
+        defer { video.close(); control.close() }
+        try await video.connect(timeout: 2)
+        try await control.connect(timeout: 2)
+        for _ in 0..<100 where !stream.playbackControl.ready {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(stream.playbackControl.ready)
+        // Initial device header, frame flags, big-endian length and one byte.
+        try await video.writeAll(Data(repeating: 0, count: 91) + Data([1, 42]))
+        let blocked = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: entered.wait(timeout: .now() + 2) == .success)
+            }
+        }
+        try #require(blocked)
+        var expected = Data()
+        for action in [ControlMessage.TouchAction.down, .up] {
+            let message = ControlMessage.injectTouch(action: action, pointerId: UInt64.max - 1,
+                position: .init(x: 24, y: 35), resolution: .init(width: 320, height: 480))
+            expected.append(message.serialize())
+            stream.sendControlMessage(message)
+        }
+        let received = try await control.readExact(expected.count, timeout: 1)
+        #expect(received == expected)
+    }
+
     @Test("Local listener keeps video and control working when the device refuses audio")
     func audioFallback() async throws {
         let port = UInt16.random(in: 32000...48000)

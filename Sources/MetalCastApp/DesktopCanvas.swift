@@ -293,12 +293,19 @@ final class DesktopCanvas: NSView {
             return
         }
         nextActivation = nil
+        restoreOrder.removeAll { $0 == session.id }
+        // A click in the front window does not change stacking or occlusion.
+        // In particular, don't restyle every pane (including its tracking areas).
+        if !pane.isHidden, subviews.last === pane, root.activePane === session {
+            select(pane)
+            root.recordDesktopInteraction()
+            return
+        }
         if pane.isHidden {
             pane.isHidden = false
             layout(pane)
             pane.video.needsDisplay = true
         }
-        restoreOrder.removeAll { $0 == session.id }
         if subviews.last !== pane { addSubview(pane, positioned: .above, relativeTo: nil) }
         select(pane)
         refreshTitles()
@@ -309,7 +316,7 @@ final class DesktopCanvas: NSView {
         guard let root, let session = pane.session else { return }
         if root.activePane !== session { root.activePane?.mirrorWindowController?.mtkView.endManualInput() }
         if root.selectedPaneID != session.id { root.selectedPaneID = session.id }
-        if canFocusVideo { window?.makeFirstResponder(pane.video) }
+        if let window, window.firstResponder !== pane.video, canFocusVideo { window.makeFirstResponder(pane.video) }
     }
 
     // Geometry changes arrive in bursts (tiling, live resize and dragging).

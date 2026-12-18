@@ -18,6 +18,10 @@ if [[ "${1:-}" == "--fixture" ]]; then
     src=AndroidHelper/fixture
     dest=.build/CloneProbe.apk
     keys=.build/clone-probe-signing
+elif [[ "${1:-}" == "--touch-fixture" ]]; then
+    src=AndroidHelper/touch-fixture
+    dest=.build/TouchProbe.apk
+    keys=.build/touch-probe-signing
 fi
 umask 077
 mkdir -p "$keys" .build

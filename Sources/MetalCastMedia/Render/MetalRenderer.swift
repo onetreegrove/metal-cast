@@ -7,11 +7,26 @@ import CoreVideo
 /// delayed. A final, isolated frame must still be drawn after the delay.
 struct MetalFramePacer {
     var mode: MetalRenderer.FrameRate = .unlimited {
-        didSet { pending = nil }
+        didSet {
+            pending = nil
+            if mode != .unlimited { interactive = nil }
+        }
     }
     private(set) var pending: UInt64?
     private var sequence: UInt64 = 0
     private var nextDraw: UInt64 = 0
+    private var interactive: (after: UInt64, until: UInt64)?
+
+    mutating func expectResponse(after frame: UInt64, now: UInt64) {
+        guard mode == .unlimited else { return }
+        interactive = (frame, now + 350_000_000)
+    }
+
+    mutating func takeImmediateDraw(frame: UInt64, now: UInt64) -> Bool {
+        guard let request = interactive, request.after != frame else { return false }
+        interactive = nil
+        return now <= request.until && mode == .unlimited
+    }
 
     mutating func request(now: UInt64) -> (ticket: UInt64, deadline: UInt64)? {
         guard mode != .suspended, pending == nil else { return nil }
@@ -185,12 +200,27 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
         }
     }
 
+    /// Arm a single fresh frame. Never draw synchronously from an input handler.
+    public func expectInputResponse() {
+        lock.withLock { pacer.expectResponse(after: frameID, now: DispatchTime.now().uptimeNanoseconds) }
+    }
+
     private func scheduleDrawLocked() {
         let now = DispatchTime.now().uptimeNanoseconds
         guard let request = pacer.request(now: now) else { return }
         let draw: @MainActor @Sendable () -> Void = { [weak self] in
-            guard let self, self.lock.withLock({ self.pacer.pending == request.ticket }) else { return }
-            self.metalView?.needsDisplay = true
+            guard let self, let view = self.metalView else { return }
+            let immediate = self.lock.withLock { () -> Bool? in
+                guard self.pacer.pending == request.ticket else { return nil }
+                return self.pacer.takeImmediateDraw(frame: self.frameID, now: DispatchTime.now().uptimeNanoseconds)
+            }
+            guard let immediate else { return }
+            if immediate, !view.inLiveResize, view.window?.occlusionState.contains(.visible) == true,
+               !view.isHiddenOrHasHiddenAncestor {
+                view.draw()
+            } else {
+                view.needsDisplay = true
+            }
         }
         if request.deadline > now {
             DispatchQueue.main.asyncAfter(deadline: .init(uptimeNanoseconds: request.deadline), execute: draw)

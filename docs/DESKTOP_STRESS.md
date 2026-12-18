@@ -85,3 +85,23 @@ python3 scripts/desktop-stress.py --transport ID --seconds 720 --version 4.1
 Mac 采满 21 个同负载趋势样本。Android 共 25 次有效采样，进程身份保持不变。没有持续增长告警，预热时关掉的窗口也未触发 90 秒滞留告警。RSS 受系统内存回收影响，首尾下降不能用来估算优化节省的内存。每次连续观察为 12 分钟，不能据此推断数小时运行、物理手机射频衰减或其他编码器的表现。
 
 **兼容模式**　另用 scrcpy 4.1 进行 100 秒无附加干扰的 Wi-Fi 双窗检查。RTT 的 P50 为 32 ms，P95 为 101 ms。预算最低到 75%，结束时两路确认目标都恢复满额。该短测只验证兼容性和原始链路观测，未覆盖完整的资源监测周期。所有测试结束后设备仅有原主屏，无残留 scrcpy 进程，原有 reverse 映射保持不变。
+
+## 远程桌面的点击回归
+
+`liveDesktopClicks` 使用两个独立虚拟屏。时钟只参与焦点切换。另一个虚拟屏运行仓库内的离线测试应用 TouchProbe，只有 Android 完成点击才会翻转黑白背景。Mac 只读取解码图像中心的亮度，不保存画面。网络回执、悬停和切窗产生的关键帧都不能单独判定点击成功。
+
+使用已授权且空闲的测试设备，确保主用户为 0，时钟未打开，设备上没有同名安装包。安装测试包需要 Android SDK、Build Tools 和 JDK。把以下 ID 替换为目标 transport_id。若第一条查询已有结果，请换用空闲测试机。
+
+```bash
+Resources/adb -t ID shell pm list packages -u com.justonetree.metalcast.touchprobe
+bash AndroidHelper/build.sh --touch-fixture
+Resources/adb -t ID install -t --user 0 .build/TouchProbe.apk
+METALCAST_TOUCH_TRANSPORT=ID swift test --filter liveDesktopClicks
+METALCAST_TEST_SCRCPY=4.1 METALCAST_TOUCH_TRANSPORT=ID swift test --filter liveDesktopClicks
+```
+
+测试结束后，仅在确认测试包由本次安装时运行 `Resources/adb -t ID uninstall com.justonetree.metalcast.touchprobe`。
+
+每次测试对当前应用连续点击 16 次，再点击处于后台的应用 16 次。每次点击按住 45 毫秒，输出按下事件处理时间（微秒）和从按下到对应画面解码完成的耗时（毫秒）。最后每隔 150 毫秒点击一次，共 12 次，不等上次画面返回，统计实际观察到的颜色翻转。测试窗口不在 Mac 桌面展示，结果不包含 Mac 显示器最终呈现时间。前后台切换、编码器调帧和 Wi-Fi 波动都会影响读数。
+
+另可用 `swift test --filter desktopControlWhileVideoBlocked` 单独检查视频处理阻塞时，按下和抬起是否仍能按顺序通过控制连接送达。此测试只使用本机回环连接。

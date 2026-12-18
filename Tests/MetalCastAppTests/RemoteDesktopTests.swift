@@ -90,6 +90,30 @@ struct RemoteDesktopTests {
         #expect(packets.last == Data([17]) && !encoder.supported)
     }
 
+    @Test("Desktop motion coalesces hover and drag bursts without crossing button boundaries")
+    func desktopMotionOrdering() async throws {
+        let motion = DesktopMotion()
+        var sent = [Int]()
+        let now = ContinuousClock.now + .seconds(1)
+        for i in 0..<40 { motion.submit(.hover, now: now) { sent.append(i) } }
+        #expect(sent == [0])
+        motion.finish()
+        sent.append(100) // down
+        for i in 101...130 { motion.submit(.drag, now: now) { sent.append(i) } }
+        motion.finish()
+        sent.append(200) // up
+        #expect(sent == [0, 100, 101, 130, 200])
+        motion.submit(.hover) { sent.append(300) }
+        motion.submit(.hover) { sent.append(301) }
+        // Other AppKit suites share the main actor. Wait for delivery, not a
+        // specific scheduling order between two sleeping tasks.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while sent.last != 301 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(sent == [0, 100, 101, 130, 200, 300, 301])
+    }
+
     @Test("Quick focus changes cancel downgrades and waking triggers exactly one refresh")
     func desktopEncoderPacing() async {
         let encoder = DesktopEncoder()

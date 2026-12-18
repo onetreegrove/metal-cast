@@ -5,6 +5,23 @@ import Testing
 
 @Suite("Media")
 struct MediaTests {
+    @Test("Interactive redraw requires a new foreground frame and expires after a slow response")
+    func interactivePacing() {
+        var pacer = MetalFramePacer()
+        func immediate(frame: UInt64, now: UInt64) -> Bool { pacer.takeImmediateDraw(frame: frame, now: now) }
+        pacer.expectResponse(after: 10, now: 0)
+        #expect(!immediate(frame: 10, now: 5))
+        #expect(immediate(frame: 11, now: 20_000_000))
+        #expect(!immediate(frame: 12, now: 21_000_000))
+        pacer.expectResponse(after: 12, now: 22_000_000)
+        #expect(!immediate(frame: 13, now: 400_000_000))
+        pacer.expectResponse(after: 13, now: 410_000_000)
+        pacer.mode = .background
+        pacer.expectResponse(after: 14, now: 420_000_000)
+        pacer.mode = .unlimited
+        #expect(!immediate(frame: 15, now: 430_000_000))
+    }
+
     @Test("Background redraws coalesce, deliver the trailing frame, and wake without waiting on stale work")
     func pacing() throws {
         var pacer = MetalFramePacer()
