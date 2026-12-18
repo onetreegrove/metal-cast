@@ -7,6 +7,23 @@ import Testing
 @MainActor
 @Suite("Live app mirroring")
 struct AppProjectionSmokeTests {
+    private var legacy: Bool { ProcessInfo.processInfo.environment["METALCAST_TEST_SCRCPY"] == "4.1" }
+
+    private func verifyDisplays(_ mirrors: [MirrorSession], transport: String) async throws {
+        let result = try await ADBProcessRunner.shared.run(
+            args: ["-t", transport, "shell", "dumpsys display | grep 'DisplayDeviceInfo{'"], timeout: 10)
+        try #require(result.exitCode == 0)
+        let names = result.stdout.split(separator: "\n").compactMap { $0.split(separator: "\"").dropFirst().first }
+        for mirror in mirrors {
+            let server = try #require(mirror.server)
+            try #require(server.version == (legacy ? .legacy : .current))
+            let name = "MetalCast-\(mirror.id.uuidString.prefix(13))"
+            #expect(names.contains(Substring(name)) == !legacy)
+        }
+        if legacy { #expect(names.filter { $0 == "scrcpy" }.count >= mirrors.count) }
+        print("[Desktop] verified scrcpy \(legacy ? "4.1" : "5.1") display names, count \(mirrors.count)")
+    }
+
     private struct Displays {
         var main: String?
         var settingsDisplay: Int?
@@ -250,6 +267,7 @@ extension AppProjectionSmokeTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let manager = SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        manager.useLegacyScrcpy = legacy
         await manager.refreshDevices(includeWirelessScan: false)
         let device = try #require(manager.devices.first { $0.transportId == id && $0.state == .device })
         let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
@@ -269,6 +287,7 @@ extension AppProjectionSmokeTests {
             }
             if !mirror.isCurrent { await mirror.cleanupTask?.value }
             try #require(mirror.canControl, "Desktop startup failed: \(manager.failures)")
+            try await verifyDisplays([mirror], transport: id)
             let display = try #require(mirror.displayID)
             let controller = try #require(mirror.mirrorWindowController)
             let window = try #require(controller.window)
@@ -351,6 +370,7 @@ extension AppProjectionSmokeTests {
             SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
         }
         var manager = newManager()
+        manager.useLegacyScrcpy = legacy
         await manager.refreshDevices(includeWirelessScan: false)
         let device = try #require(manager.devices.first { $0.transportId == id && $0.state == .device })
         let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
@@ -359,7 +379,7 @@ extension AppProjectionSmokeTests {
         let before = try await displays(device)
         let packages = Set([settings.packageName, clock.packageName])
         try #require(before.main != nil && before.used.isDisjoint(with: packages))
-        let helper = URL(fileURLWithPath: try #require(MirrorSession.resolveServerPath()))
+        let helper = try #require(manager.scrcpyServer).stock
             .deletingLastPathComponent().appendingPathComponent("desktop-icons.jar")
         let icons = try await manager.appService.desktopIcons([settings, clock], on: device, helper: helper.path)
         #expect(Set(icons.keys) == packages)
@@ -417,6 +437,8 @@ extension AppProjectionSmokeTests {
             let b = try #require(canvas.pane(for: child))
             try #require(a.video.window === window && b.video.window === window)
             try #require(primary.desktopEncoder.supported && child.desktopEncoder.supported)
+            try await verifyDisplays([primary, child], transport: id)
+            #expect(manager.videoEncoders[device.id] != nil)
             #expect(a.frame == beforeLaunch && primary.mirrorWindowController?.desktopResolution() == beforeResolution)
             #expect(root.activePane === child)
             // Tiling must be an explicit, one-shot operation even if used before opening another app.
@@ -700,8 +722,11 @@ extension AppProjectionSmokeTests {
             manager = newManager()
             await manager.refreshDevices(includeWirelessScan: false)
             try #require(manager.cachedCatalog(for: device) == nil)
+            let restoreStart = ContinuousClock.now
             let (nextRoot, nextCanvas, nextWorkspace) = try await resumeDesktop()
             try await waitUntil { nextRoot.desktopPanes.count == 2 && nextRoot.desktopPanes.allSatisfy { $0.canControl } }
+            print("[Desktop] cold restore of both panes \(restoreStart.duration(to: .now))")
+            try await verifyDisplays(nextRoot.desktopPanes, transport: id)
             let nextClock = try #require(nextWorkspace.pane(for: clock))
             let nextSettings = try #require(nextWorkspace.pane(for: settings))
             let zoomed = try #require(nextCanvas.pane(for: nextClock))

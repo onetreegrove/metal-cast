@@ -1,13 +1,13 @@
 #!/bin/bash
-# Build the optional, desktop-only scrcpy 4.1 server without Gradle.
+# Build the optional, desktop-only scrcpy 5.1 server without Gradle.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-src="${1:?Pass the path to a scrcpy Git checkout containing tag v4.1}"
-revision=2926c06c5dc3064ae6d8db706f1a98a37cfcf3f0
+src="${1:?Pass the path to a scrcpy Git checkout containing tag v5.1}"
+revision=3d624f8bab1295f3e8afc104296024128f62189a
 sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
-platform="${ANDROID_JAR:-$sdk/platforms/android-35/android.jar}"
-tools="${BUILD_TOOLS:-$sdk/build-tools/35.0.0}"
+platform="${ANDROID_JAR:-$sdk/platforms/android-37.2/android.jar}"
+tools="${BUILD_TOOLS:-$sdk/build-tools/37.0.0}"
 if [[ -z "${JAVA_HOME:-}" && -d /opt/homebrew/opt/openjdk@21 ]]; then
     export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
 fi
@@ -23,7 +23,7 @@ package com.genymobile.scrcpy;
 
 public final class BuildConfig {
     public static final boolean DEBUG = false;
-    public static final String VERSION_NAME = "4.1";
+    public static final String VERSION_NAME = "5.1";
 }
 JAVA
 # Only these SDK parcelables are imported by scrcpy's IDisplayWindowListener.

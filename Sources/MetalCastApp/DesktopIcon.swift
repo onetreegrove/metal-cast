@@ -27,8 +27,8 @@ final class DesktopIcons: ObservableObject {
     func request(_ app: AndroidApp, on device: ADBDevice, adb: ADBManager) {
         let key = Key(device, app)
         guard images[key] == nil, !loading.contains(key), app.space == .personal(key.user),
-              let server = MirrorSession.resolveServerPath() else { return }
-        let path = URL(fileURLWithPath: server).deletingLastPathComponent().appendingPathComponent("desktop-icons.jar").path
+              let server = ScrcpyServer.bundled() else { return }
+        let path = server.stock.deletingLastPathComponent().appendingPathComponent("desktop-icons.jar").path
         pending[key] = (device, app)
         guard worker == nil else { return }
         worker = Task {

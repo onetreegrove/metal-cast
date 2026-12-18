@@ -130,6 +130,40 @@ struct ADBManagerTests {
         #expect(ok)
     }
 
+    @Test("Virtual screen names belong to new 5.1 displays only")
+    func virtualDisplayName() throws {
+        let first = UUID(), second = UUID()
+        func names(_ args: [String]) -> [String] { args.filter { $0.hasPrefix("vd_name=") } }
+        let a = ADBManager.buildServerArgs(serial: "adb", sessionID: first, appDisplay: true)
+        let b = ADBManager.buildServerArgs(serial: "adb", desktopServer: (first, second), appDisplay: true)
+        #expect(a.contains("5.1"))
+        #expect(names(a) == ["vd_name=MetalCast-\(first.uuidString.prefix(13))"])
+        #expect(names(b) == ["vd_name=MetalCast-\(second.uuidString.prefix(13))"])
+        #expect(names(ADBManager.buildServerArgs(serial: "adb")).isEmpty)
+        #expect(names(ADBManager.buildServerArgs(serial: "adb", appDisplay: true, muMuDisplayID: 7)).isEmpty)
+        let old = ADBManager.buildServerArgs(serial: "adb", version: "4.1", appDisplay: true)
+        #expect(names(old).isEmpty && old.contains("4.1") && old.contains("new_display="))
+    }
+
+    @Test("A missing desktop extension keeps the matching stock server and never mixes versions")
+    func serverResources() throws {
+        let current = try #require(ScrcpyServer.bundled())
+        let old = try #require(ScrcpyServer.bundled(legacyOnly: true))
+        #expect(current.version == .current && old.version == .legacy)
+        #expect(old.desktop.lastPathComponent == "desktop-server-4.1.jar")
+        #expect(old.stock.lastPathComponent == "scrcpy-server-4.1")
+        let folder = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let target = folder.appendingPathComponent(current.stock.lastPathComponent)
+        try FileManager.default.copyItem(at: current.stock, to: target)
+        try FileManager.default.copyItem(at: old.desktop, to: folder.appendingPathComponent(old.desktop.lastPathComponent))
+        let stockOnly = try #require(ScrcpyServer(in: folder, version: .current))
+        #expect(stockOnly.desktop == stockOnly.stock)
+        try Data(contentsOf: old.stock).write(to: target)
+        #expect(ScrcpyServer(in: folder, version: .current) == nil)
+        #expect(ScrcpyServer(in: folder, version: .legacy) == nil)
+    }
+
     @Test("Mirror operations keep the original transport for every command including cleanup")
     func boundMirrorCommands() async throws {
         let dir = try makeTempDir()
@@ -183,12 +217,11 @@ struct ADBManagerTests {
         esac
         """)
         let manager = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
-        let server = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Resources/scrcpy-server")
+        let server = try #require(ScrcpyServer.bundled())
         for id in ["1", "2"] {
             let device = ADBDevice(serial: "SERIAL", state: .device, transportId: id)
             await #expect(throws: ADBError.self) {
-                _ = try await manager.listMirrorApps(on: device, serverPath: server.path)
+                _ = try await manager.listMirrorApps(on: device, server: server)
             }
         }
         let commands = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")

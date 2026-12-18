@@ -110,6 +110,12 @@
 - 只有自由窗口使用定制的 scrcpy 服务端。缺少该文件、服务端未声明支持或设备拒绝低帧率配置时，仍保留 Mac 端节流。实际帧率、码率和节能效果取决于设备编码器和画面变化。
 - 所有应用窗口共用一次 ADB 前台应用和方向查询。操作时约每秒一次，空闲 6 秒后约每 4 秒一次，全部隐藏后约每 12 秒一次。恢复操作时提前查询，关闭最后一个应用后停止这项查询。空闲后进行中文输入或粘贴时，先复核目标应用与粘贴权限。
 
+**服务版本与兼容模式**
+
+- 默认使用 scrcpy 5.1。新建的虚拟屏以 `MetalCast-<会话短标识>` 命名，不包含应用名称。可以在单窗连接诊断中核对本次会话的版本、名称和 Display ID。整机投屏及复用 MuMu 独立屏时不改名。
+- 如果某台设备使用 5.1 出现兼容问题，在「偏好设置 → 通用与外观 → 投屏兼容性」开启「使用 scrcpy 4.1 兼容模式」。该设置对所有设备生效。保存内容后退出并重新打开投屏或整个远程桌面。已经打开的桌面及其新开窗口继续使用原版本。
+- 5.1 原版文件缺失或校验失败时自动选取 4.1。两版均包含独立的调帧服务包，缺失时使用同版原版服务端。4.1 沿用默认虚拟屏名称。设备端启动失败时请手动切换版本，避免重复启动应用。
+
 **退出与保存**
 
 关闭或最小化最后一个自由窗口后，桌面和程序坞仍然保留。要退出整个桌面，请点击菜单栏最左侧的红色关闭按钮，或在设备控制中心点击「关闭远程桌面」。所有应用窗口（包括已最小化的窗口）都会随之关闭。**关窗前请保存内容。** Android 可能把主屏上已有的应用任务移到虚拟屏，释放虚拟屏时其中的任务可能结束。MetalCast 不会强制停止应用进程。
@@ -124,6 +130,8 @@
 METALCAST_PANES_TRANSPORT=ID swift test --filter liveDesktopPanes
 # 可选压测会在虚拟屏内上下滚动设置列表，分档输出解码前的视频帧率和传输速率
 METALCAST_PROFILE_DESKTOP=1 METALCAST_PANES_TRANSPORT=ID swift test --filter liveDesktopPanes
+# 在独立的测试偏好设置中验证 4.1 回退路径
+METALCAST_TEST_SCRCPY=4.1 METALCAST_PROFILE_DESKTOP=1 METALCAST_PANES_TRANSPORT=ID swift test --filter liveDesktopPanes
 METALCAST_DESKTOP_TRANSPORT=ID swift test --filter liveRemoteDesktop
 METALCAST_DESKTOP_NATIVE=1 METALCAST_DESKTOP_TRANSPORT=ID swift test --filter liveRemoteDesktop
 ```
@@ -155,7 +163,7 @@ METALCAST_DESKTOP_NATIVE=1 METALCAST_DESKTOP_TRANSPORT=ID swift test --filter li
 
 **多窗口负载** 每个应用窗口独占一路视频编码，实际并发能力取决于手机、系统和其他投屏服务。建议先用 720P、30 fps 开两个窗口，资源紧张时减少窗口数。缩放 Mac 窗口不会降低编码分辨率。虚拟屏尺寸决定 Android 布局，编码长边限制传输画面大小。可单独设置宽高、方向和 DPI，也可跟随物理屏尺寸和密度。MuMu 独立屏沿用现有显示环境。
 
-**使用范围** 由内置 scrcpy 4.1 创建单独的虚拟屏，画面和输入以屏幕为单位。已在手机打开的任务可能被移到虚拟屏。应用跳转、权限框和系统选择器可能显示其他界面，不能保证只显示一个包名的内容。部分厂商及应用限制副屏运行、输入或受保护内容显示。启动失败不会自动切到整机投屏。
+**使用范围** 由内置 scrcpy 创建单独的虚拟屏，画面和输入以屏幕为单位。已在手机打开的任务可能被移到虚拟屏。应用跳转、权限框和系统选择器可能显示其他界面，不能保证只显示一个包名的内容。部分厂商及应用限制副屏运行、输入或受保护内容显示。启动失败不会自动切到整机投屏。
 
 **输入与隐私** 应用投屏默认允许使用 Mac 中文输入法和 `⌘V` 手动粘贴，不自动同步剪贴板。可在「投屏设置 → 应用投屏 → 输入与行为」中关闭，也可在「应用投屏设置」中为单个应用或分身单独开关。选择会保存在当前 Mac 上，重连或重启后继续生效。手动输入中文或粘贴会覆盖手机剪贴板。手机系统可能在个人空间和工作资料之间共享剪贴板，也可能按策略禁止粘贴。输入敏感内容时请使用目标空间的手机输入法。
 
@@ -257,7 +265,9 @@ metal-cast/
 ├── Resources/                  # 内置通用架构二进制依赖
 │   ├── adb                     # Universal adb (x86_64 + arm64)
 │   ├── desktop-server.jar      # 自由窗口专用，支持动态调帧
-│   └── scrcpy-server           # 其他模式使用的原版服务端
+│   ├── scrcpy-server           # 5.1 原版服务端
+│   ├── desktop-server-4.1.jar  # 兼容模式的自由窗口服务端
+│   └── scrcpy-server-4.1       # 4.1 原版服务端
 ├── Sources/
 │   ├── MetalCastCore/          # 核心通信协议、ADB 进程与二进制消息编解码
 │   │   ├── ADB/                # ADB 进程派生与多设备扫描管理
@@ -293,7 +303,7 @@ metal-cast/
 
 仓库已包含远程桌面图标工具 `Resources/desktop-icons.jar`。修改 [图标工具源码](AndroidHelper/icons/DesktopIcons.java) 后，使用 JDK 21、Android SDK 35 和 Build Tools 35.0.0 运行 `bash AndroidHelper/icons/build.sh` 重新生成。该工具按批次临时运行，读取当前个人用户的应用图标，结束后清理临时文件，无需安装 APK。
 
-自由窗口专用服务端已随仓库提供。需要重新生成时，准备包含 `v4.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v4.1)，使用 JDK 21、Android SDK 35 和 Build Tools 35.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。
+原版服务包来自 [scrcpy 5.1](https://github.com/Genymobile/scrcpy/releases/tag/v5.1) 和 [4.1](https://github.com/Genymobile/scrcpy/releases/tag/v4.1)，校验值见 [ScrcpyServer.swift](Sources/MetalCastCore/ADB/ScrcpyServer.swift)。两版自由窗口服务端均已随仓库提供。需要重新生成 5.1 版本时，准备包含 `v5.1` 标签的 [scrcpy 官方仓库](https://github.com/Genymobile/scrcpy/tree/v5.1)，使用 JDK 21、Android SDK 37.2 和 Build Tools 37.0.0 运行 `bash AndroidHelper/desktop-server/build.sh /path/to/scrcpy`。[构建脚本](AndroidHelper/desktop-server/build.sh) 读取固定提交，在临时目录应用 [调帧补丁](AndroidHelper/desktop-server/metalcast.patch)，生成含许可证和修改说明的 `Resources/desktop-server.jar`，不更改原版服务端或外部仓库。
 
 ### 1. 一键编译并打包 Release 应用（推荐）
 ```bash

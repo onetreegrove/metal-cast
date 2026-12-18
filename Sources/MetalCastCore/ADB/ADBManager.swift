@@ -22,7 +22,7 @@ public actor ADBManager {
     public static let wifiConnectTimeout: TimeInterval = 5.0
     public static let wifiSwitchConnectTimeout: TimeInterval = 4.0
     public static let wifiPairTimeout: TimeInterval = 15.0
-    public static let scrcpyVersion = "4.1"
+    public static let scrcpyVersion = ScrcpyServer.Version.current.rawValue
 
     private let runner: ADBProcessRunner
 
@@ -77,10 +77,7 @@ public actor ADBManager {
     /// Reject missing, empty and incomplete packages before touching an existing device service.
     public func pushServer(serial: String, transportId: String? = nil, localPath: String, remotePath: String,
                            timeout: TimeInterval? = nil) async throws {
-        let data = try Data(contentsOf: URL(fileURLWithPath: localPath), options: .mappedIfSafe)
-        guard data.starts(with: [0x50, 0x4b, 0x03, 0x04]),
-              data.range(of: Data("classes.dex".utf8)) != nil,
-              data.suffix(65_557).range(of: Data([0x50, 0x4b, 0x05, 0x06])) != nil else {
+        guard ScrcpyServer.isArchive(URL(fileURLWithPath: localPath)) else {
             throw ADBError.pushFailed("scrcpy-server 资源为空或不完整，请检查安装包")
         }
         try await push(serial: serial, transportId: transportId, localPath: localPath, remotePath: remotePath, timeout: timeout)
@@ -101,7 +98,7 @@ public actor ADBManager {
     }
 
     /// Listing is a short-lived, separate server invocation. Never reuse an active mirror's jar.
-    public func listMirrorApps(on device: ADBDevice, serverPath: String) async throws -> [AndroidApp] {
+    public func listMirrorApps(on device: ADBDevice, server: ScrcpyServer) async throws -> [AndroidApp] {
         let target = Self.target(device.serial, device.transportId)
         let sdk = try await runCommand(args: target + ["shell", "getprop", "ro.build.version.sdk"],
                                        timeout: 8, timeoutMessage: "读取 Android 版本超时")
@@ -109,7 +106,7 @@ public actor ADBManager {
             throw ADBError.commandFailed("无法读取 Android 版本，请检查设备连接")
         }
         guard api >= 29 else { throw ADBError.commandFailed("应用投屏需要 Android 10 或更高版本") }
-        let result = try await listServerInfo(on: device, serverPath: serverPath, option: "list_apps=true",
+        let result = try await listServerInfo(on: device, server: server, option: "list_apps=true",
                                               timeout: 45, timeoutMessage: "读取应用列表超时，请检查设备并重试")
         guard result.exitCode == 0, result.stdout.contains("List of apps:") else {
             throw ADBError.commandFailed("无法读取可启动的应用，请检查设备授权后重试")
@@ -117,8 +114,8 @@ public actor ADBManager {
         return AndroidApp.parseList(result.stdout)
     }
 
-    public func listVideoEncoders(on device: ADBDevice, serverPath: String) async throws -> VideoEncoders {
-        let result = try await listServerInfo(on: device, serverPath: serverPath, option: "list_encoders=true",
+    public func listVideoEncoders(on device: ADBDevice, server: ScrcpyServer) async throws -> VideoEncoders {
+        let result = try await listServerInfo(on: device, server: server, option: "list_encoders=true",
                                               timeout: 5, timeoutMessage: "查询视频编码器超时")
         guard result.exitCode == 0, let encoders = VideoEncoders(listing: result.stdout) else {
             throw ADBError.commandFailed("无法读取设备的视频编码器列表")
@@ -126,7 +123,7 @@ public actor ADBManager {
         return encoders
     }
 
-    private func listServerInfo(on device: ADBDevice, serverPath: String, option: String,
+    private func listServerInfo(on device: ADBDevice, server: ScrcpyServer, option: String,
                                 timeout: TimeInterval, timeoutMessage: String) async throws
         -> (exitCode: Int32, stdout: String, stderr: String) {
         let id = UUID()
@@ -134,11 +131,11 @@ public actor ADBManager {
         let result: (exitCode: Int32, stdout: String, stderr: String)
         do {
             try await pushServer(serial: device.serial, transportId: device.transportId,
-                                 localPath: serverPath, remotePath: path, timeout: timeout)
+                                 localPath: server.stock.path, remotePath: path, timeout: timeout)
             try Task.checkCancellation()
             result = try await runCommand(
                 args: Self.target(device.serial, device.transportId) + ["shell", "CLASSPATH=\(path)", "app_process", "/",
-                                "com.genymobile.scrcpy.Server", Self.scrcpyVersion, option],
+                                "com.genymobile.scrcpy.Server", server.version.rawValue, option],
                 timeout: timeout, timeoutMessage: timeoutMessage)
         } catch {
             await Task.detached { try? await self.removeMirrorServer(from: device, id: id) }.value
@@ -563,6 +560,7 @@ public actor ADBManager {
         desktopServer: (host: UUID, pane: UUID)? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
+        sessionID: UUID = UUID(),
         appDisplay: Bool = false,
         muMuDisplayID: Int? = nil,
         localIME: Bool = true,
@@ -656,6 +654,10 @@ public actor ADBManager {
                 default: args.append("new_display=")
                 }
             }
+            if version == ScrcpyServer.Version.current.rawValue {
+                let id = desktopServer?.pane ?? sessionID
+                args.append("vd_name=\(ScrcpyServer.displayName(for: id))")
+            }
             args += ["vd_system_decorations=false", "vd_destroy_content=true"]
             if localIME { args.append("display_ime_policy=local") }
         } else if maxSize > 0 {
@@ -678,6 +680,7 @@ public actor ADBManager {
         desktopServer: (host: UUID, pane: UUID)? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
+        sessionID: UUID = UUID(),
         appDisplay: Bool = false,
         muMuDisplayID: Int? = nil,
         localIME: Bool = true,
@@ -712,6 +715,7 @@ public actor ADBManager {
             desktopServer: desktopServer,
             serverRemotePath: serverRemotePath,
             version: version,
+            sessionID: sessionID,
             appDisplay: appDisplay,
             muMuDisplayID: muMuDisplayID,
             localIME: localIME,

@@ -157,14 +157,14 @@ public enum ControlMessage: Sendable {
             data.append(11) // TYPE_ROTATE_DEVICE
 
         case .resetVideo:
-            data.append(17) // scrcpy 4.1 TYPE_RESET_VIDEO
+            data.append(17) // scrcpy TYPE_RESET_VIDEO
 
         case .desktopVideo(let mode):
             data.append(mode.rawValue)
 
         case .resizeDisplay(let size):
             guard size.width > 0, size.height > 0 else { return Data() }
-            data.append(21) // scrcpy 4.1 TYPE_RESIZE_DISPLAY
+            data.append(21) // scrcpy TYPE_RESIZE_DISPLAY
             data.appendBigEndian(size.width)
             data.appendBigEndian(size.height)
 

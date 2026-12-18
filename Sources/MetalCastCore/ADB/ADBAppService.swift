@@ -172,16 +172,16 @@ extension ADBManager {
         return output
     }
 
-    public func appCatalog(on device: ADBDevice, serverPath: String?) async throws -> AndroidAppCatalog {
+    public func appCatalog(on device: ADBDevice, server: ScrcpyServer?) async throws -> AndroidAppCatalog {
         let user = try await currentAppUser(device)
         async let thirdParty = packages(on: device, user: user, system: false)
         async let system = packages(on: device, user: user, system: true)
         var labels: [AndroidApp] = []
         var launchable = Set<String>()
         var warning: String?
-        if let serverPath {
+        if let server {
             do {
-                labels = try await listMirrorApps(on: device, serverPath: serverPath)
+                labels = try await listMirrorApps(on: device, server: server)
                 launchable = Set(try await launchers(user: user, on: device).keys)
             } catch {
                 try Task.checkCancellation()

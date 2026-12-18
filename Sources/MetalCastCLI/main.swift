@@ -47,14 +47,15 @@ struct MetalCastCLI {
             exit(EXIT_FAILURE)
         }
 
-        let server = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Resources/scrcpy-server")
-        let code = await run(runner: .shared, server: server)
+        guard let server = ScrcpyServer.bundled() else {
+            print("未找到完整的 scrcpy 服务包")
+            exit(EXIT_FAILURE)
+        }
+        let code = await run(runner: .shared, server: server.stock, version: server.version.rawValue)
         exit(code)
     }
 
-    static func run(runner: ADBProcessRunner, server: URL) async -> Int32 {
+    static func run(runner: ADBProcessRunner, server: URL, version: String = ADBManager.scrcpyVersion) async -> Int32 {
         let manager = ADBManager(runner: runner)
         var activeConnection: ScrcpyConnection?
         var activeServerProcess: Process?
@@ -157,6 +158,7 @@ struct MetalCastCLI {
             let serverProcess = try await manager.executeServer(
                 serial: device.serial,
                 serverRemotePath: serverRemotePath,
+                version: version,
                 maxSize: 0,
                 bitRate: 16_000_000,
                 maxFps: 60,

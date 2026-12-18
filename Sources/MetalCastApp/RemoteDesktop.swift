@@ -126,7 +126,7 @@ extension MirrorSession {
         target.allowClipboardPaste = owner.appOptions(for: device).allowClipboardPaste &&
             owner.appOptions(for: device, app: app).allowClipboardPaste
         let pane = MirrorSession(device: device, generation: generation, options: options,
-                                 projection: target, initiallyMuted: true, owner: owner)
+                                 projection: target, initiallyMuted: true, owner: owner, server: server)
         pane.desktopParent = self
         desktopChildren.append(pane)
         canvas.prepare(pane, restoring: window)

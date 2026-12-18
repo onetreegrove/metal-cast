@@ -64,8 +64,9 @@ struct RemoteDesktopTests {
 
     @Test("Only a desktop server advertising encoder v1 receives rate commands")
     func desktopEncoderProtocol() throws {
-        let stock = try #require(MirrorSession.resolveServerPath())
-        let desktop = try #require(MirrorSession.resolveServerPath(desktopPane: true))
+        let server = try #require(ScrcpyServer.bundled())
+        let stock = server.stock.path
+        let desktop = server.desktop.path
         #expect(stock.hasSuffix("/scrcpy-server"))
         #expect(desktop.hasSuffix("/desktop-server.jar"))
         let encoder = DesktopEncoder()
@@ -120,7 +121,7 @@ struct RemoteDesktopTests {
         #expect(DesktopVisibility.pollInterval(visible: false, idle: .zero) == .seconds(12))
     }
 
-    @Test("Only explicit desktop displays use scrcpy 4.1 flex resize packets")
+    @Test("Only explicit desktop displays use scrcpy flex resize packets")
     func protocolOptions() {
         let desktop = VirtualDisplaySpec(width: 1920, height: 1080, dpi: 240, flexible: true)
         let args = ADBManager.buildServerArgs(serial: phone.serial, appDisplay: true, virtualDisplay: desktop)
@@ -444,6 +445,13 @@ struct RemoteDesktopTests {
         manager.applyDeviceList([phone], generation: 1)
         try #require(manager.startDesktop(on: phone))
         let root = try #require(manager.desktop(for: phone))
+        // Switching the version must not change an already reserved desktop
+        // or the classpath shared by its concurrently restoring children.
+        let original = try #require(root.server)
+        #expect(original.version == .current)
+        manager.useLegacyScrcpy = true
+        let nextManager = SessionManager(defaults: defaults, appService: adb) { _ in }
+        #expect(nextManager.scrcpyServer?.version == .legacy)
         let packages = ["app.a", "app.b", "app.c"]
         let workspace = DesktopWorkspace(root: root, owner: manager, user: 0)
         workspace.saveSession(packages.map { .init(appID: $0, minimized: false, name: $0, isSystem: false) })
@@ -452,6 +460,7 @@ struct RemoteDesktopTests {
         let observer = root.$desktopChildren.sink { panes in
             peak = max(peak, panes.filter { $0.phase == .starting }.count)
             for pane in panes {
+                #expect(pane.server == original)
                 if let id = pane.projection?.app.id, !attempts.contains(id) { attempts.append(id) }
             }
         }
@@ -464,6 +473,8 @@ struct RemoteDesktopTests {
         let commands = try String(contentsOf: dir.appendingPathComponent("commands"), encoding: .utf8)
             .split(whereSeparator: \.isNewline)
         #expect(commands.filter { $0.contains(" push ") && $0.hasSuffix(path) }.count == 1)
+        #expect(commands.contains { $0.hasSuffix("push " + original.desktop.path + " " + path) })
+        #expect(commands.contains { $0.contains("Server 5.1 list_encoders=true") })
         #expect(commands.filter { $0.contains(" rm -f ") && $0.hasSuffix(path) }.count == 1)
     }
 
@@ -907,6 +918,15 @@ extension RemoteDesktopTests {
         async let two = manager.catalog(for: phone, refresh: true)
         _ = try await (one, two)
         #expect(try inventoryReads() == before + 1)
+        manager.useLegacyScrcpy = true
+        #expect(!manager.desktopCatalogIsFresh(on: phone, user: 7))
+        _ = try await manager.catalog(for: phone, refresh: false)
+        #expect(try inventoryReads() == before + 2)
+        let log = try String(contentsOf: dir.appendingPathComponent("commands"), encoding: .utf8)
+        #expect(log.contains("Server 5.1 list_apps=true"))
+        #expect(log.contains("Server 4.1 list_apps=true"))
+        #expect(log.contains("scrcpy-server-4.1 "))
+        #expect(root.server?.version == .current && root.canControl)
         manager.applyDeviceList([], generation: 2)
         #expect(!manager.desktopCatalogIsFresh(on: phone, user: 7))
         await root.cleanupTask?.value

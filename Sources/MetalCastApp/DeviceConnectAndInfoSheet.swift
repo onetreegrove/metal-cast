@@ -390,7 +390,7 @@ struct DeviceConnectAndInfoSheet: View {
                     divider
                     infoRow("ADB 序列号", value: device.serial, mono: true)
                     divider
-                    infoRow("应用投屏", value: isMuMu ? "MuMu 独立屏 / 虚拟屏" : "scrcpy 4.1 虚拟屏", accent: true)
+                    infoRow("应用投屏", value: isMuMu ? "MuMu 独立屏 / 虚拟屏" : (session.scrcpyServer.map { "scrcpy \($0.version.rawValue) 虚拟屏" } ?? "缺少服务包"), accent: true)
                     divider
                     infoRow("双开引擎", value: cloneEngineText(for: catalog))
                     divider

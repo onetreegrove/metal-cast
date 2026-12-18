@@ -101,6 +101,21 @@ public final class SessionManager: ObservableObject {
             refreshProjectionSettings()
         }
     }
+    @Published var useLegacyScrcpy: Bool {
+        didSet {
+            guard oldValue != useLegacyScrcpy else { return }
+            preferences.defaults.set(useLegacyScrcpy, forKey: Self.legacyServerKey)
+            discardEncoderProbes(except: [])
+            // Preserve the active task inventory while forcing a fresh read
+            // with the selected server, including after a failed 5.1 listing.
+            for read in catalogReads.values { read.cancel() }
+            catalogReads.removeAll()
+            catalogDates.removeAll()
+        }
+    }
+    private static let legacyServerKey = "MetalCast.Pref.useLegacyScrcpy"
+    var scrcpyServer: ScrcpyServer? { ScrcpyServer.bundled(legacyOnly: useLegacyScrcpy) }
+
     @Published public var keepMenuBarResident: Bool {
         didSet { preferences.keepMenuBarResident = keepMenuBarResident }
     }
@@ -211,6 +226,7 @@ public final class SessionManager: ObservableObject {
         self.globalDefaultFullOptions = defaultFull
         self.globalDefaultAppOptions = defaultApp
         self.keepMenuBarResident = preferences.keepMenuBarResident
+        self.useLegacyScrcpy = defaults.bool(forKey: Self.legacyServerKey)
         self.autoMuteAdditionalWindows = preferences.autoMuteAdditionalWindows
         self.clipboard = clipboard ?? ClipboardManager()
         self.launcher = launcher
@@ -311,14 +327,14 @@ public final class SessionManager: ObservableObject {
     /// Share one probe between settings and concurrent launches on the same transport.
     /// A failed probe is inconclusive and must not block a launch or poison the cache.
     @discardableResult
-    func detectVideoEncoders(for device: ADBDevice) async -> VideoEncoders? {
+    func detectVideoEncoders(for device: ADBDevice, server: ScrcpyServer? = nil) async -> VideoEncoders? {
         guard isOnline(device), !terminating else { return nil }
         if let found = videoEncoders[device.id] { return found }
         if let pending = encoderProbes[device.id] { return await pending.value }
-        guard let path = MirrorSession.resolveServerPath() else { return nil }
+        guard let server = server ?? scrcpyServer else { return nil }
         let expected = generation
         let probe = Task { @MainActor [weak self, appService] () -> VideoEncoders? in
-            let result = try? await appService.listVideoEncoders(on: device, serverPath: path)
+            let result = try? await appService.listVideoEncoders(on: device, server: server)
             guard !Task.isCancelled, let self, self.generation == expected else { return nil }
             self.encoderProbes[device.id] = nil
             guard self.isOnline(device) else { return nil }
@@ -541,7 +557,7 @@ public final class SessionManager: ObservableObject {
         let previous = appLists[device.id]
         for attempt in 0...1 {
             do {
-                let list = try await appService.appCatalog(on: device, serverPath: MirrorSession.resolveServerPath())
+                let list = try await appService.appCatalog(on: device, server: scrcpyServer)
                 if !list.copiesIncomplete || attempt == 1 || (list.profile != .muMu && previous?.profile != .muMu) {
                     return list
                 }
@@ -564,9 +580,10 @@ public final class SessionManager: ObservableObject {
     func catalog(for device: ADBDevice, refresh: Bool) async throws -> AndroidAppCatalog {
         guard canManageApps(on: device) else { throw ADBError.commandFailed("设备已断开或正在切换连接") }
         let originalGeneration = generation
-        if !refresh, let cached = appLists[device.id], !cached.copiesIncomplete, try await appService.activeAppUser(on: device) == cached.user,
+        if !refresh, catalogDates[device.id] != nil, let cached = appLists[device.id], !cached.copiesIncomplete,
+           try await appService.activeAppUser(on: device) == cached.user,
            generation == originalGeneration, canManageApps(on: device), !packageOperations.contains(device.id),
-           let current = appLists[device.id], current.user == cached.user { return current }
+           catalogDates[device.id] != nil, let current = appLists[device.id], current.user == cached.user { return current }
         try Task.checkCancellation()
         guard generation == originalGeneration, canManageApps(on: device) else {
             throw ADBError.commandFailed("设备连接已变化，请重新打开应用管理")
@@ -743,7 +760,8 @@ public final class SessionManager: ObservableObject {
         }
         let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: target,
                                    initiallyMuted: retry?.previous.isAudioMuted ?? (autoMuteAdditionalWindows && !sessions.isEmpty),
-                                   owner: self, retryReason: retry?.reason, desktopHost: desktopHost)
+                                   owner: self, retryReason: retry?.reason, desktopHost: desktopHost,
+                                   server: retry?.previous.server)
         failures[device.id] = nil
         if retry == nil || latestFocusRequest == retry?.previous.id { latestFocusRequest = mirror.id }
         sessions[key] = mirror

@@ -207,6 +207,15 @@ public struct PreferencesView: View {
         }
 
         VStack(alignment: .leading, spacing: 9) {
+            sectionTitle("投屏兼容性")
+            MCCard(padding: 0) {
+                toggleRow("使用 scrcpy 4.1 兼容模式",
+                          detail: "默认使用 5.1。设备不兼容时可切换到 4.1，重新打开投屏或远程桌面后生效。",
+                          isOn: $session.useLegacyScrcpy)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 9) {
             sectionTitle("窗口与声音")
             MCCard(padding: 0) {
                 VStack(spacing: 0) {

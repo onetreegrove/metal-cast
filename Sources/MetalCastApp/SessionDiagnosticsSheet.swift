@@ -68,6 +68,12 @@ struct SessionDiagnosticsSheet: View {
         var spaceText = "待检测"
         var spaceTone = MCPillTone.neutral
         var displayText = mirror.displayModeDescription
+        if let server = mirror.server {
+            displayText += " · scrcpy \(server.version.rawValue)"
+            if server.version == .current, let projection = mirror.projection, projection.screen != .muMuNative {
+                displayText += " · " + ScrcpyServer.displayName(for: mirror.id)
+            }
+        }
         var displayTone = MCPillTone.neutral
         switch probe {
         case .checking: spaceText = "检测中…"
@@ -232,7 +238,8 @@ struct SessionDiagnosticsSheet: View {
                                 Text(stage.detail)
                                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                     .foregroundStyle(textColor(for: stage.tone))
-                                    .lineLimit(1)
+                                    .lineLimit(stage.id == 3 ? 2 : 1)
+                                    .help(stage.detail)
                                     .truncationMode(.middle)
                             }
                             .padding(.horizontal, 14)

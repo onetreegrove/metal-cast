@@ -106,7 +106,7 @@ private final class StreamTelemetryAccumulator: @unchecked Sendable {
     }
 }
 
-/// scrcpy 4.1 publishes session dimensions after attaching the virtual display.
+/// scrcpy publishes session dimensions after attaching the virtual display.
 /// Control can connect earlier. A display without a launcher may have no frames yet.
 struct AppStartGate {
     var hasDisplay = false
@@ -339,6 +339,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var startup = AppStartGate()
     private var appLaunchSent = false
     private var displayLog = VirtualDisplayLog()
+    let server: ScrcpyServer?
     private(set) var displayID: Int?
     private var instanceTask: Task<Void, Never>?
     private var startupLog = ServerStartupLog()
@@ -394,7 +395,9 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
          projection: AppProjection? = nil, initiallyMuted: Bool, owner: SessionManager,
-         retryReason: VideoEncoderFailure? = nil, desktopHost: DesktopConfiguration? = nil) {
+         retryReason: VideoEncoderFailure? = nil, desktopHost: DesktopConfiguration? = nil,
+         server: ScrcpyServer? = nil) {
+        self.server = server ?? owner.scrcpyServer
         self.desktopHost = desktopHost
         self.adb = owner.appService
         self.installationAtLaunch = projection.flatMap { owner.cachedCatalog(for: device)?.muMuInstallations[$0.app.id] }
@@ -792,29 +795,6 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func focusChanged(isKey: Bool) { owner?.focusChanged(self, isKey: isKey) }
 
-    static func resolveServerPath(desktopPane: Bool = false) -> String? {
-        let candidates: [String?] = [
-            Bundle.main.resourcePath.map { "\($0)/scrcpy-server" },
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/scrcpy-server").path,
-            URL(fileURLWithPath: #file)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .appendingPathComponent("Resources/scrcpy-server").path
-        ]
-
-        for path in candidates.compactMap({ $0 }) {
-            if FileManager.default.fileExists(atPath: path) {
-                if desktopPane {
-                    let custom = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("desktop-server.jar")
-                    if FileManager.default.isReadableFile(atPath: custom.path) { return custom.path }
-                }
-                return path
-            }
-        }
-        return nil
-    }
-
     func setAudioMuted(_ isMuted: Bool) {
         self.isAudioMuted = isMuted
         guard let audioPlayer else { return }
@@ -865,7 +845,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             codecNotice = retryReason.fallbackNotice
         } else {
             statusMessage = "正在检测设备视频编码器…"
-            let encoders = await owner.detectVideoEncoders(for: device)
+            let encoders = await owner.detectVideoEncoders(for: device, server: server)
             guard isCurrent, !Task.isCancelled else { return false }
             if let encoders {
                 guard let resolved = encoders.resolved(options.selectedCodec) else {
@@ -976,15 +956,15 @@ final class MirrorSession: ObservableObject, Identifiable {
 
         do {
             // 1. 推送 scrcpy-server.jar
-            guard let serverLocalPath = Self.resolveServerPath(desktopPane: desktopParent != nil) else {
-                stop(failure: "未找到 scrcpy-server 资源文件")
+            guard let server else {
+                stop(failure: "未找到完整的 scrcpy 服务包，请检查兼容设置或重新安装")
                 return
             }
 
             let serverRemotePath = ADBManager.mirrorServerPath(id: id)
             if let desktopParent, let app = projection?.app {
                 async let info = adb.desktopLaunchInfo(app, on: device)
-                async let staged: Void = desktopParent.stageDesktopServer(serverLocalPath)
+                async let staged: Void = desktopParent.stageDesktopServer(server.desktop.path)
                 guard await prepareVideoCodec() else { return }
                 try await staged
                 desktopLaunchInfo = await info
@@ -992,7 +972,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             } else {
                 shouldRemoveServer = true
                 try await adb.pushServer(serial: device.serial, transportId: device.transportId,
-                                         localPath: serverLocalPath, remotePath: serverRemotePath)
+                                         localPath: server.stock.path, remotePath: serverRemotePath)
             }
             guard isCurrent, !Task.isCancelled else { return }
 
@@ -1200,6 +1180,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 transportId: device.transportId,
                 desktopServer: desktopParent.map { (host: $0.id, pane: id) },
                 serverRemotePath: serverRemotePath,
+                version: server.version.rawValue,
+                sessionID: id,
                 appDisplay: projection != nil,
                 muMuDisplayID: projection?.screen == .muMuNative ? displayID : nil,
                 localIME: projection?.screen != .muMuVirtual,

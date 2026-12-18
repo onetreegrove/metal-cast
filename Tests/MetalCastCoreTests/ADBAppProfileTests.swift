@@ -195,7 +195,7 @@ struct ADBAppProfileTests {
         try await service.changePackage(.setUpProfile(apk), on: phone, user: 0)
         #expect(try await service.profileReady(on: phone, parent: 0))
         try await service.changePackage(.createCopy(original, target: work), on: phone, user: 0)
-        let listing = try await service.appCatalog(on: phone, serverPath: nil)
+        let listing = try await service.appCatalog(on: phone, server: nil)
         #expect(listing.profile == .ready(work) && listing.helperVersion == 1)
         let wrongKey = directory.appendingPathComponent("wrongkey")
         try Data().write(to: wrongKey)
