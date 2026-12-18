@@ -11,7 +11,44 @@ public final class VTDecoder: @unchecked Sendable {
     public var onPixelBuffer: ((CVPixelBuffer) -> Void)?
     public var onFrameDecoded: ((_ decodeLatencyMs: Double) -> Void)?
 
-    public init() {}
+    public enum Mode: String, Sendable {
+        case hardware = "硬件解码"
+        case software = "软件解码"
+        case unknown = "解码方式未知"
+    }
+    public var onModeChanged: (@Sendable (Mode) -> Void)?
+    public var onFailure: (@Sendable (OSStatus) -> Void)?
+    private let softwareOnly: Bool
+    private var errors = 0
+    private var reportedFailure = false
+
+    public init(softwareOnly: Bool = false) {
+        self.softwareOnly = softwareOnly
+    }
+
+    // VT may fail synchronously on submission or asynchronously on output.
+    // Deliver at most one recovery request, and never drain VT from a callback.
+    private func decoderFailed(_ status: OSStatus, creating: Bool = false) {
+        lock.lock()
+        guard !isInvalidated, !reportedFailure, let handler = onFailure else {
+            lock.unlock()
+            return
+        }
+        errors += 1
+        let fatal = creating || status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr
+            || status == kVTVideoDecoderNotAvailableNowErr || errors >= 3
+        if fatal { reportedFailure = true }
+        lock.unlock()
+        if fatal { handler(status) }
+    }
+
+    private static func mode(of session: VTDecompressionSession) -> Mode {
+        var value: Unmanaged<CFBoolean>?
+        guard VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                    allocator: nil, valueOut: &value) == noErr,
+              let hardware = value?.takeRetainedValue() else { return .unknown }
+        return CFBooleanGetValue(hardware) ? .hardware : .software
+    }
 
     deinit {
         invalidate()
@@ -77,9 +114,12 @@ public final class VTDecoder: @unchecked Sendable {
 
         var outputCallback = VTDecompressionOutputCallbackRecord(
             decompressionOutputCallback: { (decompressionOutputRefCon, sourceFrameRefCon, status, _, imageBuffer, _, _) in
-                guard let refCon = decompressionOutputRefCon, status == noErr, let buffer = imageBuffer else { return }
+                guard let refCon = decompressionOutputRefCon else { return }
                 let decoder = Unmanaged<VTDecoder>.fromOpaque(refCon).takeUnretainedValue()
+                guard status == noErr else { decoder.decoderFailed(status); return }
+                guard let buffer = imageBuffer else { return }
                 decoder.lock.lock()
+                decoder.errors = 0
                 let handler = decoder.isInvalidated ? nil : decoder.onPixelBuffer
                 let latencyHandler = decoder.isInvalidated ? nil : decoder.onFrameDecoded
                 decoder.lock.unlock()
@@ -98,27 +138,34 @@ public final class VTDecoder: @unchecked Sendable {
         let status = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
             formatDescription: formatDesc,
-            decoderSpecification: nil,
+            decoderSpecification: [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: !softwareOnly] as CFDictionary,
             imageBufferAttributes: destinationImageBufferAttributes as CFDictionary,
             outputCallback: &outputCallback,
             decompressionSessionOut: &session
         )
 
         if status == noErr, let created = session {
+            // Some software decoders omit the optional "using hardware"
+            // property. In a software-only session hardware was disabled at creation.
+            let reported = Self.mode(of: created)
+            let mode: Mode = softwareOnly && reported == .unknown ? .software : reported
             lock.lock()
             if isInvalidated {
                 lock.unlock()
                 VTDecompressionSessionInvalidate(created)
             } else {
                 self.decompressionSession = created
+                let handler = onModeChanged
                 lock.unlock()
+                handler?(mode)
             }
         } else {
             print("[VTDecoder] Failed to create decompression session: \(status)")
+            decoderFailed(status, creating: true)
         }
     }
 
-    /// Pushes a CMSampleBuffer to hardware decoder
+    /// Pushes a CMSampleBuffer to the current VideoToolbox session.
     public func decode(sampleBuffer: CMSampleBuffer) {
         lock.lock()
         let session = isInvalidated ? nil : decompressionSession
@@ -142,7 +189,9 @@ public final class VTDecoder: @unchecked Sendable {
             infoFlagsOut: &flagOut
         )
 
-        if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+        if status != noErr, onFailure != nil {
+            decoderFailed(status)
+        } else if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
             let now = CFAbsoluteTimeGetCurrent()
             lock.lock()
             let shouldRecover = !isInvalidated && (now - lastRecoveryTime >= 0.5)

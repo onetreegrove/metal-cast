@@ -35,7 +35,7 @@ struct DesktopSessionWindow: Codable, Equatable {
     }
 }
 
-private struct DesktopSessionSnapshot: Codable {
+struct DesktopSessionSnapshot: Codable {
     let frame: CGRect?
     let windows: [DesktopSessionWindow]
 }
@@ -110,8 +110,8 @@ final class DesktopWorkspace: ObservableObject {
         showIcons = defaults.object(forKey: prefix + "icons") as? Bool ?? true
         quiet = defaults.bool(forKey: prefix + "quiet")
         reopenWindows = defaults.object(forKey: prefix + "reopenWindows") as? Bool ?? true
-        if reopenWindows, let data = defaults.data(forKey: prefix + "session"),
-           let session = try? JSONDecoder().decode(DesktopSessionSnapshot.self, from: data) {
+        let saved = reopenWindows ? defaults.data(forKey: prefix + "session") : nil
+        if let session = root.returningDesktop?.snapshot ?? saved.flatMap({ try? JSONDecoder().decode(DesktopSessionSnapshot.self, from: $0) }) {
             var seen = Set<String>()
             pendingWindows = session.windows.filter { seen.insert($0.appID).inserted }
             savedDesktopFrame = session.frame
@@ -275,7 +275,11 @@ final class DesktopWorkspace: ObservableObject {
     func saveSession(_ windows: [DesktopSessionWindow]) {
         guard reopenWindows else { return }
         // If the host closes during catalog lookup or startup, keep the tail.
-        let session = DesktopSessionSnapshot(frame: controller?.window?.frame, windows: windows + pendingWindows)
+        saveSession(DesktopSessionSnapshot(frame: controller?.window?.frame, windows: windows + pendingWindows))
+    }
+
+    func saveSession(_ session: DesktopSessionSnapshot) {
+        guard reopenWindows else { return }
         let key = prefix + "session"
         if session.windows.isEmpty { defaults.removeObject(forKey: key) }
         else if let data = try? JSONEncoder().encode(session) { defaults.set(data, forKey: key) }

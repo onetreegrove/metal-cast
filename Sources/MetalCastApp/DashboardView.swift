@@ -269,6 +269,15 @@ public struct DashboardView: View {
             .padding(.top, 6)
             .padding(.bottom, 4)
 
+            ForEach(session.pendingDesktops.keys.sorted(), id: \.self) { serial in
+                HStack {
+                    Text("等待桌面重连 · \(serial)").lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("取消") { session.cancelDesktopReturn(serial) }
+                }
+                .font(.caption)
+                .padding(.horizontal, 14)
+            }
             if session.devices.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "iphone.slash")

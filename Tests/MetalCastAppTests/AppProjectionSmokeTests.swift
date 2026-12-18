@@ -341,8 +341,20 @@ extension AppProjectionSmokeTests {
                 }
                 print("[Desktop] switched to \(app.packageName) on #\(display), main unchanged")
             }
-            mirror.requestUserStop()
-            await mirror.cleanupTask?.value
+            let frame = window.frame
+            connection.stop()
+            let retryDeadline = ContinuousClock.now + .seconds(24)
+            while ContinuousClock.now < retryDeadline {
+                if let replacement = manager.desktop(for: device), replacement !== mirror && replacement.canControl { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let replacement = try #require(manager.desktop(for: device))
+            try #require(replacement !== mirror && replacement.canControl && replacement.displayID != display)
+            #expect(replacement.projection?.app.id == settings.id && replacement.projection?.desktop == config)
+            #expect(replacement.mirrorWindowController?.window?.frame == frame)
+            #expect(replacement.server?.version == mirror.server?.version)
+            replacement.requestUserStop()
+            await replacement.cleanupTask?.value
         } catch {
             await manager.stopAllAndAwaitCleanup(timeout: 15)
             throw error
@@ -766,6 +778,119 @@ extension AppProjectionSmokeTests {
                 try await Task.sleep(for: .milliseconds(200))
                 after = try await displays(device)
             }
+            #expect(after.main == before.main && after.used.isDisjoint(with: packages))
+        } catch {
+            await manager.stopAllAndAwaitCleanup(timeout: 15)
+            throw error
+        }
+    }
+}
+
+extension AppProjectionSmokeTests {
+    @Test("Independent software downgrade, sleep, dropped sockets and verified desktop rebinding",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_RECOVERY_TRANSPORT"] != nil))
+    func liveDesktopRecovery() async throws {
+        _ = NSApplication.shared
+        let id = try #require(ProcessInfo.processInfo.environment["METALCAST_RECOVERY_TRANSPORT"])
+        let suite = "MetalCast.Recovery.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = SessionManager(defaults: defaults) { await $0.launch(presentWindow: false, powerOn: false) }
+        manager.useLegacyScrcpy = legacy
+        await manager.refreshDevices(includeWirelessScan: false)
+        let device = try #require(manager.devices.first { $0.transportId == id && $0.state == .device })
+        let apps = try await manager.catalog(for: device, refresh: true).desktopApps()
+        let settings = try #require(apps.first { $0.packageName == "com.android.settings" && $0.isSystem })
+        let clock = try #require(apps.first { $0.packageName == "com.android.deskclock" && $0.isSystem })
+        let before = try await displays(device)
+        let packages: Set = [settings.packageName, clock.packageName]
+        try #require(before.main != nil && before.used.isDisjoint(with: packages))
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(25)
+            while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(100)) }
+            try #require(condition(), "Desktop recovery timed out. \(manager.failures)")
+        }
+        do {
+            try #require(manager.startDesktop(on: device, configuration: .init(longEdge: 1280, mode: .windows)))
+            let root = try #require(manager.desktop(for: device))
+            try await waitUntil { root.canControl }
+            let canvas = try #require(root.canvas)
+            try #require(root.openDesktopApp(settings))
+            try await waitUntil { root.activePane?.canControl == true }
+            let peer = try #require(root.activePane)
+            let peerDisplay = try #require(peer.displayID)
+            canvas.minimize(peer)
+            try #require(root.openDesktopApp(clock))
+            try await waitUntil { root.activePane?.canControl == true && root.desktopBootID != nil }
+            let pane = try #require(root.activePane)
+            let display = try #require(pane.displayID)
+            let view = try #require(canvas.pane(for: pane))
+            let rect = view.frame
+            let socket = try #require(pane.connection)
+            let late = try #require(socket.onDisconnected)
+            print("[Recovery] initial decoder \(pane.decoderLabel), sibling \(peer.decoderLabel)")
+            try #require(pane.decoderMode == .hardware)
+            let now = ContinuousClock.now
+            pane.recoverDecoder("模拟硬解码器故障")
+            try await waitUntil { pane.decoderMode != nil && (pane.frameProgress.decoded ?? now) > now }
+            print("[Recovery] replacement decoder \(pane.decoderLabel), \(pane.desktopVisibility)")
+            try #require(pane.decoderMode == .software)
+            try await waitUntil { pane.desktopEncoder.requested == .background }
+            #expect(pane.connection === socket && pane.displayID == display && pane.canControl)
+            #expect(peer.displayID == peerDisplay && peer.isPaneMinimized && !peer.softwareOnly)
+            print("[Recovery] software output on original display \(display), sibling unchanged")
+            manager.systemWillSleep()
+            manager.systemDidWake()
+            manager.systemDidWake()
+            try await Task.sleep(for: .seconds(8))
+            try #require(pane.canControl && pane.connection === socket && peer.isPaneMinimized)
+            print("[Recovery] healthy sockets survived simulated wake")
+            manager.systemWillSleep()
+            // Close the real client sockets. scrcpy then exits and the adb process callback fires.
+            socket.stop()
+            try await waitUntil { root.activePane?.recoveringDesktop == true }
+            let new = try #require(root.activePane)
+            try await Task.sleep(for: .milliseconds(1300))
+            #expect(new.connection == nil && new.desktopRetry.attempt == 1 && new !== pane)
+            manager.systemDidWake()
+            try await waitUntil { new.canControl }
+            late()
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(new.isCurrent && new.decoderMode == .hardware && new.displayID != display)
+            #expect(canvas.pane(for: new) === view && view.frame == rect && root.activePane === new)
+            #expect(peer.canControl && peer.displayID == peerDisplay && peer.isPaneMinimized)
+            try await verifyDisplays([peer, new], transport: id)
+            print("[Recovery] socket closed during simulated sleep, new display \(new.displayID ?? -1), frame and sibling preserved")
+            new.serverFailed("模拟重复断流")
+            try await waitUntil { root.activePane?.recoveringDesktop == true }
+            let closing = try #require(root.activePane)
+            #expect(closing.desktopRetry.attempt == 2)
+            closing.requestUserStop()
+            await closing.cleanupTask?.value
+            #expect(root.desktopChildren.count == 1 && canvas.pane(for: closing) == nil)
+            // Simulate a changed tracker generation only after all old reverse
+            // sockets have actually been removed. Keep the physical ADB server up.
+            manager.systemWillSleep()
+            peer.serverFailed("模拟休眠时断开")
+            try await waitUntil { root.desktopPanes.first?.recoveringDesktop == true }
+            try await manager.appService.removeMirrorServer(from: device, id: root.id)
+            let list = manager.devices
+            let generation = (manager.generation ?? 0) + 1
+            manager.applyDeviceList([], generation: generation)
+            await root.cleanupTask?.value
+            try #require(manager.pendingDesktops[device.serial] != nil)
+            manager.applyDeviceList(list, generation: generation)
+            manager.systemDidWake()
+            try await waitUntil { manager.desktop(for: device)?.desktopPanes.first?.canControl == true }
+            let rebound = try #require(manager.desktop(for: device))
+            #expect(rebound !== root && rebound.generation == generation && manager.pendingDesktops.isEmpty)
+            #expect(rebound.desktopPanes.count == 1 && rebound.desktopPanes.first?.isPaneMinimized == true)
+            #expect(rebound.desktopPanes.first?.projection?.app.id == settings.id)
+            print("[Recovery] new ADB generation verified, closed app stayed closed, minimized sibling restored")
+            await manager.stopAllAndAwaitCleanup(timeout: 15)
+            #expect(manager.sessions.isEmpty)
+            try await Task.sleep(for: .seconds(1))
+            let after = try await displays(device)
             #expect(after.main == before.main && after.used.isDisjoint(with: packages))
         } catch {
             await manager.stopAllAndAwaitCleanup(timeout: 15)

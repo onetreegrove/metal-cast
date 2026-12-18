@@ -124,7 +124,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @MainActor @objc private func willSleep(_ notification: Notification) { SessionManager.shared.systemWillSleep() }
+    @MainActor @objc private func didWake(_ notification: Notification) { SessionManager.shared.systemDidWake() }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let power = NSWorkspace.shared.notificationCenter
+        power.addObserver(self, selector: #selector(willSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        power.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         NSApp.setActivationPolicy(.regular)
         AppAppearanceManager.shared.applyCurrentAppearance()
         applyDevelopmentAppIconIfNeeded()

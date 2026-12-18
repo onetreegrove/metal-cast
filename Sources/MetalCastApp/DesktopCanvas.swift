@@ -41,7 +41,12 @@ final class DesktopCanvas: NSView {
     required init?(coder: NSCoder) { nil }
 
     func saveSession() {
-        guard let workspace, let root, root.desktopHost != nil else { return }
+        guard let snapshot = sessionSnapshot() else { return }
+        workspace?.saveSession(snapshot)
+    }
+
+    func sessionSnapshot() -> DesktopSessionSnapshot? {
+        guard let workspace, let root, root.desktopHost != nil else { return nil }
         // Include both in-flight starts, even before they have attached a view.
         let manual = subviews.reversed().compactMap { ($0 as? DesktopPane)?.session }
             .filter { !restoreOrder.contains($0.id) }
@@ -49,13 +54,14 @@ final class DesktopCanvas: NSView {
         let windows = (manual + restored).compactMap { session -> DesktopSessionWindow? in
             let view = pane(for: session)
             let resuming = view?.wasRestored ?? restoreOrder.contains(session.id)
-            guard session.isStreaming || (resuming && session.phase == .starting),
+            guard session.isStreaming || session.recoveringDesktop || session.replacement != nil ||
+                  (resuming && session.phase == .starting),
                   let app = session.projection?.app, app.space == .personal(workspace.user) else { return nil }
-            if let view, session.isStreaming { remember(view) }
+            if let view { remember(view) }
             let minimized = session.isPaneMinimized && !hiddenForDesktop.contains(session.id)
             return DesktopSessionWindow(appID: app.id, minimized: minimized, name: app.name, isSystem: app.isSystem)
         }
-        workspace.saveSession(windows)
+        return DesktopSessionSnapshot(frame: window?.frame, windows: windows + workspace.pendingWindows)
     }
 
     func prepare(_ session: MirrorSession, restoring window: DesktopSessionWindow?) {
@@ -73,8 +79,24 @@ final class DesktopCanvas: NSView {
 
     func showFailure(_ message: String) { root?.desktopNotice = message }
 
+    // Keep the same NSView in the stacking order until the new stream is bound.
+    func transfer(from old: MirrorSession, to new: MirrorSession) {
+        pane(for: old)?.session = new
+        restoreOrder = restoreOrder.map { $0 == old.id ? new.id : $0 }
+        hiddenForDesktop = hiddenForDesktop.map { $0 == old.id ? new.id : $0 }
+        if nextActivation == old.id { nextActivation = new.id }
+        if root?.selectedPaneID == old.id { root?.selectedPaneID = new.id }
+        refreshTitles()
+    }
+
     func attach(_ session: MirrorSession, video: MirrorMTKView) {
         guard session.isCurrent, session.desktopRoot === root else { return }
+        if let existing = pane(for: session) {
+            existing.replaceVideo(video)
+            if root?.activePane === session && canFocusVideo { window?.makeFirstResponder(video) }
+            refreshTitles()
+            return
+        }
         let rank = restoreOrder.firstIndex(of: session.id)
         let restoring = rank != nil
         let pane = DesktopPane(session: session, video: video, wasRestored: restoring)
@@ -402,7 +424,7 @@ final class DesktopCanvas: NSView {
 final class DesktopPane: NSView {
     weak var session: MirrorSession?
     let wasRestored: Bool
-    let video: MirrorMTKView
+    private(set) var video: MirrorMTKView
     var sizing: DesktopPaneSizing
     var aspect: CGFloat? { sizing.aspect }
     private let caption = NSTextField(labelWithString: "")
@@ -478,10 +500,22 @@ final class DesktopPane: NSView {
     override func mouseEntered(with event: NSEvent) { hoveringLights = true; refreshLights() }
     override func mouseExited(with event: NSEvent) { hoveringLights = false; refreshLights() }
 
+    func replaceVideo(_ view: MirrorMTKView) {
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.autoresizingMask = []
+        view.frame = video.frame
+        replaceSubview(video, with: view)
+        video = view
+    }
+
     func refresh(active: Bool) {
         guard let session, session.usesPanes else { return }
         let name = session.foregroundApp?.name ?? session.projection?.app.name ?? "应用"
-        caption.stringValue = session.isStreaming ? name : "\(name) · \(session.phase.rawValue)"
+        let detail = session.replacement?.message ?? (session.recoveringDesktop ? session.desktopRetry.message : session.phase.rawValue)
+        caption.stringValue = session.isStreaming
+            ? (session.decoderMode == .software ? "\(name) · 软件解码" : name)
+            : "\(name) · \(detail)"
+        caption.toolTip = "\(name) · \(session.decoderLabel)"
         self.active = active
         refreshLights()
         caption.textColor = .white.withAlphaComponent(active ? 0.94 : 0.56)
@@ -581,7 +615,8 @@ final class DesktopPane: NSView {
             }
             menu.addItem(withTitle: "窗口比例", action: nil, keyEquivalent: "").submenu = submenu
             menu.addItem(.separator())
-            menu.addItem(withTitle: "关闭此窗口", action: #selector(closePane), keyEquivalent: "").target = self
+            menu.addItem(withTitle: session.decoderLabel, action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: session.userStopTitle, action: #selector(closePane), keyEquivalent: "").target = self
         }
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }

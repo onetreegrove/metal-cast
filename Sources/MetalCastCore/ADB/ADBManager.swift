@@ -541,6 +541,15 @@ public actor ADBManager {
         return match
     }
 
+    /// Never persist this identifier. A reused Wi-Fi endpoint or a reboot
+    /// must not inherit a previous transport's active desktop.
+    public func desktopBootID(on device: ADBDevice) async throws -> UUID {
+        let output = try await appCommand(device, ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                                          timeout: 3)
+        guard let id = UUID(uuidString: output) else { throw ADBError.commandFailed("无法确认设备启动标识") }
+        return id
+    }
+
     public func activeAppUser(on device: ADBDevice) async throws -> Int {
         let target = try await installDevice(serial: device.serial, transportId: device.transportId)
         return try await currentAppUser(target)

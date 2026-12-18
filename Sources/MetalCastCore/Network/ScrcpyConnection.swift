@@ -435,8 +435,11 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 completion?(false)
                 return
             }
-            control.send(content: data, completion: .contentProcessed { error in
-                if let error { print("[ScrcpyConnection] Send failed: \(error)") }
+            control.send(content: data, completion: .contentProcessed { [weak self] error in
+                if let error {
+                    print("[ScrcpyConnection] Send failed: \(error)")
+                    self?.handleDisconnect()
+                }
                 completion?(error == nil)
             })
         }

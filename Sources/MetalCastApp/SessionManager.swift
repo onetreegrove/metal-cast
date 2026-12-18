@@ -177,6 +177,9 @@ public final class SessionManager: ObservableObject {
 
     @Published private(set) var packageOperations: Set<ADBDevice.ID> = []
     private var terminating = false
+    private(set) var macSleeping = false
+    private var wakeTask: Task<Void, Never>?
+    @Published private(set) var pendingDesktops: [String: Task<Void, Never>] = [:]
     private var focusedID: UUID?
     private var latestFocusRequest: UUID?
     private(set) var wirelessAliases: [String: String] = [:]
@@ -450,6 +453,7 @@ public final class SessionManager: ObservableObject {
     func isSwitchingToFull(_ device: ADBDevice) -> Bool { pendingFullSwitches[device.id] != nil }
 
     func stopSessions(for device: ADBDevice) {
+        cancelDesktopReturn(device.serial)
         if pendingFullSwitches.removeValue(forKey: device.id) != nil { objectWillChange.send() }
         for mirror in sessions(for: device) { mirror.stop() }
     }
@@ -633,6 +637,7 @@ public final class SessionManager: ObservableObject {
     }
 
     func appUserChanged(on device: ADBDevice, refresh: Bool = true) {
+        cancelDesktopReturn(device.serial)
         invalidateCatalog(on: device.id)
         for mirror in sessions(for: device) where !mirror.isFullDevice {
             mirror.stop(failure: ADBError.appUserChanged.localizedDescription)
@@ -697,9 +702,10 @@ public final class SessionManager: ObservableObject {
     }
 
     private func startOrFocus(device: ADBDevice, projection: AppProjection?, desktopHost: DesktopConfiguration? = nil,
-                              retry: (previous: MirrorSession, reason: VideoEncoderFailure)?) {
+                              retry: (previous: MirrorSession, reason: VideoEncoderFailure)?, returning: DesktopReturn? = nil) {
         guard !terminating, !isSwitchingToFull(device) else { return }
         guard projection?.desktop?.mode != .windows else { return } // Only a desktop can create pane streams.
+        cancelDesktopReturn(device.serial)
         let key = MirrorSessionKey(device, projection: projection, desktopHost: desktopHost != nil)
         if let existing = sessions[key] {
             latestFocusRequest = existing.id
@@ -761,7 +767,10 @@ public final class SessionManager: ObservableObject {
         let mirror = MirrorSession(device: device, generation: generation, options: settings, projection: target,
                                    initiallyMuted: retry?.previous.isAudioMuted ?? (autoMuteAdditionalWindows && !sessions.isEmpty),
                                    owner: self, retryReason: retry?.reason, desktopHost: desktopHost,
-                                   server: retry?.previous.server)
+                                   server: returning?.server ?? retry?.previous.server)
+        mirror.returningDesktop = returning
+        if let returning { mirror.returnRetry = returning.budget }
+        mirror.recoveryFrame = returning?.frame
         failures[device.id] = nil
         if retry == nil || latestFocusRequest == retry?.previous.id { latestFocusRequest = mirror.id }
         sessions[key] = mirror
@@ -827,7 +836,103 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    func cancelDesktopReturn(_ serial: String) {
+        if let task = pendingDesktops.removeValue(forKey: serial) { task.cancel() }
+    }
+
+    private func waitForDesktop(_ request: DesktopReturn) {
+        let serial = request.original.serial
+        guard !terminating, pendingDesktops[serial] == nil else { return }
+        pendingDesktops[serial] = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.pendingDesktops[serial] = nil } }
+            let deadline = SuspendingClock.now + .seconds(60)
+            var delay = request.budget.delay
+            while !Task.isCancelled, SuspendingClock.now < deadline {
+                do { try await Task.sleep(for: delay) } catch { return }
+                delay = .seconds(1)
+                guard let self, !terminating, !Task.isCancelled, SuspendingClock.now < deadline else { return }
+                guard !macSleeping, !sessions.values.contains(where: { $0.device.serial == serial }),
+                      let target = DesktopReturn.candidate(for: request.original, in: devices),
+                      canChooseApp(on: target) else { continue }
+                let expected = generation
+                do {
+                    let boot = try await appService.desktopBootID(on: target)
+                    let user = try await appService.activeAppUser(on: target)
+                    guard !Task.isCancelled, !terminating, SuspendingClock.now < deadline else { return }
+                    guard !macSleeping, generation == expected, canChooseApp(on: target),
+                          DesktopReturn.candidate(for: request.original, in: devices) == target else { continue }
+                    guard boot == request.bootID, user == request.user else {
+                        failures[target.id] = "设备启动标识或 Android 用户已变化，已取消桌面重连"
+                        return
+                    }
+                    pendingDesktops[serial] = nil
+                    failures[request.original.id] = nil
+                    startOrFocus(device: target, projection: request.projection, desktopHost: request.host,
+                                 retry: nil, returning: request)
+                    return
+                } catch {
+                    // An online transport can precede the Android shell becoming ready.
+                }
+            }
+        }
+    }
+
+    func systemWillSleep() {
+        macSleeping = true
+        wakeTask?.cancel()
+    }
+
+    func systemDidWake() {
+        macSleeping = false
+        wakeTask?.cancel()
+        guard !terminating, !pendingDesktops.isEmpty || sessions.values.contains(where: \.isDesktop) else { return }
+        wakeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard let self, !Task.isCancelled else { return }
+            if deviceTracker != nil {
+                await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
+            }
+            for root in Array(sessions.values) where root.isDesktop && root.isStreaming && root.isCurrent {
+                guard !Task.isCancelled, !terminating, let user = root.desktopUser else { return }
+                let current = try? await appService.activeAppUser(on: root.device)
+                guard !Task.isCancelled, root.isCurrent else { continue }
+                if let current, current != user {
+                    appUserChanged(on: root.device)
+                    continue
+                }
+                for pane in root.desktopPanes { pane.checkAfterWake() }
+            }
+        }
+    }
+
+    // Retire the old transport completely before allocating the next one.
+    // Late socket, process and decoder callbacks still refer to the old UUID.
+    private func replaceStream(_ old: MirrorSession, retry: DesktopRetry) -> Bool {
+        guard isBound(old), canChooseApp(on: old.device), let target = old.projection, old.isDesktop else { return false }
+        let new = MirrorSession(device: old.device, generation: generation, options: old.options, projection: target,
+                                initiallyMuted: old.isAudioMuted, owner: self, server: old.server)
+        new.inheritRecovery(retry, from: old)
+        if let parent = old.desktopParent {
+            guard parent.isCurrent, let canvas = parent.canvas,
+                  let index = parent.desktopChildren.firstIndex(where: { $0 === old }) else { return false }
+            new.desktopParent = parent
+            parent.desktopChildren[index] = new
+            canvas.transfer(from: old, to: new)
+        } else {
+            sessions[old.key] = new
+            if focusedID == old.id { focusedID = nil }
+            if latestFocusRequest == old.id { latestFocusRequest = new.id }
+            updateClipboardOwner()
+        }
+        new.start { await $0.launchReplacement(present: $0.presentWindow) }
+        return true
+    }
+
     func didFinish(_ mirror: MirrorSession, failure: String?) {
+        if let retry = mirror.replacement {
+            if failure == nil, replaceStream(mirror, retry: retry) { return }
+            mirror.desktopParent?.canvas?.detach(mirror)
+        }
         if let parent = mirror.desktopParent {
             parent.desktopChildren.removeAll { $0 === mirror }
             if parent.isCurrent {
@@ -883,6 +988,9 @@ public final class SessionManager: ObservableObject {
 
     func stopAllAndAwaitCleanup(timeout: TimeInterval = 2) async {
         terminating = true
+        wakeTask?.cancel()
+        for task in pendingDesktops.values { task.cancel() }
+        pendingDesktops.removeAll()
         pendingFullSwitches.removeAll()
         discardEncoderProbes(except: [])
         for read in catalogReads.values { read.cancel() }
@@ -957,6 +1065,9 @@ public final class SessionManager: ObservableObject {
         }
         let online = Set(list.filter { $0.state == .device }.map(\.id))
         let retained = self.generation == generation ? online : []
+        for root in sessions.values where isBound(root) && !retained.contains(root.device.id) {
+            if let request = DesktopReturn(root) { waitForDesktop(request) }
+        }
         discardEncoderProbes(except: retained)
         pendingFullSwitches = pendingFullSwitches.filter { retained.contains($0.key) }
         for id in Set(appLists.keys).union(catalogReads.keys).subtracting(retained) {

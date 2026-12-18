@@ -41,6 +41,40 @@ struct MediaTests {
         return try Data(contentsOf: url)
     }
 
+    @Test("Software fallback creates a new session and produces an actual H.264 frame")
+    func softwareDecode() throws {
+        let decoder = VTDecoder(softwareOnly: true)
+        defer { decoder.invalidate() }
+        let frame = DispatchSemaphore(value: 0)
+        let mode = DispatchSemaphore(value: 0)
+        decoder.onModeChanged = { if $0 == .software { mode.signal() } }
+        decoder.onPixelBuffer = { _ in frame.signal() }
+        let parser = AnnexBParser(codec: .h264)
+        parser.onFormatDescription = { decoder.updateFormatDescription($0) }
+        parser.onSampleBuffer = { decoder.decode(sampleBuffer: $0) }
+        parser.parsePacket(try fixture(.h264, 1))
+        #expect(mode.wait(timeout: .now() + 2) == .success)
+        #expect(frame.wait(timeout: .now() + 2) == .success)
+    }
+
+    @Test("VideoToolbox reports one failure for a bad codec, even across repeated format changes")
+    func creationFailure() throws {
+        let decoder = VTDecoder()
+        let failure = DispatchSemaphore(value: 0)
+        decoder.onFailure = { _ in failure.signal() }
+        var format: CMVideoFormatDescription?
+        let result = CMVideoFormatDescriptionCreate(allocator: nil, codecType: 0x7A7A7A7A, width: 64,
+                                                    height: 64, extensions: nil, formatDescriptionOut: &format)
+        try #require(result == noErr)
+        let unsupported = try #require(format)
+        decoder.updateFormatDescription(unsupported)
+        decoder.updateFormatDescription(unsupported)
+        decoder.invalidate()
+        decoder.updateFormatDescription(unsupported)
+        #expect(failure.wait(timeout: .now()) == .success)
+        #expect(failure.wait(timeout: .now()) == .timedOut)
+    }
+
     @Test("One packet produces one length-prefixed sample", arguments: [VideoCodec.h264, .h265], [1, 4])
     func packet(codec: VideoCodec, slices: Int) throws {
         let parser = AnnexBParser(codec: codec)

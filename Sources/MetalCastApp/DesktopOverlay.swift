@@ -207,7 +207,11 @@ private struct DesktopWindowPreview: View {
                 .frame(height: height).clipShape(RoundedRectangle(cornerRadius: 10))
                 HStack {
                     DesktopIcon(app: app, device: pane.device, adb: workspace.owner.appService, cache: workspace.owner.desktopIcons, size: 24)
-                    Text(pane.foregroundApp?.name ?? app.name).lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pane.foregroundApp?.name ?? app.name).lineLimit(1)
+                        Text(pane.recoveringDesktop ? pane.desktopRetry.message : pane.decoderLabel)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                     Spacer()
                     if pane.isPaneMinimized { Text("已最小化").font(.caption) }
                     else if pane === workspace.root.activePane { Image(systemName: "checkmark.circle.fill") }

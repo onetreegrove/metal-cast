@@ -135,6 +135,20 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var projection: AppProjection?
     let desktopHost: DesktopConfiguration?
     private var hostUser: Int?
+    private(set) var desktopBootID: UUID?
+    private var bootCheck: Task<Void, Never>?
+    var returningDesktop: DesktopReturn?
+    var returnRetry = DesktopRetry()
+
+    private func rememberDesktopBoot() {
+        guard bootCheck == nil, desktopBootID == nil else { return }
+        returnRetry.connected()
+        bootCheck = Task { [weak self, adb, device] in
+            let id = try? await adb.desktopBootID(on: device)
+            guard let self, isCurrent, !Task.isCancelled else { return }
+            desktopBootID = id
+        }
+    }
     var desktopUser: Int? { isDesktop ? hostUser ?? projection?.app.space.user : nil }
     var key: MirrorSessionKey { MirrorSessionKey(device, projection: projection, desktopHost: desktopHost != nil) }
     var isDesktop: Bool { desktopHost != nil || projection?.desktop != nil }
@@ -205,11 +219,18 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
         mirrorWindowController?.setDesktopFrameRate(for: desktopVisibility)
         let needsKeyFrame = desktopVideoGate.setSuspended(desktopVisibility.suspended)
-        desktopEncoder.update(desktopVisibility, needsKeyFrame: needsKeyFrame) { [weak self] message in
+        let mode: DesktopVisibility = decoderMode == .software && desktopVisibility == .foreground ? .background : desktopVisibility
+        desktopEncoder.update(mode, needsKeyFrame: needsKeyFrame) { [weak self] message in
             guard let self, isCurrent, isStreaming else { return }
             connection?.sendControlMessage(message)
         }
-        if desktopVisibility.suspended { scheduleDesktopReclaim() }
+        if desktopVisibility.suspended {
+            desktopHealth = DesktopHealth()
+            scheduleDesktopReclaim()
+        } else if probeOnShow {
+            probeOnShow = false
+            checkAfterWake(requestFrame: !needsKeyFrame)
+        }
     }
 
     private func watchDesktopMemory() {
@@ -258,6 +279,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard isCurrent, isStreaming, desktopVisibility.suspended, let decoder = currentDecoder else { return }
         desktopVideoGate.detach()
         currentDecoder = nil
+        decoderMode = nil
         decoder.invalidateAsync()
         mirrorWindowController?.releaseDesktopFrames()
         reclaimTask = nil
@@ -265,8 +287,27 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     @discardableResult
     private func installDecoder(in controller: MirrorWindowController) -> VTDecoder {
-        let decoder = VTDecoder()
-        let gate = desktopParent == nil ? nil : desktopVideoGate
+        let decoder = VTDecoder(softwareOnly: softwareOnly)
+        let gate = isDesktop ? desktopVideoGate : nil
+        decoder.onModeChanged = { [weak self, weak decoder] mode in
+            Task { @MainActor in
+                guard let self, let decoder, self.isCurrent, self.currentDecoder === decoder,
+                      self.decoderMode != mode else { return }
+                self.decoderMode = mode
+                if self.desktopParent != nil {
+                    if self.isStreaming { self.applyDesktopVisibility() }
+                    self.canvas?.refreshTitles()
+                }
+            }
+        }
+        if isDesktop {
+            decoder.onFailure = { [weak self, weak decoder] status in
+                Task { @MainActor in
+                    guard let self, let decoder, self.currentDecoder === decoder else { return }
+                    self.recoverDecoder("VideoToolbox 错误 \(status)")
+                }
+            }
+        }
         decoder.onPixelBuffer = { [weak controller, weak decoder] buffer in
             if let gate, let decoder {
                 gate.deliver(from: decoder) { controller?.renderFrame(buffer) }
@@ -285,6 +326,81 @@ final class MirrorSession: ObservableObject, Identifiable {
         currentDecoder = decoder
         gate?.install(decoder)
         return decoder
+    }
+
+    func checkAfterWake(requestFrame: Bool = true) {
+        guard isCurrent, isDesktop, projection != nil, isStreaming else { return }
+        if desktopVisibility.suspended { probeOnShow = true; return }
+        desktopHealth.probe()
+        if requestFrame { connection?.sendControlMessage(.resetVideo) }
+    }
+
+    private func checkDesktopHealth() {
+        guard owner?.macSleeping == false, instanceTask == nil else {
+            desktopHealth = DesktopHealth()
+            return
+        }
+        switch desktopHealth.check(frameProgress, hidden: desktopVisibility.suspended) {
+        case .decoder: recoverDecoder("持续收包但解码没有进展")
+        case .reconnect: serverFailed("唤醒后未收到新画面")
+        case .none: break
+        }
+    }
+
+    func recoverDecoder(_ reason: String) {
+        guard isCurrent, isDesktop, projection != nil, let decoder = currentDecoder,
+              let controller = mirrorWindowController else { return }
+        if isStreaming && desktopVisibility.suspended {
+            probeOnShow = true
+            releaseDesktopVideo()
+            return
+        }
+        if softwareOnly || decoderMode == .software {
+            if !recoverStream(reason, lowerCodec: true) { stop(failure: "解码恢复失败，\(reason)") }
+            return
+        }
+        // Keep the virtual screen and application alive. A decoder cannot
+        // inherit its predecessor's reference frames, even on a static screen.
+        softwareOnly = true
+        desktopVideoGate.detach()
+        currentDecoder = nil
+        decoderMode = nil
+        decoder.invalidateAsync()
+        installDecoder(in: controller)
+        _ = desktopVideoGate.setSuspended(false)
+        desktopHealth = DesktopHealth()
+        desktopHealth.probe()
+        connection?.sendControlMessage(.resetVideo)
+        codecNotice = "\(reason)，此窗口改用软件解码"
+        desktopRoot.mirrorWindowController?.desktopWorkspace?.record(projection?.app.name ?? "远程桌面",
+            codecNotice ?? reason, symbol: "cpu")
+    }
+
+    @discardableResult
+    private func recoverStream(_ detail: String, lowerCodec: Bool) -> Bool {
+        guard let owner, isCurrent, isDesktop, projection != nil, owner.canChooseApp(on: device),
+              let next = desktopRetry.next() else { return false }
+        if lowerCodec, options.selectedCodec == "h265", owner.videoEncoders[device.id]?.h264 != false {
+            options.selectedCodec = "h264"
+        }
+        replacement = next
+        if desktopParent == nil { recoveryFrame = mirrorWindowController?.window?.frame ?? recoveryFrame }
+        desktopRoot.mirrorWindowController?.desktopWorkspace?.record(projection?.app.name ?? "远程桌面",
+            "\(detail)，\(next.message)", symbol: "arrow.clockwise")
+        beginStop(failure: nil, closeApp: false)
+        return true
+    }
+
+    func inheritRecovery(_ retry: DesktopRetry, from previous: MirrorSession) {
+        desktopRetry = retry
+        statusMessage = retry.message
+        presentWindow = previous.presentWindow
+        recoveryFrame = previous.recoveryFrame
+        desktopBootID = previous.desktopBootID
+        returnRetry = previous.returnRetry
+        isPaneMinimized = previous.isPaneMinimized
+        isPaneMaximized = previous.isPaneMaximized
+        desktopLaunchOrientation = previous.desktopLaunchOrientation
     }
 
     private var lastMuMuInput: ContinuousClock.Instant?
@@ -362,13 +478,21 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var desktopUpload: Task<Void, Error>?
     private(set) var presentWindow = true
     private var currentDecoder: VTDecoder?
+    @Published private(set) var decoderMode: VTDecoder.Mode?
+    private(set) var softwareOnly = false
+    var desktopRetry = DesktopRetry()
+    var recoveryLaunching = false
+    private(set) var replacement: DesktopRetry?
+    var recoveryFrame: CGRect?
+    private var desktopHealth = DesktopHealth()
+    private var probeOnShow = false
     private var audioPlayer: AudioPlayer?
     private(set) var connection: ScrcpyConnection?
     private(set) var mirrorWindowController: MirrorWindowController?
 
     var isStreaming: Bool { phase == .streaming }
     var restartPending: Bool { phase == .stopping && owner?.hasPendingRestart(self) == true }
-    var canStop: Bool { phase != .stopping || restartPending }
+    var canStop: Bool { phase != .stopping || restartPending || replacement != nil }
     var isCurrent: Bool { phase != .stopping && owner?.isBound(self) == true }
     var canControl: Bool {
         isStreaming && isCurrent && !options.readOnlyMode && instanceTask == nil && displayLease?.isValid != false
@@ -697,7 +821,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     private func pollDesktop(user: Int) async {
         let panes = desktopPanes.filter { $0.isCurrent && $0.instanceTask == nil && $0.displayID != nil }
-        guard !panes.isEmpty else { return }
+        guard !panes.isEmpty, owner?.macSleeping == false else { return }
         let checkedAt = ContinuousClock.now
         var states = [Int: DesktopActivities]()
         do {
@@ -892,8 +1016,12 @@ final class MirrorSession: ObservableObject, Identifiable {
     func serverFailed(_ detail: String) {
         guard isCurrent else { return }
         let failure = hasReceivedFirstFrame ? nil : startupLog.videoFailure
-        if let failure, owner?.retryWithH264(self, reason: failure) == true { return }
-        let prefix = hasReceivedFirstFrame ? "" : (retryReason?.fallbackNotice ?? "")
+        if isDesktop, projection != nil, isStreaming || recoveringDesktop || (failure != nil && options.selectedCodec == "h265") {
+            if recoverStream(detail, lowerCodec: failure != nil) { return }
+        }
+        if !isDesktop, let failure, owner?.retryWithH264(self, reason: failure) == true { return }
+        let exhausted = isDesktop && desktopRetry.next() == nil
+        let prefix = exhausted ? "多次重连失败，已停止重试。" : (hasReceivedFirstFrame ? "" : (retryReason?.fallbackNotice ?? ""))
         stop(failure: prefix + (failure?.message(codec: options.selectedCodec) ?? detail))
     }
 
@@ -903,6 +1031,10 @@ final class MirrorSession: ObservableObject, Identifiable {
         do {
             let user = try await adb.activeAppUser(on: device)
             guard isCurrent, !Task.isCancelled else { return }
+            if let expected = returningDesktop?.user, expected != user {
+                owner?.appUserChanged(on: device)
+                return
+            }
             hostUser = user
             let controller = MirrorWindowController(
                 serial: device.serial, deviceName: title, desktopHost: configuration,
@@ -910,6 +1042,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             )
             mirrorWindowController = controller
             controller.bind(to: self)
+            returningDesktop = nil
             controller.setAlwaysOnTop(options.alwaysOnTop)
             controller.onClose = { [weak self] in self?.stop() }
             watchDesktopMemory()
@@ -982,7 +1115,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             // 2. 构建解码流水线与音频输出
             let targetVideoCodec: VideoCodec = (options.selectedCodec == "h265") ? .h265 : .h264
             let parser = AnnexBParser(codec: targetVideoCodec)
-            let gate = desktopParent == nil ? nil : desktopVideoGate
+            let gate = isDesktop ? desktopVideoGate : nil
             var localAudioPlayer: AudioPlayer?
             if options.isAudioEnabled {
                 let player = AudioPlayer()
@@ -1060,6 +1193,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             )
             self.mirrorWindowController = winController
             winController.bind(to: self)
+            if let recoveryFrame { winController.window?.setFrame(recoveryFrame, display: false) }
             winController.setAlwaysOnTop(options.alwaysOnTop)
             applyLiveOptions(liveOptions)
             updateKeyMapProfile()
@@ -1234,6 +1368,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                           let self,
                           self.isCurrent else { break }
                     guard self.isStreaming else { continue }
+                    if self.isDesktop { self.checkDesktopHealth() }
                     let snap = telemetryAccumulator.snapshotAndResetWindow()
                     var next = self.liveTelemetry
                     next.fps = snap.fps
@@ -1252,6 +1387,8 @@ final class MirrorSession: ObservableObject, Identifiable {
             guard isCurrent else { return }
             if case ADBError.appUserChanged = error {
                 owner?.appUserChanged(on: device)
+            } else if recoveringDesktop {
+                serverFailed("重新连接失败，\(error.localizedDescription)")
             } else {
                 stop(failure: "启动失败，\(error.localizedDescription)")
             }
@@ -1332,19 +1469,23 @@ final class MirrorSession: ObservableObject, Identifiable {
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .streaming
-        if isDesktop { mirrorWindowController?.scheduleDesktopResize() }
+        if isDesktop {
+            desktopRetry.connected()
+            desktopRoot.rememberDesktopBoot()
+            mirrorWindowController?.scheduleDesktopResize()
+        }
         updateStreamingStatus()
         if let desktopParent, let app = projection?.app {
             // Even minimized restores need a decoded first frame to finish startup.
             applyDesktopVisibility()
             canvas?.refreshTitles()
-            desktopParent.mirrorWindowController?.desktopWorkspace?.record(app.name, "已打开窗口", symbol: "macwindow")
+            desktopParent.mirrorWindowController?.desktopWorkspace?.record(app.name, desktopRetry.attempt == 0 ? "已打开窗口" : "连接已恢复", symbol: "macwindow")
         }
         if presentWindow, let owner {
             let frames = owner.sessions.values.compactMap { other in
                 other !== self && other.isStreaming ? other.mirrorWindowController?.window?.frame : nil
             }
-            mirrorWindowController?.avoidOverlap(with: frames)
+            if recoveryFrame == nil { mirrorWindowController?.avoidOverlap(with: frames) }
             if owner.mayTakeFocus(self) {
                 focus()
             } else {
@@ -1382,6 +1523,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     var userStopTitle: String {
+        if replacement != nil || recoveringDesktop { return "取消重连" }
         if restartPending { return "取消重启" }
         if phase == .starting { return "取消连接" }
         if phase == .stopping { return "停止中" }
@@ -1418,6 +1560,10 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func stop(failure: String? = nil) {
         appStopTask?.cancel()
+        if replacement != nil {
+            replacement = nil
+            desktopParent?.canvas?.detach(self)
+        }
         beginStop(failure: failure, closeApp: false)
     }
 
@@ -1456,12 +1602,14 @@ final class MirrorSession: ObservableObject, Identifiable {
             desktopEncoder.cancel()
             desktopVideoGate.detach()
         }
-        desktopParent?.canvas?.detach(self)
+        if replacement == nil { desktopParent?.canvas?.detach(self) }
+        else { desktopParent?.canvas?.refreshTitles() }
         hasControlChannel = false
         let launch = launchTask
         launchTask = nil
         launch?.cancel()
         desktopUpload?.cancel()
+        bootCheck?.cancel()
         let instance = instanceTask
         instance?.cancel()
         startupTimeout?.cancel()

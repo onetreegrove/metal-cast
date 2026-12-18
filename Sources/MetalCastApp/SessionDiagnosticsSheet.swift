@@ -130,7 +130,7 @@ struct SessionDiagnosticsSheet: View {
             .init(id: 1, title: "1. ADB 传输通道", detail: online ? transport : "连接已变化", tone: online ? .success : .danger),
             .init(id: 2, title: "2. Android 用户与分身空间", detail: active ? spaceText : "已停止", tone: active ? spaceTone : .neutral),
             .init(id: 3, title: "3. 目标显示屏幕", detail: active ? displayText : "已停止", tone: active ? displayTone : .neutral),
-            .init(id: 4, title: "4. VideoToolbox 解码", detail: "\(t.codecName) · 收包 \(age(progress.video)) · 解码 \(age(progress.decoded))",
+            .init(id: 4, title: "4. VideoToolbox 解码", detail: "\(t.codecName) · \(mirror.decoderLabel) · 收包 \(age(progress.video)) · 解码 \(age(progress.decoded))",
                   tone: inactive ? .neutral : (decoded ? .success : .warning)),
             .init(id: 5, title: "5. Metal 画面呈现", detail: "最近呈现 \(age(progress.presented))",
                   tone: inactive ? .neutral : (flow == .flowing ? .success : .warning)),
