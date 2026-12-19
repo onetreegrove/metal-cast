@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct TaskSwitcherView: View {
     @ObservedObject var model: TaskSwitcherModel
+    @ObservedObject private var iconCache = AppIconCache.shared
     var isPopover = false
     @FocusState private var searchFocused: Bool
     @State private var hoveredID: String?
@@ -234,14 +235,22 @@ struct TaskSwitcherView: View {
         } label: {
             VStack(spacing: 4) {
                 ZStack(alignment: .bottomTrailing) {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: item.color))
-                        .frame(width: 28, height: 28)
-                        .overlay(
-                            Text(item.initial)
-                                .font(.system(size: 12.5, weight: .bold))
-                                .foregroundStyle(.white)
-                        )
+                    if let icon = iconCache.icon(for: item.packageName, versionCode: item.versionCode) {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(nsColor: item.color))
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Text(item.initial)
+                                    .font(.system(size: 12.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                            )
+                    }
                     if item.isRunning {
                         Circle()
                             .fill(MCTheme.success)
@@ -249,6 +258,9 @@ struct TaskSwitcherView: View {
                             .overlay(Circle().strokeBorder(MCTheme.sidebarBackground, lineWidth: 1.5))
                             .offset(x: 2, y: 2)
                     }
+                }
+                .onAppear {
+                    iconCache.loadIfNeeded(packageName: item.packageName, versionCode: item.versionCode, user: item.userId, device: model.device)
                 }
                 Text(item.name)
                     .font(.system(size: 10))
@@ -313,6 +325,12 @@ struct TaskSwitcherView: View {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                     )
+            } else if let icon = iconCache.icon(for: item.packageName, versionCode: item.versionCode) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 34, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             } else {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(Color(nsColor: item.color))
@@ -405,6 +423,9 @@ struct TaskSwitcherView: View {
         }
         .onTapGesture {
             model.switchOrLaunch(item)
+        }
+        .onAppear {
+            iconCache.loadIfNeeded(packageName: item.packageName, versionCode: item.versionCode, user: item.userId, device: model.device)
         }
         .help("\(item.name) · \(item.packageName) · user \(item.userId)")
         .contextMenu {

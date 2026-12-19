@@ -318,11 +318,28 @@ struct AppManagerView: View {
 private struct AppManagerRow: View {
     let app: AndroidApp
     @ObservedObject var model: AppManagerModel
+    @ObservedObject private var iconCache = AppIconCache.shared
     let unavailable: Bool
     @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 12) {
+            if let icon = iconCache.icon(for: app.packageName, versionCode: app.versionCode) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 28, height: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(MCTheme.controlWell)
+                    .frame(width: 28, height: 28)
+                    .overlay(
+                        Text(String(app.name.prefix(1)).uppercased())
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(MCTheme.textSecondary)
+                    )
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(app.name)
@@ -363,6 +380,11 @@ private struct AppManagerRow: View {
         .frame(height: 52)
         .background(hovering ? MCTheme.hoverFill : Color.clear)
         .contentShape(Rectangle())
+        .onAppear {
+            if app.canLaunch {
+                iconCache.loadIfNeeded(packageName: app.packageName, versionCode: app.versionCode, user: app.space.user, device: model.device)
+            }
+        }
         .onHover { hovering = $0 }
         .contextMenu { actions }
         .help("\(app.title) · 用户 \(app.space.user) · \(app.packageName)")

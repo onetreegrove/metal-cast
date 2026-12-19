@@ -17,6 +17,7 @@ struct TaskDisplayItem: Identifiable, Equatable {
     let isProtectedSystem: Bool
     let isStoppedRecent: Bool
     let relativeActiveText: String?
+    let versionCode: String?
 }
 
 @MainActor
@@ -606,7 +607,8 @@ final class TaskSwitcherModel: ObservableObject {
                 isPinned: pinnedIDs.contains(task.id),
                 isProtectedSystem: task.isProtectedSystem,
                 isStoppedRecent: !task.isRunning,
-                relativeActiveText: Self.formatInactive(task.inactiveSeconds)
+                relativeActiveText: Self.formatInactive(task.inactiveSeconds),
+                versionCode: app.versionCode
             )
         }
         let short = Self.fallbackName(for: task.packageName)
@@ -625,7 +627,8 @@ final class TaskSwitcherModel: ObservableObject {
             isPinned: pinnedIDs.contains(task.id),
             isProtectedSystem: task.isProtectedSystem,
             isStoppedRecent: !task.isRunning,
-            relativeActiveText: Self.formatInactive(task.inactiveSeconds)
+            relativeActiveText: Self.formatInactive(task.inactiveSeconds),
+            versionCode: nil
         )
     }
 
@@ -647,7 +650,8 @@ final class TaskSwitcherModel: ObservableObject {
             isPinned: pinnedIDs.contains(app.id),
             isProtectedSystem: task?.isProtectedSystem ?? (app.packageName == "com.android.systemui"),
             isStoppedRecent: task.map { !$0.isRunning } ?? false,
-            relativeActiveText: Self.formatInactive(task?.inactiveSeconds)
+            relativeActiveText: Self.formatInactive(task?.inactiveSeconds),
+            versionCode: app.versionCode
         )
     }
 
@@ -667,7 +671,8 @@ final class TaskSwitcherModel: ObservableObject {
             isPinned: isPinned,
             isProtectedSystem: packageName == "com.android.systemui",
             isStoppedRecent: false,
-            relativeActiveText: nil
+            relativeActiveText: nil,
+            versionCode: nil
         )
     }
 
