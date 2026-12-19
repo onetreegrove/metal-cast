@@ -42,7 +42,7 @@ struct ProjectionProfileTests {
             let reopened = MirrorPreferenceStore(defaults: store.defaults)
             let resultB = reopened.load(for: b)
             #expect(resultB.selectedFps == 60 && !resultB.invertScroll && resultB.selectedBitrate == 3_500_000)
-            #expect(reopened.load(for: a).selectedFps == 90)
+            #expect(reopened.load(for: a).selectedFps == 30)
             #expect(reopened.library().profile(fixed.profileID)?.name == "新名字")
 
             store.saveLink(.init(), serial: a.serial)

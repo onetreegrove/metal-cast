@@ -590,6 +590,10 @@ public final class SessionManager: ObservableObject {
         appLists = appLists.filter { online.contains($0.key) }
         self.generation = generation
         self.devices = list
+        if statusMessage.hasPrefix("扫描完成: 发现 ") {
+            let onlineCount = list.filter { $0.state == .device }.count
+            statusMessage = onlineCount > 0 ? "就绪 · 已连接 \(onlineCount) 台设备" : "扫描完成: 发现 \(list.count) 台设备"
+        }
         for model in appManagers.objectEnumerator()?.allObjects as? [AppManagerModel] ?? [] where !model.isConnected {
             model.close()
             appManagers.removeObject(forKey: model.device.id as NSString)

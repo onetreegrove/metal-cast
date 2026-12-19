@@ -679,7 +679,7 @@ public struct DashboardView: View {
         MCCard(padding: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Text("整机专属工具")
+                    Text("专属工具")
                         .font(.system(size: 13.5, weight: .bold))
                         .foregroundColor(MCTheme.textPrimary)
                     Spacer()
@@ -852,7 +852,7 @@ public struct DashboardView: View {
                     mirror.ownsClipboard ? "双向剪贴板同步中" : "剪贴板同步已暂停",
                     tone: mirror.ownsClipboard ? .success : .neutral
                 )
-                Text("多窗口时仅当前焦点且可控的整机窗口与 Mac 自动同步。")
+                Text("多窗口时仅当前焦点且可控的窗口与 Mac 自动同步。")
                     .font(.system(size: 12))
                     .foregroundColor(MCTheme.textSecondary)
             }
@@ -1077,7 +1077,7 @@ public struct DashboardView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text("整机主屏")
+                        Text("主屏")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                             .lineLimit(1)

@@ -87,7 +87,7 @@ extension MirrorPreferenceStore {
         if hasFull {
             var values = ProjectionValues.full(full)
             values.readOnly = false
-            result.put(.init(name: "原整机设置", detail: "从旧版全局设置迁移", values: values))
+            result.put(.init(name: "原默认设置", detail: "从旧版全局设置迁移", values: values))
         }
         result.restore()
 

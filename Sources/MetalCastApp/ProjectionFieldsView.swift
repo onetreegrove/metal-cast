@@ -131,7 +131,7 @@ struct ProjectionFieldsView: View {
     }
 
     @ViewBuilder private var display: some View {
-        card { choices("整机采集方向", \.orientation, MirrorCaptureOrientation.allCases, name: { $0.title }) }
+        card { choices("采集方向", \.orientation, MirrorCaptureOrientation.allCases, name: { $0.title }) }
         card {
             toggle("默认置顶", \.top)
             Divider()
@@ -169,7 +169,7 @@ struct ProjectionFieldsView: View {
 
     @ViewBuilder private var input: some View {
         card {
-            toggle("整机只读", \.readOnly)
+            toggle("只读模式", \.readOnly)
             Divider()
             toggle("双向剪贴板同步", \.sync, disabled: readOnly)
             Divider()

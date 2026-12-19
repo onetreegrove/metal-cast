@@ -143,7 +143,7 @@ struct SessionDiagnosticsSheet: View {
                     .frame(width: 38, height: 38)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(mirror.device.model ?? "Android") · 整机主屏")
+                        Text("\(mirror.device.model ?? "Android") · 主屏")
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(MCTheme.textPrimary)
                         Text("\(mirror.device.mirrorTitle) · \(mirror.device.serial)")

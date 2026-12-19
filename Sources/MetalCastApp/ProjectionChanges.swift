@@ -12,7 +12,7 @@ struct ProjectionImpact {
         let changesByField = fields.map { "\($0.name)  \($0.describe(before)) → \($0.describe(after))" }
         changes.append(label + "\n" + changesByField.joined(separator: "，"))
         if after.sync == true && after.readOnly != true && (before.sync != true || before.readOnly == true) {
-            warnings.insert("有焦点的整机窗口将双向同步剪贴板。")
+            warnings.insert("有焦点的投屏窗口将双向同步剪贴板。")
         }
         if after.audio == true && after.audioSource == .mic && (before.audio != true || before.audioSource != .mic) {
             warnings.insert("下次投屏将使用手机麦克风，可能采集周围声音。")
