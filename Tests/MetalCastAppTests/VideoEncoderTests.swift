@@ -24,24 +24,19 @@ struct VideoEncoderTests {
             try #require(supported.h264 || supported.h265)
             manager.selectedDevice = device
             manager.options.applyPreset(.smooth)
-            manager.appOptions.applyPreset(.smooth)
-            for projection in [nil, AppProjection(app: app)] {
-                manager.startOrFocus(device: device, projection: projection)
-                let mirror = try #require(manager.session(for: device, app: projection?.app))
-                let ready = await mirror.prepareVideoCodec()
-                try #require(ready)
-                #expect(mirror.options.selectedCodec == (supported.h265 ? "h265" : "h264"))
-                let mode = projection == nil ? "full" : "app"
-                print("[VideoEncoderProbe] \(device.mirrorTitle) H.264=\(supported.h264) H.265=\(supported.h265) \(mode)=\(mirror.liveTelemetry.codecName)")
-                mirror.stop()
-                await mirror.cleanupTask?.value
-            }
+            manager.startOrFocus(device: device)
+            let mirror = try #require(manager.session(for: device))
+            let ready = await mirror.prepareVideoCodec()
+            try #require(ready)
+            #expect(mirror.options.selectedCodec == (supported.h265 ? "h265" : "h264"))
+            print("[VideoEncoderProbe] \(device.mirrorTitle) H.264=\(supported.h264) H.265=\(supported.h265) full=\(mirror.liveTelemetry.codecName)")
+            mirror.stop()
+            await mirror.cleanupTask?.value
         }
     }
 
     private let phone = ADBDevice(serial: "encoder-test", state: .device, transportId: "7")
     private let peer = ADBDevice(serial: "other", state: .device, transportId: "8")
-    private let app = AndroidApp(packageName: "com.demo.video", name: "Video", isSystem: false)!
 
     private func withManager(
         render: Bool = false,
@@ -168,19 +163,16 @@ struct VideoEncoderTests {
         }
     }
 
-    @Test("A split fatal log retries the same app once and leaves its peer, permissions and defaults alone")
-    func retryApp() async throws {
+    @Test("A split fatal log retries once with H.264 and leaves peer devices and defaults alone")
+    func retryFullDevice() async throws {
         try await withManager { manager, _ in
-            let before = manager.appOptions
-            var saved = AppMirrorOverrides(closePolicy: .ask, allowClipboardPaste: true)
-            saved.applyPreset(.smooth)
-            manager.preferences.saveOverrides(saved, for: app, on: peer)
-            let target = AppProjection(app: app, screen: .muMuNative, restartDisplay: 12)
-            let sibling = try #require(AndroidApp(packageName: "com.demo.peer", name: "Peer", isSystem: false))
-            manager.startOrFocus(device: peer, projection: AppProjection(app: sibling))
-            let other = try #require(manager.session(for: peer, app: sibling))
-            manager.startOrFocus(device: peer, projection: target)
-            let first = try #require(manager.session(for: peer, app: app))
+            manager.selectedDevice = peer
+            manager.options.applyPreset(.smooth)
+            let before = manager.options
+            manager.startOrFocus(device: phone)
+            let other = try #require(manager.session(for: phone))
+            manager.startOrFocus(device: peer)
+            let first = try #require(manager.session(for: peer))
             #expect(await first.prepareVideoCodec())
             first.receiveServerLog("[server] ERROR: Capture/encoding error: java.lang.IllegalArg")
             first.receiveServerLog("umentException: null\n[server] INFO: Applying video encoder constraints\n")
@@ -188,22 +180,21 @@ struct VideoEncoderTests {
             first.serverFailed("服务已退出")
             #expect(first.restartPending)
             await first.cleanupTask?.value
-            let retry = try #require(manager.session(for: peer, app: app))
+            let retry = try #require(manager.session(for: peer))
             #expect(retry.id != first.id && retry.retryReason == .configuration)
             #expect(await retry.prepareVideoCodec())
             var expected = first.options
             expected.selectedCodec = "h264"
-            #expect(retry.options == expected && retry.projection?.screen == .muMuNative)
-            #expect(retry.liveTelemetry.codecName == "H.264" && retry.projection?.restartDisplay == nil)
-            #expect(retry.options.selectedFps == 120 && manager.overrides(for: app, on: peer) == saved)
+            #expect(retry.options == expected)
+            #expect(retry.liveTelemetry.codecName == "H.264")
+            #expect(retry.options.selectedFps == 120 && manager.options == before)
             #expect(retry.codecNotice == VideoEncoderFailure.configuration.fallbackNotice)
-            #expect(retry.projection?.allowClipboardPaste == true && !retry.options.clipboardAllowed)
-            #expect(other.isCurrent && manager.appOptions == before && manager.failures.isEmpty)
+            #expect(other.isCurrent && manager.failures.isEmpty)
             first.serverFailed("旧进程的延迟退出")
             retry.receiveServerLog("[server] ERROR: MediaCodec$CodecException: ERROR_INSUFFICIENT_RESOURCE")
             retry.serverFailed("服务已退出")
             await retry.cleanupTask?.value
-            #expect(manager.session(for: peer, app: app) == nil && other.isCurrent)
+            #expect(manager.session(for: peer) == nil && other.isCurrent)
             #expect(manager.failures[peer.id]?.contains("H.264 编码资源不足") == true)
         }
     }
@@ -250,7 +241,7 @@ struct VideoEncoderTests {
         }
     }
 
-    @Test("App launch, audio and user cancellation cannot trigger video fallback")
+    @Test("Audio and user cancellation cannot trigger video fallback")
     func unrelatedFailures() async throws {
         try await withManager { manager, _ in
             manager.options.applyPreset(.smooth)
@@ -260,12 +251,6 @@ struct VideoEncoderTests {
             full.serverFailed("连接中断")
             await full.cleanupTask?.value
             #expect(manager.failures[phone.id] == "连接中断")
-            manager.appOptions.applyPreset(.smooth)
-            manager.startOrFocus(device: phone, projection: AppProjection(app: app))
-            let target = try #require(manager.session(for: phone, app: app))
-            target.receiveServerLog("[server] ERROR: Cannot create launch intent\n[server] ERROR: Could not create default video encoder for h265")
-            await target.cleanupTask?.value
-            #expect(manager.failures[phone.id]?.contains("无法在虚拟屏启动") == true)
             manager.options.applyPreset(.smooth)
             manager.startOrFocus(device: phone)
             let stopped = try #require(manager.session(for: phone))

@@ -19,19 +19,11 @@ struct AppList: Hashable {
     var type = AppTypeFilter.user
     var query = ""
 
-    /// Application instances use distinct IDs. Stable sorting preserves catalog order for ties.
-    static func rows(_ apps: [AndroidApp], active: Set<String>, recent: [String],
-                     type: AppTypeFilter = .user, query: String = "") -> [AndroidApp] {
+    static func rows(_ apps: [AndroidApp], type: AppTypeFilter = .user, query: String = "") -> [AndroidApp] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        var rank: [String: Int] = [:]
-        for (index, id) in recent.enumerated() where rank[id] == nil { rank[id] = index }
         return type.filter(apps).filter { app in
             term.isEmpty || app.title.localizedCaseInsensitiveContains(term) ||
                 app.packageName.localizedCaseInsensitiveContains(term)
-        }.sorted { lhs, rhs in
-            let left = active.contains(lhs.id)
-            if left != active.contains(rhs.id) { return left }
-            return (rank[lhs.id] ?? .max) < (rank[rhs.id] ?? .max)
         }
     }
 }
@@ -61,11 +53,9 @@ struct AppManagerView: View {
     var savedList: Binding<AppList>?
     var onOpenStandalone: (() -> Void)? = nil
 
-    @State private var diagnostics: MirrorSession?
     @State private var localList = AppList()
     private var list: Binding<AppList> { savedList ?? $localList }
     @State private var dropping = false
-    @State private var settingsApp: AndroidApp?
 
     private var device: ADBDevice { model.device }
     private var apps: [AndroidApp] {
@@ -75,11 +65,9 @@ struct AppManagerView: View {
                               canLaunch: app.canLaunch, versionCode: app.versionCode, space: app.space) ?? app
         }
     }
-    private var active: Set<String> { Set(session.sessions(for: device).compactMap { $0.projection?.app.id }) }
-    private var recent: [String] { session.recentAppIDs(for: device) }
 
     var body: some View {
-        let rows = AppList.rows(apps, active: active, recent: recent, type: list.wrappedValue.type, query: list.wrappedValue.query)
+        let rows = AppList.rows(apps, type: list.wrappedValue.type, query: list.wrappedValue.query)
         VStack(spacing: 0) {
             toolbar
             notices
@@ -100,7 +88,7 @@ struct AppManagerView: View {
                     Text(model.isConnected ? device.serial : "设备已断开或连接已变化")
                     if let user = model.catalog?.user { Text("· 用户 \(user)") }
                     Spacer()
-                    Text("显示 \(rows.count) / \(apps.count) 个应用 · \(active.count) 个投屏窗口").monospacedDigit()
+                    Text("显示 \(rows.count) / \(apps.count) 个应用").monospacedDigit()
                 }
                 .font(.system(size: 11))
                 .foregroundStyle(MCTheme.textSecondary)
@@ -134,17 +122,7 @@ struct AppManagerView: View {
             return true
         } isTargeted: { dropping = $0 && model.canChange }
         .onChange(of: model.isConnected) { connected in
-            if !connected {
-                settingsApp = nil
-                model.close()
-            }
-        }
-        .onChange(of: model.catalog?.user) { _ in settingsApp = nil }
-        .sheet(item: $diagnostics) { mirror in
-            SessionDiagnosticsSheet(mirror: mirror, session: session)
-        }
-        .sheet(item: $settingsApp) { app in
-            AppProjectionSettingsSheet(app: app, model: model, session: session)
+            if !connected { model.close() }
         }
     }
 
@@ -271,16 +249,6 @@ struct AppManagerView: View {
                 note("整机投屏窗口正在安装应用，完成后会自动刷新。")
             } else if let warning = model.catalog?.launchWarning {
                 note(warning)
-            } else if session.isSwitchingToFull(device) || session.session(for: device)?.phase == .stopping {
-                note("正在关闭投屏窗口…", warning: false)
-            } else if session.mode(for: device) == .fullDevice && session.canRequestApp(on: device) {
-                note("整机投屏中，可继续管理应用。启动应用窗口时将确认切换。", warning: false)
-            } else if !session.canRequestApp(on: device) && !model.busy {
-                note("应用投屏需要控制通道，请在「投屏设置」中关闭设备只读保护。")
-            } else if let error = session.failures[device.id] {
-                note(error)
-            } else if active.count >= 2 {
-                note("每个窗口都需要设备编码视频。继续增加窗口前，建议使用 720P、30 fps，并保存应用内的工作。")
             }
         }
     }
@@ -301,8 +269,6 @@ struct AppManagerView: View {
 
     @ViewBuilder
     private func contents(_ rows: [AndroidApp]) -> some View {
-        let canStart = session.canRequestApp(on: device) && !model.busy
-        let recentIDs = Set(recent)
         if !model.isConnected {
             empty("连接已变化，请刷新或重新选择设备", symbol: "cable.connector.slash")
         } else if rows.isEmpty {
@@ -313,19 +279,10 @@ struct AppManagerView: View {
                 VStack(spacing: 0) {
                     LazyVStack(spacing: 0) {
                         ForEach(rows) { app in
-                            let mirror = session.session(for: device, app: app)
                             AppManagerRow(
                                 app: app,
                                 model: model,
-                                mirror: mirror,
-                                phase: mirror?.phase,
-                                recent: recentIDs.contains(app.id),
-                                onDiagnose: { diagnostics = $0 },
-                                canStart: canStart,
-                                unavailable: model.catalog?.isUnavailable(app) == true,
-                                onLaunch: { model.launch(app) },
-                                customized: !session.overrides(for: app, on: device).isEmpty,
-                                onSettings: { settingsApp = app }
+                                unavailable: model.catalog?.isUnavailable(app) == true
                             )
                             Rectangle()
                                 .fill(MCTheme.borderSubtle)
@@ -361,87 +318,49 @@ struct AppManagerView: View {
 private struct AppManagerRow: View {
     let app: AndroidApp
     @ObservedObject var model: AppManagerModel
-    let mirror: MirrorSession?
-    let phase: MirrorSession.Phase?
-    let recent: Bool
-    let onDiagnose: (MirrorSession) -> Void
-    let canStart: Bool
     let unavailable: Bool
-    let onLaunch: () -> Void
-    let customized: Bool
-    let onSettings: () -> Void
     @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(app.name)
-                .font(.system(size: 13.5, weight: .semibold))
-                .lineLimit(1).truncationMode(.middle)
-            if let badge = app.space.badge {
-                MCPillBadge(badge, tone: .accent).fixedSize()
-            } else if app.isSystem {
-                MCPillBadge("系统", tone: .neutral).fixedSize()
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(app.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1).truncationMode(.middle)
+                    if let badge = app.space.badge {
+                        MCPillBadge(badge, tone: .accent).fixedSize()
+                    } else if app.isSystem {
+                        MCPillBadge("系统", tone: .neutral).fixedSize()
+                    }
+                }
+                Text(app.packageName)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(MCTheme.textTertiary)
+                    .lineLimit(1).truncationMode(.middle)
             }
-            if customized {
-                Button(action: onSettings) { MCPillBadge("独立配置", tone: .accent) }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .disabled(unavailable || !model.canChange)
-                    .help("编辑此应用的投屏设置")
-            }
+
             Spacer(minLength: 0)
-            if let phase {
-                MCPillBadge(phase == .streaming ? "投屏中" : phase.rawValue,
-                            tone: phase == .streaming ? .success : .neutral, showDot: phase == .streaming)
-                    .fixedSize()
-            } else if unavailable || !app.canLaunch {
-                Text(unavailable ? (model.catalog?.copiesIncomplete == true ? "读取中" : "已锁定") : "不可启动")
-                    .font(.system(size: 12)).foregroundStyle(MCTheme.warning)
-            } else if recent {
-                Label("最近投屏", systemImage: "clock")
-                    .font(.system(size: 11.5)).foregroundStyle(MCTheme.textTertiary)
+
+            if unavailable || !app.canLaunch {
+                Text(unavailable ? (model.catalog?.copiesIncomplete == true ? "读取中" : "已锁定") : "无启动入口")
+                    .font(.system(size: 12)).foregroundStyle(unavailable ? MCTheme.warning : MCTheme.textTertiary)
             }
 
-            HStack(spacing: 6) {
-                if let mirror, let phase {
-                    Button("显示窗口") { mirror.focus() }
-                        .disabled(phase != .streaming)
-                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
-                        .fixedSize()
-                    Button { mirror.requestUserStop() } label: { Image(systemName: "stop.fill") }
-                        .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                        .disabled(!mirror.canStop)
-                        .help(mirror.userStopTitle)
-                        .accessibilityLabel(mirror.userStopTitle)
-                } else if !unavailable {
-                    Button("投屏", action: onLaunch)
-                        .buttonStyle(MCButtonStyle(.primary, compact: true))
-                        .fixedSize()
-                        .disabled(!canStart || !app.canLaunch)
-                        .help(app.canLaunch ? "按已保存的设置开始投屏" : "此应用没有可用的启动入口")
-                    Button(action: onSettings) { Image(systemName: "slider.horizontal.3") }
-                        .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                        .disabled(!model.canChange || !app.canLaunch)
-                        .help("应用投屏设置")
-                        .accessibilityLabel("应用投屏设置")
-                }
-
-                Menu { actions } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(MCTheme.textSecondary)
-                        .frame(width: 26, height: 26)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("更多操作")
+            Menu { actions } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(MCTheme.textSecondary)
+                    .frame(width: 26, height: 26)
             }
-            .frame(width: 148, alignment: .trailing)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("更多操作")
         }
         .lineLimit(1)
         .padding(.horizontal, 16)
-        .frame(height: 50)
+        .frame(height: 52)
         .background(hovering ? MCTheme.hoverFill : Color.clear)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
@@ -450,62 +369,7 @@ private struct AppManagerRow: View {
     }
 
     @ViewBuilder
-    private var appSettingsActions: some View {
-        Button("应用投屏设置…", action: onSettings)
-            .disabled(!model.canChange || unavailable)
-        if customized {
-            Button("恢复设备默认设置…") {
-                let session = model.session
-                let before = session.projectionSnapshot()
-                let target = ProjectionTarget(serial: model.device.serial, mode: .app, appID: app.id)
-                let installation = model.catalog?.muMuInstallations[app.id]
-                let serial = model.catalog?.profileSerials[app.space.user]
-                guard before.records[target]?.space == app.space else { return }
-                var next = before
-                next.links[target] = .init()
-                var confirmed = false
-                let saved = session.commitProjection(next, from: before, validate: {
-                    model.canChange && model.catalog?.isUnavailable(app) == false &&
-                    model.catalog?.apps.contains(app) == true &&
-                    model.catalog?.muMuInstallations[app.id] == installation &&
-                    model.catalog?.profileSerials[app.space.user] == serial
-                }, confirm: { impact in
-                    confirmed = impact.confirm("移除「\(app.title)」的独立设置并恢复跟随设备？")
-                    return confirmed
-                })
-                if confirmed && !saved {
-                    let notice = NSAlert()
-                    notice.messageText = "未能恢复设备默认设置"
-                    notice.informativeText = "应用、设置或连接已变化，请刷新应用列表后重试。"
-                    notice.runModal()
-                }
-            }.disabled(!model.canChange || unavailable)
-        }
-    }
-
-    @ViewBuilder
     private var actions: some View {
-        if app.canLaunch {
-            appSettingsActions
-            Divider()
-        }
-        if let mirror {
-            Button("显示窗口") { mirror.focus() }.disabled(!mirror.isStreaming)
-            Button("连接诊断") { onDiagnose(mirror) }
-            Button("重新连接") { model.session.reconnectSingleSession(mirror) }
-                .disabled(!mirror.isCurrent || model.busy)
-            Button("重启应用…") { mirror.openProjectedApp(restart: true) }
-                .disabled(!mirror.canControl || model.busy)
-            if mirror.isStreaming {
-                Button("仅停止投屏") { mirror.stop() }
-                Button("停止投屏并关闭应用…") { mirror.requestUserStop(confirmAppClose: true) }
-                    .disabled(model.busy)
-            } else {
-                Button(mirror.userStopTitle) { mirror.stop() }.disabled(!mirror.canStop)
-            }
-        } else if app.canLaunch && !unavailable {
-            Button("开始投屏") { onLaunch() }.disabled(!canStart)
-        }
         if app.space.badge != nil {
             Button("修改分身别名…") { model.renameCopy(app) }.disabled(!model.canChange)
         } else if !app.isSystem && !app.isHelper && app.canLaunch {

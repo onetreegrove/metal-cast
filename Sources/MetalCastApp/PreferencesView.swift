@@ -36,7 +36,6 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
 final class PreferencesNavigation: ObservableObject {
     static let shared = PreferencesNavigation()
     let guardEdits = ProjectionEditGuard()
-    @Published var mode = ProjectionMode.app
     @Published var request = UUID()
     @Published var selected: PreferencesTab
 
@@ -225,22 +224,20 @@ public struct PreferencesView: View {
     @ViewBuilder
     private var managementTab: some View {
         let state = session.preferences.snapshot()
-        if let legacy = session.preferences.defaults.dictionary(forKey: MirrorPreferenceStore.backupKey) {
+        if session.preferences.defaults.dictionary(forKey: MirrorPreferenceStore.backupKey) != nil {
             let migrated = state.links.filter { $0.value.legacy }
-            let instances = legacy.filter { $0.key.hasPrefix(MirrorPreferenceStore.instancesPrefix) }
-                .compactMap { $0.value as? [String: Data] }.reduce(0) { $0 + $1.count }
             sectionTitle("旧版配置迁移")
-            note("已备份旧设置，保留了 \(instances) 份应用记录。\(migrated.count) 份设备配置待复核。打开设备投屏设置，可将与上级相同的项目恢复跟随。")
-            ForEach(migrated.keys.sorted { ($0.serial, $0.mode.title) < ($1.serial, $1.mode.title) }, id: \.self) { target in
-                let online = session.devices.contains { $0.serial == target.serial && $0.state == .device }
-                note("\(target.serial) · \(target.mode.title) · \(migrated[target]?.custom.count ?? 0) 项旧版独立值" + (online ? "" : " · 未连接"))
+            note("已备份旧设置，\(migrated.count) 份设备配置待复核。打开设备投屏设置，可将与上级相同的项目恢复跟随。")
+            ForEach(migrated.keys.sorted(), id: \.self) { serial in
+                let online = session.devices.contains { $0.serial == serial && $0.state == .device }
+                note("\(serial) · \(migrated[serial]?.custom.count ?? 0) 项旧版独立值" + (online ? "" : " · 未连接"))
             }
         }
         MCCard(padding: 14) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     sectionTitle("投屏配置清理")
-                    note("检查未连接的设备和已卸载的应用，仅清理本机保存的配置。")
+                    note("检查已离线或不再使用的设备，仅清理本机保存的配置。")
                 }
                 Spacer(minLength: 0)
                 Button("检查并清理…") { showingCleanup = true }
@@ -519,7 +516,7 @@ private struct PreferencesShortcuts: View {
                     }
                 }
                 if query.isEmpty {
-                    Text("应用投屏默认开启中文输入与 ⌘V 粘贴，可在设备或应用设置中关闭。游戏视角锁定键以当前键位方案为准。")
+                    Text("游戏视角锁定键以当前键位方案为准。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(MCTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -545,13 +542,11 @@ public struct ConfigurationScopeSheet: View {
                 VStack(spacing: 0) {
                     scope("本机偏好", "外观、菜单栏、静音偏好和截图目录由这台 Mac 上的所有设备共用。")
                     Divider()
-                    scope("投屏方案", "整机和应用各有独立的默认方案。设备可直接指定方案，也可跟随星标默认。")
+                    scope("投屏方案", "可创建与管理多套整机投屏方案。设备可直接指定方案，也可跟随星标默认。")
                     Divider()
-                    scope("设备设置", "在控制中心选中设备后设置。画质在下次投屏时生效。应用窗口的中文输入与粘贴、关闭策略立即生效。")
+                    scope("设备设置", "在控制中心选中设备后设置。画质、声音与电源在下次投屏时生效，输入与快捷键偏好保存后立即更新。")
                     Divider()
-                    scope("应用设置", "默认跟随设备的应用设置。直接指定方案将跳过设备的单独调整。原应用和分身各自保存。")
-                    Divider()
-                    scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。窗口位置和大小按设备与应用实例记忆。")
+                    scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。窗口位置和大小按设备序列号记忆。")
                 }
             }
             HStack {

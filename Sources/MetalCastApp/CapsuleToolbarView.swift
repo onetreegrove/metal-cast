@@ -32,15 +32,6 @@ public final class DockToolbarView: NSVisualEffectView {
     private var isAudioEnabled = true
     private var isGameModeActive = false
     private var isReadOnly = false
-    private var appDisplay = false
-    private var muMu = false
-    private weak var switchButton: ToolBarButton?
-    var appSwitchAvailable = false {
-        didSet { switchButton?.activeTone = appSwitchAvailable ? .accent : .none }
-    }
-    var appMenu: (() -> NSMenu?)?
-    var onReopenApp: (() -> Void)?
-    var onRestartApp: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onOpenFiles: (() -> Void)?
     private var pinned = false
@@ -114,10 +105,8 @@ public final class DockToolbarView: NSVisualEffectView {
         delegate?.toolbarDidToggleScreenPower(nextState)
     }
 
-    public init(position: DockToolbarPosition = .right, appDisplay: Bool = false, muMu: Bool = false) {
+    public init(position: DockToolbarPosition = .right) {
         self.position = position
-        self.appDisplay = appDisplay
-        self.muMu = muMu
         super.init(frame: .zero)
         setupUI()
     }
@@ -362,30 +351,6 @@ public final class DockToolbarView: NSVisualEffectView {
         }
         pinButton = pinBtn
         setPinned(pinned)
-
-        if appDisplay {
-            let reopen = createButton(systemName: "rectangle.portrait.and.arrow.right", fallbackText: "↗", tooltip: muMu ? "回到原投屏应用" : "重新打开所选应用") { [weak self] in
-                self?.onReopenApp?()
-            }
-            let restart = createButton(systemName: "arrow.clockwise", fallbackText: "↻", tooltip: muMu ? "重启原投屏应用" : "重启应用（强制停止后重新启动）") { [weak self] in
-                self?.onRestartApp?()
-            }
-            controlButtons = [backBtn, reopen, restart]
-            if muMu {
-                let button = createButton(systemName: "rectangle.stack", fallbackText: "切", tooltip: "切换应用") { [weak self] in
-                    guard let self, let button = self.switchButton, let menu = self.appMenu?() else { return }
-                    menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.maxX, y: button.bounds.maxY), in: button)
-                }
-                switchButton = button
-                button.activeTone = appSwitchAvailable ? .accent : .none
-                controlButtons.append(button)
-            }
-            applyReadOnlyState()
-            var items: [NSView] = [backBtn, restart, reopen, sep1, snapBtn, pinBtn, sep2, posBtn, hideBtn]
-            if let switchButton { items.insert(switchButton, at: 1) }
-            items.forEach { stackView.addArrangedSubview($0) }
-            return
-        }
 
         let filesBtn = createButton(systemName: "folder.fill", fallbackText: "夹", tooltip: "打开手机文件管理") { [weak self] in
             self?.onOpenFiles?()

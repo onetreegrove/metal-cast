@@ -139,8 +139,7 @@ extension ADBManager {
         var warning = main.launchWarning
         var helperVersion: Int?
         var incomplete = false
-        var installs = [String: MuMuInstallation]()
-        var identities = [String: [Int: MuMuInstallation]]()
+        var muMuCopyPackages = Set<String>()
         var inventory: ProfileInventory
         do {
             inventory = try await profileInventory(device, parent: main.user)
@@ -156,17 +155,6 @@ extension ADBManager {
         }
         var spaces = inventory.native
         if case .ready(let work) = inventory.work { spaces.append(work) }
-        // Android can recycle an integer user ID after a work/native profile
-        // is deleted. Do not persist user names or treat missing evidence as removal.
-        var profileSerials = [Int: UInt64]()
-        if !spaces.isEmpty, inventory.work != .muMu,
-           let details = try? await appCommand(device, ["shell", MuMu.userDetails], timeout: 4) {
-            for line in details.split(whereSeparator: \.isNewline) {
-                guard let match = line.firstMatch(of: #/^\s*UserInfo\{(\d+):.*\}\s+serialNo=(\d+)/#),
-                      let user = Int(match.1), spaces.contains(where: { $0.user == user }) else { continue }
-                profileSerials[user] = UInt64(match.2)
-            }
-        }
         let labels = Dictionary(uniqueKeysWithValues: main.apps.map { ($0.packageName, $0.name) })
         for space in spaces {
             do {
@@ -185,11 +173,7 @@ extension ADBManager {
                 }
                 if inventory.work == .muMu {
                     for copy in copies.apps where !copy.isHelper {
-                        if identities[copy.packageName] == nil {
-                            identities[copy.packageName] = (try? await muMuDataIdentities(copy.packageName, device: device)) ?? [:]
-                            try Task.checkCancellation()
-                        }
-                        installs[copy.id] = identities[copy.packageName]?[space.user] ?? MuMuInstallation()
+                        muMuCopyPackages.insert(copy.packageName)
                     }
                 }
                 apps += copies.apps.filter { copy in
@@ -215,7 +199,7 @@ extension ADBManager {
         }
         return AndroidAppCatalog(user: main.user, apps: apps, launchWarning: warning, profile: inventory.work,
                                  helperVersion: helperVersion, copiesIncomplete: incomplete,
-                                 muMuInstallations: installs, profileSerials: profileSerials)
+                                 muMuCopyPackages: muMuCopyPackages)
     }
 
     // pm filters by substring. Require an exact match before every package mutation.

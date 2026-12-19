@@ -11,8 +11,6 @@ struct ProjectionImpact {
         let fields = ProjectionValues.fields.filter { $0.differs(before, after) }
         let changesByField = fields.map { "\($0.name)  \($0.describe(before)) → \($0.describe(after))" }
         changes.append(label + "\n" + changesByField.joined(separator: "，"))
-        if after.paste == true && before.paste != true { warnings.insert("手动粘贴与中文输入可能覆盖手机剪贴板。") }
-        if after.close == .stopApp && before.close != .stopApp { warnings.insert("下次手动关窗将强制停止应用，未保存的内容可能丢失。") }
         if after.sync == true && after.readOnly != true && (before.sync != true || before.readOnly == true) {
             warnings.insert("有焦点的整机窗口将双向同步剪贴板。")
         }
@@ -25,7 +23,7 @@ struct ProjectionImpact {
         let alert = NSAlert()
         alert.messageText = title
         let stopping = stops.isEmpty ? "" : "需要先停止以下窗口，未保存的内容可能丢失。\n" + stops.values.sorted().joined(separator: "\n")
-        alert.informativeText = (warnings.sorted() + [stopping, "画质和显示环境在下次连接生效，窗口外观在下次开窗生效。输入与关闭策略保存后更新。"])
+        alert.informativeText = (warnings.sorted() + [stopping, "画质和声音电源设置将在下次连接生效，窗口外观在下次开窗生效。输入偏好保存后更新。"])
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         if !changes.isEmpty {
             alert.accessoryView = Self.list(changes.sorted())
@@ -56,34 +54,25 @@ extension SessionManager {
         var state = preferences.snapshot()
         for device in devices where device.state == .device {
             let name = "\(device.model ?? "Android") · \(device.serial)"
-            for mode in ProjectionMode.allCases {
-                state.labels[.init(serial: device.serial, mode: mode)] = name + " · " + mode.title
-            }
-            let known = (cachedCatalog(for: device)?.apps ?? []) + sessions(for: device).compactMap { $0.projection?.app }
-            for app in known {
-                let target = ProjectionTarget(serial: device.serial, mode: .app, appID: app.id)
-                state.labels[target] = "\(app.title) · \(name) · 用户 \(app.space.user) · \(app.packageName)"
-            }
+            state.labels[device.serial] = name
         }
         return state
     }
 
     func impact(from old: ProjectionSnapshot, to next: ProjectionSnapshot) -> ProjectionImpact {
         var impact = ProjectionImpact()
-        for mode in ProjectionMode.allCases {
-            impact.compare(old.library.resolve(mode, .init()), next.library.resolve(mode, .init()), label: mode.title + " · 默认")
-        }
-        for (target, label) in old.labels {
-            impact.compare(old.effective(target), next.effective(target), label: label)
+        impact.compare(old.library.resolve(.init()), next.library.resolve(.init()), label: "整机投屏 · 默认")
+        for (serial, label) in old.labels {
+            impact.compare(old.effective(serial), next.effective(serial), label: label)
         }
         for (serial, enabled) in next.protection where enabled != old.protected(serial) {
-            impact.warnings.insert(enabled ? "\(serial) 将禁止控制和应用投屏。" : "\(serial) 将解除只读保护。")
+            impact.warnings.insert(enabled ? "\(serial) 将开启设备只读保护（禁止键鼠控制）。" : "\(serial) 将解除只读保护。")
         }
         for mirror in orderedSessions where mirror.isCurrent {
             let serial = mirror.device.serial
-            let full = next.effective(.init(serial: serial, mode: .full)).fullOptions(protected: next.protected(serial))
-            let mustStop = mirror.projection != nil ? next.protected(serial) :
-                (mirror.options.readOnlyMode != full.readOnlyMode || mirror.options.clipboardAllowed != full.clipboardAllowed)
+            let full = next.effective(serial).fullOptions(protected: next.protected(serial))
+            let mustStop = mirror.options.readOnlyMode != full.readOnlyMode ||
+                mirror.options.clipboardAllowed != full.clipboardAllowed
             if mustStop { impact.stops[mirror.id] = mirror.title }
         }
         return impact

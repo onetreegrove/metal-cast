@@ -370,7 +370,6 @@ struct DeviceConnectAndInfoSheet: View {
 
     private func deviceIdentityInspector(for device: ADBDevice) -> some View {
         let catalog = session.cachedCatalog(for: device)
-        let isMuMu = catalog?.profile == .muMu
         let fileReady = device.state == .device && device.transportId != nil
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -389,8 +388,6 @@ struct DeviceConnectAndInfoSheet: View {
                     infoRow("传输通道", value: "\(device.isWifi ? "Wi-Fi" : "USB") · \(device.transportId.map { "tid:\($0)" } ?? "无 tid")", mono: true)
                     divider
                     infoRow("ADB 序列号", value: device.serial, mono: true)
-                    divider
-                    infoRow("应用投屏", value: isMuMu ? "MuMu 独立屏 / 虚拟屏" : "scrcpy 4.1 虚拟屏", accent: true)
                     divider
                     infoRow("双开引擎", value: cloneEngineText(for: catalog))
                     divider
@@ -522,7 +519,7 @@ func confirmWirelessSwitch(_ mirrors: [MirrorSession]) -> Bool {
     let alert = NSAlert()
     alert.messageText = "停止 \(mirrors.count) 个窗口并将 \(first.device.mirrorTitle) 切换到无线连接？"
     let names = mirrors.map(\.title).joined(separator: "\n")
-    alert.informativeText = "\(names)\n投屏、连点和录制都会停止，虚拟屏内未保存的任务可能丢失。切换后需重新投屏。"
+    alert.informativeText = "\(names)\n投屏、连点和录制都会停止。切换后需重新投屏。"
     alert.addButton(withTitle: "停止并切换")
     alert.addButton(withTitle: "取消")
     return alert.runModal() == .alertFirstButtonReturn

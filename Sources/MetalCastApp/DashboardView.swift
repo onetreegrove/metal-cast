@@ -24,12 +24,6 @@ public struct DashboardView: View {
     @ObservedObject var fileCoordinator = FilePanelCoordinator.shared
 
     @StateObject private var projectionGuard = ProjectionEditGuard()
-    private struct WindowAppEditor: Identifiable {
-        let id: UUID
-        let app: AndroidApp
-        let model: AppManagerModel
-    }
-    @State private var editingMirror: WindowAppEditor?
     @State private var showingDevice = false
     private var route: DashboardRoute {
         guard showingDevice, let device = session.selectedDevice else { return .allWindows }
@@ -46,20 +40,16 @@ public struct DashboardView: View {
             if let device = session.selectedDevice { workspaces[device.id, default: Workspace()].tab = newValue }
         }
     }
-    @State private var settingsMode: SettingsConfigMode = .fullDevice
     @State private var fullToolTab: FullDeviceToolTab = .keyMap
     @State private var overviewQuery = ""
 
     @State private var connectSheetDevice: ADBDevice?
     @State private var showingConnectSheet = false
-    @State private var switchModeDevice: ADBDevice?
     @State private var expandedToolsID: UUID?
     @State private var showingShortcutsModal = false
     @State private var showingScopeSheet = false
     @State private var showingKeyMapPopover = false
     @State private var diagnosticsSession: MirrorSession?
-
-    private var isAppSession: Bool { session.selectedSession?.projection != nil }
 
     public init() {}
 
@@ -170,7 +160,6 @@ public struct DashboardView: View {
         }
         .onChange(of: session.selectedDevice?.id) { id in
             if id == nil { showingDevice = false }
-            settingsMode = session.selectedSession?.projection == nil ? .fullDevice : .appMirror
             showingKeyMapPopover = false
             expandedToolsID = nil
         }
@@ -183,14 +172,8 @@ public struct DashboardView: View {
                 }
             )
         }
-        .sheet(item: $switchModeDevice) { device in
-            SwitchModeConfirmSheet(device: device)
-        }
         .sheet(isPresented: $showingScopeSheet) {
             ConfigurationScopeSheet()
-        }
-        .sheet(item: $editingMirror) { editor in
-            AppProjectionSettingsSheet(app: editor.app, model: editor.model, session: session)
         }
         .sheet(item: $diagnosticsSession) { mirror in
             SessionDiagnosticsSheet(mirror: mirror)
@@ -381,7 +364,7 @@ public struct DashboardView: View {
         let trimmedQuery = overviewQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeSessions = session.orderedSessions.filter { mirror in
             guard !trimmedQuery.isEmpty else { return true }
-            let haystack = "\(mirror.title) \(mirror.device.serial) \(mirror.projection?.app.packageName ?? "")"
+            let haystack = "\(mirror.title) \(mirror.device.serial)"
             return haystack.localizedCaseInsensitiveContains(trimmedQuery)
         }
         let activeDeviceIDs = Set(activeSessions.map { $0.device.id })
@@ -409,7 +392,7 @@ public struct DashboardView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12.5))
                         .foregroundColor(MCTheme.textTertiary)
-                    TextField("搜索设备、应用或分身…", text: $overviewQuery)
+                    TextField("搜索设备或序列号…", text: $overviewQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                     if !overviewQuery.isEmpty {
@@ -462,7 +445,7 @@ public struct DashboardView: View {
                                     .foregroundColor(MCTheme.textPrimary)
                                 Text(trimmedQuery.isEmpty
                                      ? "插入 USB 数据线并允许 USB 调试，或通过无线连接接入手机与模拟器。"
-                                     : "可尝试搜索设备型号、ADB 序列号、分身别名或应用包名。")
+                                     : "可尝试搜索设备型号或 ADB 序列号。")
                                     .font(.system(size: 12.5))
                                     .foregroundColor(MCTheme.textSecondary)
                                 if trimmedQuery.isEmpty {
@@ -502,12 +485,11 @@ public struct DashboardView: View {
     }
 
     private func activeDeviceGroupSection(device: ADBDevice, sessions: [MirrorSession]) -> some View {
-        let isAppMode = session.mode(for: device) == .applications
         let isFileReady = device.state == .device && device.transportId != nil
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: isAppMode ? "square.stack.3d.up" : (device.isWifi ? "wifi" : "iphone"))
+                Image(systemName: device.isWifi ? "wifi" : "iphone")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(MCTheme.textSecondary)
                 Text(device.model ?? "Android 设备")
@@ -517,7 +499,7 @@ public struct DashboardView: View {
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundColor(MCTheme.textSecondary)
                     .lineLimit(1)
-                MCPillBadge(isAppMode ? "应用多窗模式" : "整机投屏", tone: isAppMode ? .accent : .success)
+                MCPillBadge("整机投屏", tone: .success)
 
                 Spacer(minLength: 8)
 
@@ -552,14 +534,7 @@ public struct DashboardView: View {
                         OverviewSessionRow(
                             mirror: mirror,
                             onSettings: {
-                                if let app = mirror.projection?.app {
-                                    let model = session.appManager(for: device)
-                                    editingMirror = WindowAppEditor(id: mirror.id, app: app, model: model)
-                                    if model.catalog == nil { model.refresh(force: false) }
-                                } else {
-                                    selectDevice(device, tab: .settings)
-                                    settingsMode = .fullDevice
-                                }
+                                selectDevice(device, tab: .settings)
                             },
                             onDiagnose: { diagnosticsSession = mirror }
                         )
@@ -591,7 +566,7 @@ public struct DashboardView: View {
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundColor(MCTheme.textSecondary)
                     }
-                    Text("已授权在线，尚未投屏 · 支持整机投屏、应用多窗与文件传输")
+                    Text("已授权在线，尚未投屏 · 支持整机投屏、应用分身管理与文件传输")
                         .font(.system(size: 12))
                         .foregroundColor(MCTheme.textSecondary)
                 }
@@ -618,18 +593,18 @@ public struct DashboardView: View {
     // MARK: - Device workspace
 
     private func deviceDetailWorkspace(for device: ADBDevice) -> some View {
-        let mode = session.mode(for: device)
+        let isMirroring = session.session(for: device) != nil
         return VStack(spacing: 0) {
             VStack(spacing: 0) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
-                        heroIdentityView(for: device, mode: mode)
+                        heroIdentityView(for: device, isMirroring: isMirroring)
                             .frame(minWidth: 200, maxWidth: .infinity, alignment: .leading)
-                        heroActionsRow(for: device, mode: mode)
+                        heroActionsRow(for: device)
                     }
                     VStack(alignment: .leading, spacing: 10) {
-                        heroIdentityView(for: device, mode: mode)
-                        heroActionsRow(for: device, mode: mode)
+                        heroIdentityView(for: device, isMirroring: isMirroring)
+                        heroActionsRow(for: device)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -657,7 +632,7 @@ public struct DashboardView: View {
                         }
                         .frame(maxHeight: 180)
                     }
-                } else if mode == .idle {
+                } else {
                     activeOverrideStrip.padding(.horizontal, 20)
                 }
 
@@ -667,9 +642,6 @@ public struct DashboardView: View {
                     showBottomDivider: true,
                     onBeforeSelect: { target in
                         guard target != deviceTab, projectionGuard.leave() else { return false }
-                        if target == .settings {
-                            settingsMode = mode == .applications ? .appMirror : .fullDevice
-                        }
                         expandedToolsID = nil
                         return true
                     }
@@ -691,7 +663,7 @@ public struct DashboardView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             case .settings:
-                DeviceSettingsView(session: session, device: device, settingsMode: $settingsMode,
+                DeviceSettingsView(session: session, device: device,
                                    showingScopeSheet: $showingScopeSheet, guardEdits: projectionGuard)
             }
         }
@@ -921,8 +893,7 @@ public struct DashboardView: View {
 
     // MARK: - Device Header Identity & Actions
 
-    private func heroIdentityView(for device: ADBDevice, mode: DeviceMirrorMode) -> some View {
-        let catalog = session.cachedCatalog(for: device)
+    private func heroIdentityView(for device: ADBDevice, isMirroring: Bool) -> some View {
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Text(device.model ?? "Android 设备")
@@ -931,16 +902,13 @@ public struct DashboardView: View {
                     .lineLimit(1)
 
                 MCPillBadge(
-                    mode == .applications ? "应用投屏中 · \(session.sessions(for: device).count) 窗" :
-                        mode == .fullDevice ? "整机投屏" : statusTitle(for: device.state),
+                    isMirroring ? "整机投屏" : statusTitle(for: device.state),
                     tone: device.state == .device ? .success : .warning,
                     showDot: device.state == .device
                 )
                 .fixedSize()
 
-                if catalog?.profile == .muMu {
-                    MCPillBadge("MuMu 独立屏引擎", tone: .accent).fixedSize()
-                } else if session.clipboardOwnerSession?.device.id == device.id {
+                if session.clipboardOwnerSession?.device.id == device.id {
                     MCPillBadge("剪贴板焦点", tone: .accent).fixedSize()
                 }
             }
@@ -969,7 +937,7 @@ public struct DashboardView: View {
         }
     }
 
-    private func heroActionsRow(for device: ADBDevice, mode: DeviceMirrorMode) -> some View {
+    private func heroActionsRow(for device: ADBDevice) -> some View {
         let canStart = device.state == .device && session.switchingSerial != device.serial &&
             !session.packageOperations.contains(device.id)
         return HStack(spacing: 8) {
@@ -1010,16 +978,6 @@ public struct DashboardView: View {
                 }
                 .buttonStyle(MCButtonStyle(.destructiveOutline))
                 .disabled(mirror.phase == .stopping && !pending)
-            } else if mode == .applications {
-                let switching = session.isSwitchingToFull(device)
-                Button(switching ? "取消切换" : "全部停止") {
-                    if switching { session.stopSessions(for: device) } else { session.requestAppWindowStop(on: device) }
-                }
-                .buttonStyle(MCButtonStyle(.destructiveOutline))
-                .disabled(!switching && !session.sessions(for: device).contains(where: \.canStop))
-                Button(switching ? "切换中…" : "切换整机投屏") { switchModeDevice = device }
-                    .buttonStyle(MCButtonStyle(.primary))
-                    .disabled(!canStart || session.sessions(for: device).contains { $0.phase == .stopping })
             } else {
                 Button {
                     session.startOrFocus(device: device)
@@ -1108,25 +1066,19 @@ public struct DashboardView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(mirror.projection == nil ? MCTheme.controlWell : MCTheme.accentButton)
-                    Image(systemName: mirror.projection == nil ? "iphone" : "rectangle.on.rectangle")
+                        .fill(MCTheme.controlWell)
+                    Image(systemName: "iphone")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(mirror.projection == nil ? MCTheme.textPrimary : .white)
+                        .foregroundColor(MCTheme.textPrimary)
                 }
                 .frame(width: 38, height: 38)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(mirror.visibleAppTitle ?? "整机主屏")
+                        Text("整机主屏")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(MCTheme.textPrimary)
                             .lineLimit(1)
-
-                        if let badge = mirror.projection?.app.space.badge {
-                            MCPillBadge(badge, tone: .accent)
-                        } else if mirror.projection != nil {
-                            MCPillBadge("原应用 · 用户 \(mirror.projection?.app.space.user ?? 0)", tone: .neutral)
-                        }
 
                         if mirror.isScreenOffState {
                             MCPillBadge("物理息屏", tone: .neutral)
@@ -1168,7 +1120,7 @@ public struct DashboardView: View {
                 }
 
                 HStack(spacing: 6) {
-                    if mirror.projection == nil && mirror.isAudioAvailable {
+                    if mirror.isAudioAvailable {
                         Button {
                             mirror.toggleLocalAudioMute()
                         } label: {
@@ -1209,11 +1161,6 @@ public struct DashboardView: View {
         }
 
         private var subtitleText: String {
-            if let projection = mirror.projection {
-                let screen = projection.screen == .muMuNative ? "MuMu 独立屏 · 关窗后模拟器内保活" : "scrcpy 虚拟屏 · 关窗即释放任务"
-                let paste = projection.allowClipboardPaste ? "中文输入与 ⌘V 已开启" : "中文输入与 ⌘V 已关闭"
-                return "\(screen) · 无音频转发 · \(paste)"
-            }
             let audio = mirror.isAudioAvailable
                 ? (mirror.isAudioMuted ? "本地已静音" : "Mac 音频播放中")
                 : "音频已关闭"
@@ -1249,7 +1196,6 @@ public struct DashboardView: View {
     private func overrideAlertPill(_ text: String, isWarning: Bool) -> some View {
         Button {
             guard projectionGuard.leave() else { return }
-            settingsMode = .fullDevice
             deviceTab = .settings
         } label: {
             HStack(spacing: 5) {
@@ -1296,7 +1242,7 @@ public struct DashboardView: View {
                     Text("投屏窗口快捷键与手势速查")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(MCTheme.textPrimary)
-                    Text(isAppSession ? "应用投屏已禁用整机按键、键鼠映射、宏和文件拖放" : "按 Esc 或 ⌘/ 关闭 · 拖放 APK 可安装，普通文件通过「文件管理」上传至 Download")
+                    Text("按 Esc 或 ⌘/ 关闭 · 拖放 APK 可安装，普通文件通过「文件管理」上传至 Download")
                         .font(.system(size: 11))
                         .foregroundColor(MCTheme.textTertiary)
                 }
@@ -1316,19 +1262,7 @@ public struct DashboardView: View {
 
             Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
 
-            if isAppSession {
-                flatInsetGroup {
-                    shortcutRow("返回", keys: ["Cmd", "B"])
-                    shortcutRow("收起 / 唤出工具栏", keys: ["Cmd", "T"])
-                    shortcutRow("截图", keys: ["Cmd", "Shift", "S"])
-                    if session.selectedSessions.contains(where: { $0.projection?.allowClipboardPaste == true }) {
-                        shortcutRow("手动粘贴", keys: ["Cmd", "V"])
-                    }
-                }
-                .padding(16)
-            } else {
-                deviceShortcuts
-            }
+            deviceShortcuts
         }
         .frame(width: 560)
         .background(
@@ -1437,8 +1371,6 @@ public struct DashboardView: View {
                 Group {
                     if case .allWindows = route {
                         Text("VideoToolbox + Metal 0-Copy 就绪")
-                    } else if isAppSession {
-                        Text("当前设备有 \(session.selectedSessions.count) 个应用窗口")
                     } else if let mirror = session.selectedSession {
                         MirrorStatusText(mirror: mirror)
                     } else {
@@ -1512,14 +1444,10 @@ private struct DeviceSidebarRow: View {
     let onSelect: () -> Void
     @State private var isHovered = false
 
-    private var isAppMode: Bool { sessions.contains { $0.projection != nil } }
     private var hasStreaming: Bool { sessions.contains(where: \.isStreaming) }
 
     private var badgeInfo: (title: String?, tone: MCPillTone, showDotOnly: Bool) {
         if !sessions.isEmpty {
-            if isAppMode {
-                return ("\(sessions.count) 窗", hasStreaming ? .success : .accent, false)
-            }
             return ("整机", hasStreaming ? .success : .accent, false)
         }
         if failure != nil { return ("失败", .warning, false) }
@@ -1540,7 +1468,7 @@ private struct DeviceSidebarRow: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(isSelected ? MCTheme.accentButton : (isWarningState ? MCTheme.warningSoft : MCTheme.controlWell))
-                    Image(systemName: isAppMode ? "square.stack.3d.up" : (device.isWifi ? "wifi" : "iphone"))
+                    Image(systemName: device.isWifi ? "wifi" : "iphone")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundColor(isSelected ? .white : (isWarningState ? MCTheme.warning : MCTheme.textSecondary))
                 }

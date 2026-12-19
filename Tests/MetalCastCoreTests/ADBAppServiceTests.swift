@@ -28,15 +28,6 @@ struct ADBAppServiceTests {
         #expect(catalog.apps.filter(\.isSystem).count == 4)
     }
 
-    @Test("Normal and force-stop launch use distinct length-prefixed control messages")
-    func restart() throws {
-        let app = try #require(AndroidApp(packageName: "com.example.app", name: "Test", isSystem: false))
-        #expect(ControlMessage.startApp(app).serialize() == Data([16, 15]) + Data(app.id.utf8))
-        #expect(ControlMessage.startApp(app, forceStop: true).serialize() == Data([16, 16, 43]) + Data(app.id.utf8))
-        let long = try #require(AndroidApp(packageName: "com." + String(repeating: "a", count: 251), name: "", isSystem: false))
-        #expect(ControlMessage.startApp(long, forceStop: true).serialize().isEmpty)
-    }
-
     @Test("Install and uninstall bind the transport and user and refuse ambiguous, stale or protected packages")
     func packageCommands() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mc-pkg-\(UUID())")

@@ -33,13 +33,13 @@ struct ProfileFilter {
         else { column = nil; descending = false }
     }
 
-    func results(_ library: ProjectionLibrary, mode: ProjectionMode, counts: [UUID: Int]) -> [ProjectionProfile] {
-        library.list(mode).filter {
+    func results(_ library: ProjectionLibrary, counts: [UUID: Int]) -> [ProjectionProfile] {
+        library.profiles.filter {
             $0.matches(query) && (usage == .all || (usage == .used) == ((counts[$0.id] ?? 0) > 0))
         }.sorted { a, b in
             if a.id == b.id { return false }
-            if a.id == library.defaults[mode] { return true }
-            if b.id == library.defaults[mode] { return false }
+            if a.id == library.defaultProfileID { return true }
+            if b.id == library.defaultProfileID { return false }
             guard let column else { return false }
             return column.order(a, b, counts) == (descending ? .orderedDescending : .orderedAscending)
         }
@@ -58,13 +58,12 @@ struct ProjectionLibraryView: View {
     @State private var hovered: UUID?
     @FocusState private var searching: Bool
 
-    private var mode: ProjectionMode { navigation.mode }
     private var dirty: Bool { draft != original }
 
     var body: some View {
         let state = session.projectionSnapshot()
         let counts = state.links.values.compactMap(\.profileID).reduce(into: [UUID: Int]()) { $0[$1, default: 0] += 1 }
-        let matches = filter.results(state.library, mode: mode, counts: counts)
+        let matches = filter.results(state.library, counts: counts)
         VStack(alignment: .leading, spacing: 10) {
             ZStack {
                 // Keep the list mounted to preserve the exact scroll position.
@@ -103,12 +102,8 @@ struct ProjectionLibraryView: View {
             let compact = proxy.size.width < 670
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    Text("投屏方案").font(.system(size: 19, weight: .bold))
+                    Text("整机投屏方案").font(.system(size: 19, weight: .bold))
                     Spacer()
-                    MCSegmentedControl(options: ProjectionMode.allCases.map { .init($0.title, value: $0) },
-                                       selection: $navigation.mode)
-                        .frame(width: compact ? 178 : 214)
-                        .onChange(of: navigation.mode) { _ in filter = .init(); error = "" }
                     Button { begin(nil, from: state.library) } label: { Label("新建", systemImage: "plus") }
                         .buttonStyle(MCButtonStyle(.primary, compact: true))
                 }
@@ -153,8 +148,8 @@ struct ProjectionLibraryView: View {
                         Divider()
                         if items.isEmpty {
                             VStack(spacing: 8) {
-                                Text(state.library.list(mode).isEmpty ? "暂无方案，当前使用内置基础值" : "没有匹配的方案")
-                                if !state.library.list(mode).isEmpty { Button("清除筛选") { filter = .init() } }
+                                Text(state.library.profiles.isEmpty ? "暂无方案，当前使用内置基础值" : "没有匹配的方案")
+                                if !state.library.profiles.isEmpty { Button("清除筛选") { filter = .init() } }
                             }.foregroundStyle(MCTheme.textSecondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             ScrollView {
@@ -169,8 +164,8 @@ struct ProjectionLibraryView: View {
                     }
                 }
                 HStack {
-                    Text("\(items.count) / \(state.library.list(mode).count) 套").monospacedDigit()
-                    Text("★ 为\(mode.title)默认方案").lineLimit(1)
+                    Text("\(items.count) / \(state.library.profiles.count) 套").monospacedDigit()
+                    Text("★ 为整机投屏默认方案").lineLimit(1)
                     Spacer()
                     Button("恢复初始方案…") { restore(state) }.buttonStyle(.plain).foregroundStyle(MCTheme.accent)
                 }.font(.caption).foregroundStyle(MCTheme.textSecondary)
@@ -179,7 +174,7 @@ struct ProjectionLibraryView: View {
     }
 
     private func row(_ item: ProjectionProfile, state: ProjectionSnapshot, count: Int, compact: Bool) -> some View {
-        let isDefault = state.library.defaults[mode] == item.id
+        let isDefault = state.library.defaultProfileID == item.id
         return HStack(spacing: 0) {
             Button { begin(item, from: state.library) } label: {
                 HStack(spacing: 0) {
@@ -224,32 +219,32 @@ struct ProjectionLibraryView: View {
             HStack(spacing: 8) {
                 Button { back() } label: { Label("方案列表", systemImage: "chevron.left") }
                     .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                Text(mode.title).font(.callout).foregroundStyle(MCTheme.textSecondary)
+                Text("整机投屏").font(.callout).foregroundStyle(MCTheme.textSecondary)
                 Spacer()
                 if let original {
                     Button("直接引用 \(count) 处") { references(original, state) }
                         .buttonStyle(MCButtonStyle(.ghost, compact: true))
                     Menu {
-                        Button("设为默认") { star(original, state) }.disabled(state.library.defaults[mode] == item.id)
+                        Button("设为默认") { star(original, state) }.disabled(state.library.defaultProfileID == item.id)
                         Button("复制方案…") { begin(original, from: state.library, copy: true) }
                         Button("删除方案…", role: .destructive) { delete(original, state) }
                     } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(dirty)
                 } else {
                     Menu("从方案填入") {
-                        Button("内置基础值") { edit { $0.values = .base(mode) } }
-                        ForEach(state.library.list(mode)) { profile in
+                        Button("内置基础值") { edit { $0.values = .base } }
+                        ForEach(state.library.profiles) { profile in
                             Button(profile.name) { edit { $0.values = profile.values } }
                         }
                     }.fixedSize()
                 }
             }
             HStack {
-                if state.library.defaults[mode] == item.id { Image(systemName: "star.fill").foregroundStyle(MCTheme.accent) }
+                if state.library.defaultProfileID == item.id { Image(systemName: "star.fill").foregroundStyle(MCTheme.accent) }
                 TextField("方案名称", text: binding(\.name, item)).font(.system(size: 15, weight: .semibold))
                 TextField("描述（可选）", text: binding(\.detail, item))
             }
-            ProjectionFieldsView(mode: mode, base: .base(mode), patch: binding(\.values, item))
+            ProjectionFieldsView(base: .base, patch: binding(\.values, item))
             Divider()
             HStack {
                 Button { if let last = history.popLast() { draft = last } } label: { Image(systemName: "arrow.uturn.backward") }
@@ -284,8 +279,8 @@ struct ProjectionLibraryView: View {
         original = copy ? nil : item
         if let item, !copy { draft = item }
         else {
-            let name = library.uniqueName(item.map { $0.name + " 副本" } ?? "新建方案", mode: mode)
-            draft = .init(mode: mode, name: name, detail: item?.detail ?? "", values: item?.values ?? .base(mode))
+            let name = library.uniqueName(item.map { $0.name + " 副本" } ?? "新建方案")
+            draft = .init(name: name, detail: item?.detail ?? "", values: item?.values ?? .base)
         }
     }
 
@@ -296,11 +291,11 @@ struct ProjectionLibraryView: View {
 
     private func save() -> Bool {
         let state = session.projectionSnapshot()
-        guard let item = draft, state.library.profile(mode, item.id) == original else {
+        guard let item = draft, state.library.profile(item.id) == original else {
             error = "方案已变化，请重新打开。"; return false
         }
         var next = state
-        guard next.library.put(item) else { error = item.values.validationError ?? "方案名不能为空，也不能与同模式下的方案重名。"; return false }
+        guard next.library.put(item) else { error = item.values.validationError ?? "方案名不能为空，也不能与现有方案重名。"; return false }
         let changed = session.commitProjection(next, from: state) { impact in
             if original?.values == item.values { return true }
             if !impact.changes.isEmpty || !impact.stops.isEmpty {
@@ -309,7 +304,7 @@ struct ProjectionLibraryView: View {
             return impactCheck(item, impact: impact)
         }
         guard changed else { error = "方案未保存。"; return false }
-        original = next.library.profile(mode, item.id)
+        original = next.library.profile(item.id)
         draft = original
         error = ""
         history = []
@@ -318,19 +313,19 @@ struct ProjectionLibraryView: View {
 
     private func impactCheck(_ item: ProjectionProfile, impact: ProjectionImpact) -> Bool {
         var result = impact
-        result.compare(original?.values ?? .base(mode), item.values, label: item.name)
+        result.compare(original?.values ?? .base, item.values, label: item.name)
         return result.warnings.isEmpty || result.confirm("确认更改敏感设置？")
     }
 
     private func star(_ item: ProjectionProfile, _ state: ProjectionSnapshot) {
         var next = state
-        next.library.defaults[mode] = item.id
-        _ = session.commitProjection(next, from: state) { $0.confirm("将「\(item.name)」设为\(mode.title)默认方案？") }
+        next.library.defaultProfileID = item.id
+        _ = session.commitProjection(next, from: state) { $0.confirm("将「\(item.name)」设为默认方案？") }
     }
 
     private func restore(_ state: ProjectionSnapshot) {
         var next = state
-        next.library.restore(mode)
+        next.library.restore()
         let count = next.library.profiles.count - state.library.profiles.count
         guard count > 0 else { error = "初始方案均已存在。"; return }
         if session.commitProjection(next, from: state, confirm: {
@@ -343,7 +338,7 @@ struct ProjectionLibraryView: View {
         let indirect = state.references(item, direct: false)
         let alert = NSAlert()
         alert.messageText = "「\(item.name)」的引用"
-        alert.informativeText = "直接选择 \(direct.count) 处，间接跟随 \(indirect.count) 处。仅统计本机已保存的配置和已读取的设备与应用。"
+        alert.informativeText = "直接选择 \(direct.count) 处，间接跟随 \(indirect.count) 处。仅统计本机已保存的设备配置。"
         let lines = direct.map { "直接选择  ·  " + $0 } + indirect.map { "间接跟随  ·  " + $0 }
         if !lines.isEmpty { alert.accessoryView = ProjectionImpact.list(lines) }
         alert.addButton(withTitle: "完成")
@@ -351,9 +346,9 @@ struct ProjectionLibraryView: View {
     }
 
     private func delete(_ item: ProjectionProfile, _ state: ProjectionSnapshot) {
-        let others = state.library.list(mode).filter { $0.id != item.id }
+        let others = state.library.profiles.filter { $0.id != item.id }
         let direct = state.references(item, direct: true).count
-        let isDefault = state.library.defaults[mode] == item.id
+        let isDefault = state.library.defaultProfileID == item.id
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "删除「\(item.name)」？"

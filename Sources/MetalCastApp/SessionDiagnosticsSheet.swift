@@ -23,7 +23,6 @@ struct SessionDiagnosticsSheet: View {
     @ObservedObject var mirror: MirrorSession
     @ObservedObject var session = SessionManager.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var confirmingVirtualFallback = false
 
     private struct PipelineStage: Identifiable {
         let id: Int
@@ -33,28 +32,22 @@ struct SessionDiagnosticsSheet: View {
     }
 
     private enum Probe {
-        case checking, unknown, changed
-        case result(user: Int, unlocked: Bool?, visible: Bool?)
+        case checking, unknown
+        case user(Int)
     }
 
     @State private var probe = Probe.checking
 
     private func checkTarget() async {
         while !Task.isCancelled && mirror.isCurrent {
-            let display = mirror.displayID
             let next: Probe
-            do {
-                let info = try await session.appService.inspectProjection(
-                    on: mirror.device, app: mirror.foregroundApp, display: display
-                )
-                next = .result(user: info.user, unlocked: info.unlocked, visible: info.targetVisible)
-            } catch ADBError.appUserChanged {
-                next = .changed
-            } catch {
+            if let user = try? await session.appService.activeAppUser(on: mirror.device) {
+                next = .user(user)
+            } else {
                 next = .unknown
             }
             guard !Task.isCancelled, mirror.isCurrent else { return }
-            if display == mirror.displayID { probe = next }
+            probe = next
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
         }
     }
@@ -64,42 +57,14 @@ struct SessionDiagnosticsSheet: View {
         let online = session.isBound(mirror)
         let active = mirror.isCurrent
         let transport = "\(mirror.device.serial) · \(mirror.device.isWifi ? "Wi-Fi" : "USB")\(mirror.device.transportId.map { " · tid:\($0)" } ?? "")"
-        let app = mirror.foregroundApp
         var spaceText = "待检测"
         var spaceTone = MCPillTone.neutral
-        var displayText = mirror.displayModeDescription
-        var displayTone = MCPillTone.neutral
         switch probe {
         case .checking: spaceText = "检测中…"
-        case .changed:
-            spaceText = "当前 Android 用户已变化"
-            spaceTone = .danger
         case .unknown: spaceText = "无法读取 Android 用户"
-        case let .result(user, unlocked, visible):
-            if let app {
-                spaceText = "\(app.space.badge ?? "原应用") · 用户 \(user)"
-                switch unlocked {
-                case true:
-                    spaceText += " · 已解锁"
-                    spaceTone = .success
-                case false:
-                    spaceText += " · 未解锁或已暂停"
-                    spaceTone = .danger
-                case nil: spaceText += " · 解锁状态未知"
-                }
-                switch visible {
-                case true:
-                    displayText += " · 已匹配"
-                    displayTone = .success
-                case false:
-                    displayText += " · 未匹配到目标"
-                    displayTone = .warning
-                case nil: displayText += " · 待确认"
-                }
-            } else {
-                spaceText = "当前用户 \(user)"
-                spaceTone = .success
-            }
+        case .user(let user):
+            spaceText = "当前用户 \(user)"
+            spaceTone = .success
         }
 
         let now = ContinuousClock.now
@@ -114,7 +79,6 @@ struct SessionDiagnosticsSheet: View {
         if !active { control = ("已停止", .neutral) }
         else if mirror.options.readOnlyMode { control = ("只读模式，控制已关闭", .neutral) }
         else if !mirror.hasControlChannel { control = ("等待控制握手…", .warning) }
-        else if !mirror.displayLeaseValid { control = ("前台校验未通过，输入已暂停", .warning) }
         else if !mirror.canControl { control = ("已连接，等待输入就绪", .warning) }
         else { control = (mirror.ownsClipboard ? "已连接 · 剪贴板焦点" : "已连接", .success) }
 
@@ -122,27 +86,18 @@ struct SessionDiagnosticsSheet: View {
         let decoded = flow == .flowing || flow == .presenting
         return [
             .init(id: 1, title: "1. ADB 传输通道", detail: online ? transport : "连接已变化", tone: online ? .success : .danger),
-            .init(id: 2, title: "2. Android 用户与分身空间", detail: active ? spaceText : "已停止", tone: active ? spaceTone : .neutral),
-            .init(id: 3, title: "3. 目标显示屏幕", detail: active ? displayText : "已停止", tone: active ? displayTone : .neutral),
+            .init(id: 2, title: "2. Android 用户空间", detail: active ? spaceText : "已停止", tone: active ? spaceTone : .neutral),
+            .init(id: 3, title: "3. 目标显示屏幕", detail: active ? "主屏幕 (Display #0)" : "已停止", tone: active ? .neutral : .neutral),
             .init(id: 4, title: "4. VideoToolbox 解码", detail: "\(t.codecName) · 收包 \(age(progress.video)) · 解码 \(age(progress.decoded))",
                   tone: inactive ? .neutral : (decoded ? .success : .warning)),
             .init(id: 5, title: "5. Metal 画面呈现", detail: "最近呈现 \(age(progress.presented))",
                   tone: inactive ? .neutral : (flow == .flowing ? .success : .warning)),
-            .init(id: 6, title: "6. 控制通道与前台校验", detail: control.0, tone: control.1)
+            .init(id: 6, title: "6. 控制通道状态", detail: control.0, tone: control.1)
         ]
     }
 
     private var adviceText: String {
         guard mirror.isCurrent else { return "当前会话已结束，请返回设备页查看连接状态。" }
-        switch probe {
-        case .changed: return "Android 用户发生变化，请重新确认设备和应用实例。"
-        case .result(_, false, _): return "请在设备上启用并解锁分身空间，再检查连接。"
-        case .result(_, _, false): return "未在目标屏幕匹配到此应用，请检查应用是否切到后台或其他屏幕。"
-        default: break
-        }
-        if mirror.hasControlChannel && !mirror.displayLeaseValid {
-            return "MuMu 前台校验暂未通过，输入已暂停。请确认目标应用是否仍在对应副屏。"
-        }
         switch mirror.frameProgress.state(at: .now) {
         case .waiting: return "尚未收到视频数据。请检查连接，必要时仅重连当前窗口。"
         case .idle: return "近期没有新视频数据，静止画面也可能出现这种情况。操作设备后若仍无变化，请检查连接。"
@@ -151,12 +106,8 @@ struct SessionDiagnosticsSheet: View {
         case .flowing: break
         }
         if mirror.options.readOnlyMode { return "画面正在更新。只读模式已关闭输入，如需控制请修改设备设置。" }
-        if !mirror.canControl { return "画面正在更新，控制通道或应用尚未就绪。" }
-        return "近期已收到、解码并呈现视频帧。请结合上方检测结果确认目标屏幕与输入状态。"
-    }
-
-    private var canFallbackToVirtual: Bool {
-        mirror.projection?.screen == .muMuNative && mirror.isCurrent
+        if !mirror.canControl { return "画面正在更新，控制通道尚未就绪。" }
+        return "近期已收到、解码并呈现视频帧，控制通道已就绪。"
     }
 
     var body: some View {
@@ -184,15 +135,15 @@ struct SessionDiagnosticsSheet: View {
                 HStack(spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(mirror.projection == nil ? MCTheme.controlWell : MCTheme.accentSoft)
-                        Image(systemName: mirror.projection == nil ? "iphone" : "rectangle.on.rectangle")
+                            .fill(MCTheme.controlWell)
+                        Image(systemName: "iphone")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(mirror.projection == nil ? MCTheme.textPrimary : MCTheme.accent)
+                            .foregroundStyle(MCTheme.textPrimary)
                     }
                     .frame(width: 38, height: 38)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(mirror.visibleAppTitle ?? "\(mirror.device.model ?? "Android") · 整机主屏")
+                        Text("\(mirror.device.model ?? "Android") · 整机主屏")
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(MCTheme.textPrimary)
                         Text("\(mirror.device.mirrorTitle) · \(mirror.device.serial)")
@@ -255,27 +206,6 @@ struct SessionDiagnosticsSheet: View {
                         RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
                             .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
                     )
-
-                if confirmingVirtualFallback {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(MCTheme.warning)
-                        Text("切换至 scrcpy 虚拟屏可能迁移当前应用任务，关闭虚拟屏窗口时将释放其中任务；请先保存数据。")
-                            .font(.system(size: 12))
-                            .foregroundStyle(MCTheme.warning)
-                    }
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                            .fill(MCTheme.warningSoft)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                            .strokeBorder(MCTheme.warning.opacity(0.35), lineWidth: 1)
-                    )
-                }
             }
             .padding(20)
 
@@ -291,41 +221,18 @@ struct SessionDiagnosticsSheet: View {
 
                 Spacer()
 
-                if confirmingVirtualFallback {
-                    Button("取消") { confirmingVirtualFallback = false }
-                        .buttonStyle(MCButtonStyle(.secondary))
-                    Button("确认切换虚拟屏") {
-                        session.reconnectSingleSession(mirror, fallbackToVirtualDisplay: true)
-                        dismiss()
-                    }
-                    .buttonStyle(MCButtonStyle(.primary))
-                    .disabled(!canFallbackToVirtual)
-                } else {
-                    if canFallbackToVirtual {
-                        Button("回退至虚拟屏…") { confirmingVirtualFallback = true }
-                            .buttonStyle(MCButtonStyle(.secondary))
-                    }
-                    Button("仅重连此窗口") {
-                        if mirror.projection != nil {
-                            let alert = NSAlert()
-                            alert.messageText = "仅重连此应用窗口？"
-                            alert.informativeText = "虚拟屏会重新创建，未保存的内容可能丢失。取消将保留已保存的设置。"
-                            alert.addButton(withTitle: "取消")
-                            alert.addButton(withTitle: "重新投屏")
-                            guard alert.runModal() == .alertSecondButtonReturn, mirror.isCurrent else { return }
-                        }
-                        session.reconnectSingleSession(mirror, fallbackToVirtualDisplay: false)
-                        dismiss()
-                    }
-                    .buttonStyle(MCButtonStyle(.primary))
-                    .disabled(!mirror.isCurrent)
+                Button("仅重连此窗口") {
+                    session.reconnectSingleSession(mirror)
+                    dismiss()
                 }
+                .buttonStyle(MCButtonStyle(.primary))
+                .disabled(!mirror.isCurrent)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
             .background(MCTheme.cardSubtle)
         }
-        .task(id: mirror.foregroundApp?.id) {
+        .task {
             probe = .checking
             await checkTarget()
         }

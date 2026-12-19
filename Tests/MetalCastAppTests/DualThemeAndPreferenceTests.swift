@@ -8,10 +8,9 @@ import Testing
 struct DualThemeAndPreferenceTests {
     private let a = ADBDevice(serial: "DEV-A", state: .device, model: "PhoneA", transportId: "10")
     private let b = ADBDevice(serial: "DEV-B", state: .device, model: "PhoneB", transportId: "11")
-    private let app = AndroidApp(packageName: "com.example.notes", name: "Notes", isSystem: false)!
 
-    @Test("Full-device and app-mirroring configs remain isolated with a saved app preset")
-    func isolatedFullAndAppOptions() async throws {
+    @Test("Per-device full-device configs remain isolated across devices")
+    func isolatedDeviceOptions() async throws {
         let suite = "MetalCast.Tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -19,42 +18,23 @@ struct DualThemeAndPreferenceTests {
         let manager = SessionManager(defaults: defaults) { _ in }
         manager.applyDeviceList([a, b], generation: 1)
 
-        // Configure full-device options to 1080P/60fps and app options to 720P/30fps
         manager.selectedDevice = a
         manager.options.applyPreset(.balanced)
         manager.options.readOnlyMode = false
         manager.options.clipboardSyncEnabled = true
-        manager.appOptions.applyPreset(.multiWindow)
-        #expect(manager.options.qualityPreset == .balanced)
-        #expect(manager.appOptions.qualityPreset == .multiWindow)
-        #expect(manager.options.selectedResolution == 1080)
-        #expect(manager.appOptions.selectedResolution == 720)
 
-        // Launch app with device appOptions
-        manager.startOrFocus(device: a, projection: AppProjection(app: app))
-        let appSession = try #require(manager.session(for: a, app: app))
-        #expect(appSession.options.selectedResolution == 720)
-        #expect(appSession.options.selectedFps == 30)
-        #expect(!appSession.options.isAudioEnabled)
-        #expect(!appSession.options.clipboardAllowed)
-        appSession.stop()
-        await appSession.cleanupTask?.value
+        manager.selectedDevice = b
+        manager.options.applyPreset(.multiWindow)
 
-        var overrides = AppMirrorOverrides(allowClipboardPaste: true)
-        overrides.applyPreset(.smooth)
-        manager.preferences.saveOverrides(overrides, for: app, on: a)
-        manager.startOrFocus(device: a, projection: AppProjection(app: app))
-        let boosted = try #require(manager.session(for: a, app: app))
-        #expect(boosted.projection?.allowClipboardPaste == true && !boosted.options.clipboardAllowed)
-        #expect(boosted.options.selectedResolution == 0)
-        #expect(boosted.options.selectedFps == 120)
-        #expect(boosted.options.selectedCodec == "h265")
-        // Stored per-device appOptions must remain unchanged
-        #expect(manager.appOptions.selectedResolution == 720)
-        #expect(manager.appOptions.selectedFps == 30)
-        // Stored per-device full-device options must remain unchanged
-        #expect(manager.options.selectedResolution == 1080)
-        #expect(manager.options.selectedFps == 60)
+        #expect(manager.preferences.load(for: a).selectedResolution == 1080)
+        #expect(manager.preferences.load(for: b).selectedResolution == 720)
+
+        manager.startOrFocus(device: a)
+        manager.startOrFocus(device: b)
+        let sessionA = try #require(manager.session(for: a))
+        let sessionB = try #require(manager.session(for: b))
+        #expect(sessionA.options.selectedResolution == 1080)
+        #expect(sessionB.options.selectedResolution == 720)
 
         await manager.stopAllAndAwaitCleanup()
     }
@@ -113,8 +93,8 @@ struct DualThemeAndPreferenceTests {
         await manager.stopAllAndAwaitCleanup()
     }
 
-    @Test("Single-window reconnect isolates peer sessions and supports MuMu virtual fallback")
-    func singleWindowReconnectAndFallback() async throws {
+    @Test("Single-window reconnect isolates peer sessions and reloads saved options")
+    func singleWindowReconnect() async throws {
         let suite = "MetalCast.Tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -125,51 +105,24 @@ struct DualThemeAndPreferenceTests {
         manager.startOrFocus(device: b)
         let peer = try #require(manager.session(for: b))
 
-        manager.appOptions.allowClipboardPaste = true
-        let nativeProj = AppProjection(app: app, screen: .muMuNative)
-        manager.startOrFocus(device: a, projection: nativeProj)
-        let original = try #require(manager.session(for: a, app: app))
+        manager.selectedDevice = a
+        manager.options.applyPreset(.multiWindow)
+        manager.startOrFocus(device: a)
+        let original = try #require(manager.session(for: a))
         let originalID = original.id
 
-        manager.reconnectSingleSession(original, fallbackToVirtualDisplay: true)
+        manager.options.applyPreset(.smooth)
+        manager.reconnectSingleSession(original)
         #expect(peer.isCurrent)
 
-        for _ in 0..<100 where manager.session(for: a, app: app)?.id == originalID || manager.session(for: a, app: app) == nil {
+        for _ in 0..<100 where manager.session(for: a)?.id == originalID || manager.session(for: a) == nil {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
 
-        let replaced = try #require(manager.session(for: a, app: app))
+        let replaced = try #require(manager.session(for: a))
         #expect(replaced.id != originalID)
-        #expect(replaced.projection?.screen == .muMuVirtual)
-        #expect(replaced.projection?.allowClipboardPaste == true)
-        #expect(peer.isCurrent)
-
-        await manager.stopAllAndAwaitCleanup()
-    }
-
-    @Test("Switching one device from app windows to full-device leaves peer devices untouched")
-    func switchDeviceToFullScreenMode() async throws {
-        let suite = "MetalCast.Tests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-
-        let manager = SessionManager(defaults: defaults) { _ in }
-        manager.applyDeviceList([a, b], generation: 1)
-
-        manager.startOrFocus(device: b)
-        let peer = try #require(manager.session(for: b))
-
-        manager.startOrFocus(device: a, projection: AppProjection(app: app))
-        #expect(manager.mode(for: a) == .applications)
-
-        manager.switchDeviceToFullScreen(a)
-
-        for _ in 0..<100 where manager.mode(for: a) != .fullDevice {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-
-        #expect(manager.mode(for: a) == .fullDevice)
-        #expect(manager.session(for: a) != nil)
+        #expect(replaced.options.selectedFps == 120)
+        #expect(replaced.options.selectedCodec == "h265")
         #expect(peer.isCurrent)
 
         await manager.stopAllAndAwaitCleanup()

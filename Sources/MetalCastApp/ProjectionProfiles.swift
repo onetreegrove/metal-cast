@@ -1,53 +1,6 @@
 import Foundation
 import MetalCastCore
 
-enum ProjectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case full, app
-    var id: Self { self }
-    var title: String { self == .full ? "整机投屏" : "应用投屏" }
-}
-
-enum ScreenSource: String, Codable, CaseIterable, Sendable {
-    case automatic = "自动", virtual = "虚拟屏", native = "MuMu 独立屏"
-}
-
-struct DisplaySize: Codable, Equatable, Hashable, Sendable {
-    var width: Int
-    var height: Int
-    static let phone = Self(width: 720, height: 1280)
-    static let hd = Self(width: 1080, height: 1920)
-    static let physical = Self(width: 0, height: 0)
-    var title: String { self == .physical ? "跟随物理屏" : "\(width) × \(height)" }
-}
-
-enum DisplayDirection: String, Codable, CaseIterable, Sendable {
-    case original = "由尺寸决定", portrait = "竖屏", landscape = "横屏"
-}
-
-struct AppDisplaySettings: Codable, Equatable, Sendable {
-    var source: ScreenSource = .automatic
-    var size: DisplaySize = .phone
-    var direction: DisplayDirection = .original
-    var dpi = 300
-    var longEdge: UInt16 = 1280
-
-    static func legacy(_ preset: UInt16) -> Self {
-        switch preset {
-        case 720: return .init()
-        case 1080: return .init(size: .hd, dpi: 420, longEdge: 1920)
-        default: return .init(size: .physical, longEdge: 0)
-        }
-    }
-
-    var oriented: DisplaySize {
-        if (direction == .portrait && size.width > size.height) ||
-            (direction == .landscape && size.height > size.width) {
-            return DisplaySize(width: size.height, height: size.width)
-        }
-        return size
-    }
-}
-
 enum InitialSize: Equatable, Codable, Hashable, Sendable {
     case remembered, adaptive, width(Int)
 }
@@ -62,8 +15,8 @@ struct WindowDefaults: Equatable, Codable, Sendable {
     var toolbar: InitialToolbar = .remembered
 }
 
-/// Profiles have every field of their mode. A local patch uses the same schema
-/// but nil means inherit. In particular false, 0 and equal values are explicit.
+/// Profiles have every field of full-device mirroring. A local patch uses the
+/// same schema where nil means inherit. In particular false, 0 and equal values are explicit.
 struct ProjectionValues: Codable, Equatable, Sendable {
     var edge: UInt16?
     var fps: UInt16?
@@ -76,13 +29,6 @@ struct ProjectionValues: Codable, Equatable, Sendable {
     var toolbar: InitialToolbar?
     var right: MirrorRightClickAction?
     var invert: Bool?
-
-    var source: ScreenSource?
-    var size: DisplaySize?
-    var direction: DisplayDirection?
-    var dpi: Int?
-    var paste: Bool?
-    var close: AppWindowClosePolicy?
 
     var orientation: MirrorCaptureOrientation?
     var readOnly: Bool?
@@ -117,12 +63,8 @@ struct ProjectionValues: Codable, Equatable, Sendable {
                 guard let value = values[keyPath: key] else { return "跟随" }
                 switch value {
                 case let toggle as Bool: return toggle ? "开启" : "关闭"
-                case let size as DisplaySize: return size.title
-                case let option as ScreenSource: return option.rawValue
-                case let option as DisplayDirection: return option.rawValue
                 case let option as MirrorRightClickAction: return option.title
                 case let option as MirrorCaptureOrientation: return option.title
-                case let option as AppWindowClosePolicy: return option.title
                 case let option as MirrorAudioSource: return option.title
                 case let option as InitialToolbar: return option.rawValue
                 case let option as InitialDock: return option.rawValue
@@ -149,9 +91,7 @@ struct ProjectionValues: Codable, Equatable, Sendable {
         .init("编码长边", \.edge), .init("帧率", \.fps), .init("码率", \.bitrate), .init("编码", \.codec),
         .init("置顶", \.top), .init("窗口大小", \.window), .init("位置", \.position),
         .init("工具栏位置", \.dock), .init("工具栏显示", \.toolbar),
-        .init("右键", \.right), .init("滚轮", \.invert), .init("屏幕来源", \.source),
-        .init("尺寸", \.size), .init("方向", \.direction), .init("DPI", \.dpi),
-        .init("中文输入与手动粘贴", \.paste), .init("关闭应用", \.close),
+        .init("右键", \.right), .init("滚轮", \.invert),
         .init("采集方向", \.orientation), .init("只读", \.readOnly), .init("双向剪贴板", \.sync),
         .init("键鼠映射", \.keyMap), .init("默认键位", \.preset), .init("音频", \.audio),
         .init("音频来源", \.audioSource), .init("手机发声", \.duplicate), .init("音量", \.volume),
@@ -172,9 +112,7 @@ struct ProjectionValues: Codable, Equatable, Sendable {
         return result
     }
 
-    static func base(_ mode: ProjectionMode) -> Self {
-        mode == .full ? full(.init()) : app(.init())
-    }
+    static let base = full(.init())
 
     static func full(_ options: MirrorLaunchOptions) -> Self {
         let layout = options.layout ?? .init()
@@ -186,17 +124,6 @@ struct ProjectionValues: Codable, Equatable, Sendable {
                     audioSource: options.audioSource, duplicate: options.audioDuplicate, volume: options.audioVolume,
                     screenOff: options.screenOffOnStart, awake: options.stayAwake, powerOff: options.powerOffOnClose,
                     touches: options.showTouches)
-    }
-
-    static func app(_ options: AppMirrorOptions) -> Self {
-        let layout = options.layout ?? .init()
-        let display = options.displaySettings
-        return Self(edge: display.longEdge, fps: options.selectedFps, bitrate: options.selectedBitrate,
-                    codec: options.selectedCodec, top: options.top ?? false, window: layout.size, position: layout.position,
-                    dock: layout.dock, toolbar: layout.toolbar, right: options.right ?? .back, invert: options.invert ?? false,
-                    source: options.preferMuMuNativeDisplay ? display.source : .virtual,
-                    size: display.size, direction: display.direction, dpi: display.dpi,
-                    paste: options.allowClipboardPaste, close: options.closePolicy)
     }
 
     var layout: WindowDefaults? {
@@ -216,33 +143,10 @@ struct ProjectionValues: Codable, Equatable, Sendable {
             presetID: preset ?? "gameforpeace.json", layout: layout)
     }
 
-    var appOptions: AppMirrorOptions {
-        let display = AppDisplaySettings(source: source ?? .automatic, size: size ?? .phone, direction: direction ?? .original,
-                                         dpi: dpi ?? 300, longEdge: edge ?? 1280)
-        let preset: UInt16 = display.size == .phone ? 720 : display.size == .hd ? 1080 : 0
-        var options = AppMirrorOptions(selectedResolution: preset, selectedFps: fps ?? 30,
-                                       selectedBitrate: bitrate ?? 8_000_000, selectedCodec: codec ?? "h264",
-                                       preferMuMuNativeDisplay: source != .virtual)
-        if paste == false { options.allowClipboardPaste = false }
-        options.closePolicy = close ?? .mirrorOnly
-        var legacy = AppDisplaySettings.legacy(preset)
-        if source == .virtual { legacy.source = .virtual }
-        options.display = legacy == display ? nil : display
-        options.layout = layout
-        options.top = top == true ? true : nil
-        options.right = right == .back ? nil : right
-        options.invert = invert == true ? true : nil
-        return options
-    }
-
     var validationError: String? {
         if let edge, edge != 0 && (!(256...8192).contains(edge) || edge % 2 != 0) { return "编码长边应为 256–8192 的偶数，或 0 表示不限。" }
         if let fps, fps > 240 { return "帧率应为 0–240。" }
         if let bitrate, !(100_000...200_000_000).contains(bitrate) { return "码率应为 0.1–200 Mbps。" }
-        if let size, size != .physical, [size.width, size.height].contains(where: { !(320...8192).contains($0) || $0 % 2 != 0 }) {
-            return "虚拟屏宽高应为 320–8192 的偶数。"
-        }
-        if let dpi, !(120...640).contains(dpi) { return "DPI 应为 120–640。" }
         if case let .width(width) = window, !(240...3840).contains(width) { return "窗口宽度应为 240–3840 pt。" }
         if let volume, !(0...1).contains(volume) { return "音量应为 0–100%。" }
         return nil
@@ -263,7 +167,7 @@ struct ProjectionLink: Codable, Equatable, Sendable {
 
 struct ProjectionProfile: Identifiable, Codable, Equatable {
     var id = UUID()
-    var mode: ProjectionMode
+    var mode: String = "full"
     var name: String
     var detail = ""
     var values: ProjectionValues
@@ -277,24 +181,53 @@ struct ProjectionProfile: Identifiable, Codable, Equatable {
 
 struct ProjectionLibrary: Codable, Equatable {
     var profiles: [ProjectionProfile] = []
-    var defaults: [ProjectionMode: UUID] = [:]
-    // Pre-v2 global read-only applied to both modes, including unknown devices.
+    var defaultProfileID: UUID?
+    // Pre-v2 global read-only applied to unknown devices.
     var legacyProtection = false
     var unreadable: Bool?
 
-    func list(_ mode: ProjectionMode) -> [ProjectionProfile] { profiles.filter { $0.mode == mode } }
-    func profile(_ mode: ProjectionMode, _ id: UUID?) -> ProjectionProfile? {
-        profiles.first { $0.id == (id ?? defaults[mode]) && $0.mode == mode }
+    private enum CodingKeys: String, CodingKey {
+        case profiles, defaults, legacyProtection, unreadable
     }
 
-    func resolve(_ mode: ProjectionMode, _ link: ProjectionLink, parent: ProjectionValues? = nil) -> ProjectionValues {
-        let base = link.profileID == nil ? parent : nil
-        let selected = profile(mode, link.profileID) ?? profile(mode, nil)
-        return (base ?? ProjectionValues.base(mode).merging(selected?.values ?? .init())).merging(link.custom)
+    init(profiles: [ProjectionProfile] = [], defaultProfileID: UUID? = nil,
+         legacyProtection: Bool = false, unreadable: Bool? = nil) {
+        self.profiles = profiles
+        self.defaultProfileID = defaultProfileID
+        self.legacyProtection = legacyProtection
+        self.unreadable = unreadable
     }
 
-    func uniqueName(_ proposed: String, mode: ProjectionMode) -> String {
-        let taken = Set(list(mode).map { $0.name.lowercased() })
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let all = try c.decodeIfPresent([ProjectionProfile].self, forKey: .profiles) ?? []
+        profiles = all.filter { $0.mode == "full" }
+        let map = try c.decodeIfPresent([String: UUID].self, forKey: .defaults) ?? [:]
+        defaultProfileID = map["full"]
+        legacyProtection = try c.decodeIfPresent(Bool.self, forKey: .legacyProtection) ?? false
+        unreadable = try c.decodeIfPresent(Bool.self, forKey: .unreadable)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(profiles, forKey: .profiles)
+        let map = defaultProfileID.map { ["full": $0] } ?? [:]
+        try c.encode(map, forKey: .defaults)
+        try c.encode(legacyProtection, forKey: .legacyProtection)
+        try c.encodeIfPresent(unreadable, forKey: .unreadable)
+    }
+
+    func profile(_ id: UUID?) -> ProjectionProfile? {
+        profiles.first { $0.id == (id ?? defaultProfileID) }
+    }
+
+    func resolve(_ link: ProjectionLink) -> ProjectionValues {
+        let selected = profile(link.profileID) ?? profile(nil)
+        return ProjectionValues.base.merging(selected?.values ?? .init()).merging(link.custom)
+    }
+
+    func uniqueName(_ proposed: String) -> String {
+        let taken = Set(profiles.map { $0.name.lowercased() })
         var name = proposed
         var i = 2
         while taken.contains(name.lowercased()) { name = "\(proposed) \(i)"; i += 1 }
@@ -304,46 +237,41 @@ struct ProjectionLibrary: Codable, Equatable {
     @discardableResult
     mutating func put(_ input: ProjectionProfile) -> Bool {
         var profile = input
+        profile.mode = "full"
         profile.name = input.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !profile.name.isEmpty, profile.values.validationError == nil,
-              !profiles.contains(where: { $0.mode == profile.mode && $0.id != profile.id &&
+              !profiles.contains(where: { $0.id != profile.id &&
                   $0.name.caseInsensitiveCompare(profile.name) == .orderedSame }) else { return false }
-        let base = ProjectionValues.base(profile.mode)
+        let base = ProjectionValues.base
         guard !ProjectionValues.fields.contains(where: { $0.present(profile.values) && !$0.present(base) }) else { return false }
         profile.values = base.merging(profile.values)
         if let i = profiles.firstIndex(where: { $0.id == profile.id }) {
-            guard profiles[i].mode == profile.mode else { return false }
             profiles[i] = profile
         } else { profiles.append(profile) }
-        if defaults[profile.mode] == nil { defaults[profile.mode] = profile.id }
+        if defaultProfileID == nil { defaultProfileID = profile.id }
         return true
     }
 
-    static func initial(_ mode: ProjectionMode) -> [ProjectionProfile] {
-        let base = ProjectionValues.base(mode)
+    static func initial() -> [ProjectionProfile] {
+        let base = ProjectionValues.base
         func plan(_ name: String, _ detail: String, _ patch: ProjectionValues) -> ProjectionProfile {
-            .init(mode: mode, name: name, detail: detail, values: base.merging(patch))
+            .init(name: name, detail: detail, values: base.merging(patch))
         }
-        let daily = plan("日常使用", "日常浏览与操作", .init(edge: mode == .app ? 1920 : 0, fps: 60, bitrate: 16_000_000))
-        if mode == .full {
-            return [daily, plan("高清游戏", "高帧率 · 启动息屏", .init(fps: 120, bitrate: 32_000_000, codec: "h265", screenOff: true)),
-                    plan("低带宽", "无线网络 · 关闭音频", .init(edge: 1280, fps: 30, bitrate: 6_000_000, audio: false))]
-        }
-        return [daily, plan("游戏高清", "高帧率 · 横竖屏自适应", .init(edge: 0, fps: 120, bitrate: 32_000_000,
-                        codec: "h265", window: .adaptive, toolbar: .hidden, size: .hd, dpi: 420, close: .ask)),
-                plan("游戏挂机", "多窗口 · 低占用", .init(edge: 960, fps: 15, bitrate: 3_000_000, top: true,
-                        window: .width(360), toolbar: .hidden, paste: false)),
-                plan("办公聊天", "窗口置顶 · 关闭时停止应用", .init(fps: 30, top: true, close: .stopApp))]
+        return [
+            plan("日常使用", "日常浏览与操作", .init(edge: 0, fps: 60, bitrate: 16_000_000)),
+            plan("高清游戏", "高帧率 · 启动息屏", .init(fps: 120, bitrate: 32_000_000, codec: "h265", screenOff: true)),
+            plan("低带宽", "无线网络 · 关闭音频", .init(edge: 1280, fps: 30, bitrate: 6_000_000, audio: false))
+        ]
     }
 
-    mutating func restore(_ mode: ProjectionMode) {
-        for var item in Self.initial(mode) {
-            if list(mode).contains(where: { saved in
+    mutating func restore() {
+        for var item in Self.initial() {
+            if profiles.contains(where: { saved in
                 let suffix = saved.name.dropFirst(item.name.count + 1)
                 let restored = saved.name.hasPrefix(item.name + " ") && Int(suffix) != nil
                 return saved.values == item.values && saved.detail == item.detail && (saved.name == item.name || restored)
             }) { continue }
-            item.name = uniqueName(item.name, mode: mode)
+            item.name = uniqueName(item.name)
             put(item)
         }
     }

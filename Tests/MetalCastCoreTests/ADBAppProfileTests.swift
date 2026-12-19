@@ -50,52 +50,7 @@ struct ADBAppProfileTests {
         }
     }
 
-    @Test("Only a permission controller above the expected activity in this exact user's task can appear")
-    func permissionDialog() throws {
-        let copy = try #require(AndroidApp(packageName: "com.demo.client", name: "Demo", isSystem: false, space: work))
-        let dialog = """
-        Display #25 (activities from top to bottom):
-          topResumedActivity=ActivityRecord{aaa u10 com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity t8}
-          * Hist  #1: ActivityRecord{aaa u10 com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity t8}
-          * Hist  #0: ActivityRecord{bbb u10 com.demo.client/.Main t8}
-        Display #26 (activities from top to bottom):
-          * Hist  #0: ActivityRecord{ccc u10 com.demo.client/.Main t8}
-        """
-        #expect(ADBManager.displayMatch(dialog, app: copy, display: 25) == .permissionController("com.google.android.permissioncontroller"))
-        for (from, to) in [("bbb u10", "bbb u0"), ("aaa u10", "aaa u0"), ("bbb u10 com.demo.client", "bbb u10 com.demo.client.clone"),
-                           ("bbb u10 com.demo.client/.Main t8", "bbb u10 com.demo.client/.Main t18"),
-                           ("com.google.android.permissioncontroller", "org.fake.controller"),
-                           ("GrantPermissionsActivity", "OtherActivity"), ("Display #25", "Display #0")] {
-            #expect(ADBManager.displayMatch(dialog.replacingOccurrences(of: from, with: to), app: copy, display: 25) == .missing)
-        }
-    }
-
-    @Test("Session-specific display log survives chunk boundaries and ignores unrelated IDs")
-    func display() throws {
-        var log = VirtualDisplayLog()
-        #expect(log.feed("New display: x (id=31)\n[server] INFO: New display: 720x1280/300 (id=0)\n") == nil)
-        #expect(log.feed("[server] INFO: New dis") == nil)
-        #expect(log.feed("play: 720x1280/300 (id=1") == nil)
-        #expect(log.feed("25)\n[server] INFO: OK") == 125)
-        let copy = try #require(AndroidApp(packageName: "com.demo.client", name: "Demo", isSystem: false, space: work))
-        let output = """
-        Display #0 (activities from top to bottom):
-          topResumedActivity=ActivityRecord{abc u10 com.demo.client/.Main t5}
-        Display #23 (activities from top to bottom):
-          topResumedActivity=ActivityRecord{def u0 com.demo.client/.Main t6}
-        Display #24 (activities from top to bottom):
-          topResumedActivity=ActivityRecord{ghi u10 com.demo.client.extra/.Main t7}
-        Display #25 (activities from top to bottom):
-          topResumedActivity=ActivityRecord{jkl u10 com.demo.client/.Main t8}
-        """
-        for id in [0, 23, 24, 26] {
-            #expect(ADBManager.displayMatch(output, app: copy, display: id) == .missing)
-        }
-        #expect(ADBManager.displayMatch(output, app: copy, display: 25) == .target)
-        #expect(ControlMessage.startApp(copy, forceStop: true).serialize().isEmpty)
-    }
-
-    @Test("Provisioning, install-existing, targeted restart and removal never operate on another user's copy")
+    @Test("Provisioning, install-existing, helper update and removal never operate on another user's copy")
     func lifecycle() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mc-work-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -149,14 +104,6 @@ struct ADBAppProfileTests {
           "-t 9 shell cmd package query-activities --components --user 10 "*"category.INFO"*) echo 'com.demo.client/.Main' ;;
           "-t 9 shell cmd package query-activities --components --user 0 "*"category.LEANBACK_LAUNCHER"*) echo 'com.demo.client/.TV' ;;
           "-t 9 shell cmd package query-activities "*) echo 'com.demo.client.extra/.WrongPackage' ;;
-          "-t 9 shell am start --user 0 --display 27 "*"category.LEANBACK_LAUNCHER"*"-n 'com.demo.client/.TV'") echo 'Starting: Intent' ;;
-          "-t 9 shell am force-stop --user 10 com.demo.client") exit 0 ;;
-          "-t 9 shell am start --user 10 --display 25 "*"-n 'com.demo.client/.Main'") echo 'Starting: Intent' ;;
-          "-t 9 shell dumpsys activity activities"*)
-            echo 'Display #27 (activities from top to bottom):'
-            echo '  topResumedActivity=ActivityRecord{jkl u0 com.demo.client/.TV t9}'
-            echo 'Display #25 (activities from top to bottom):'
-            echo '  topResumedActivity=ActivityRecord{jkl u10 com.demo.client/.Main t8}' ;;
           "-t 9 shell pm uninstall --user 10 com.demo.client") echo Success ;;
           *) exit 1 ;;
         esac
@@ -174,18 +121,12 @@ struct ADBAppProfileTests {
         try FileManager.default.removeItem(at: unsupported)
         let switched = directory.appendingPathComponent("switched")
         try Data().write(to: switched)
-        for restart in [false, true] {
-            await #expect(throws: ADBError.self) {
-                try await service.launchInstance(original, on: phone, display: 27, restart: restart)
-            }
-        }
         await #expect(throws: ADBError.self) {
             try await service.installApk(serial: "PHONE", transportId: "9", apkPath: apk.path, user: 0)
         }
         let blocked = try String(contentsOf: log, encoding: .utf8)
-        #expect(!blocked.contains(" install ") && !blocked.contains("am start ") && !blocked.contains("force-stop"))
+        #expect(!blocked.contains(" install ") && !blocked.contains("am start "))
         try FileManager.default.removeItem(at: switched)
-        try await service.launchInstance(original, on: phone, display: 27, restart: false)
         let error = directory.appendingPathComponent("error")
         try Data().write(to: error)
         await #expect(throws: ADBError.self) {
@@ -215,31 +156,16 @@ struct ADBAppProfileTests {
         await #expect(throws: ADBError.self) {
             try await service.changePackage(.createCopy(original, target: work), on: phone, user: 0)
         }
-        await #expect(throws: ADBError.self) {
-            try await service.launchInstance(copy, on: phone, display: 0, restart: true)
-        }
-        try await service.launchInstance(copy, on: phone, display: 25, restart: true)
-        let live = try await service.inspectProjection(on: phone, app: copy, display: 25)
-        #expect(live.user == 10 && live.unlocked == true && live.targetVisible == true)
-        let wrongUser = try await service.inspectProjection(on: phone, app: copy, display: 27)
-        #expect(wrongUser.targetVisible == false)
         try await service.changePackage(.uninstall(copy), on: phone, user: 0)
         for file in ["locked", "other"] {
             try Data().write(to: directory.appendingPathComponent(file))
-            let dormant = try await service.inspectProjection(on: phone, app: copy, display: 25)
-            #expect(dormant.unlocked == false && dormant.targetVisible == nil)
             await #expect(throws: ADBError.self) {
                 try await service.changePackage(.uninstall(copy), on: phone, user: 0)
-            }
-            await #expect(throws: ADBError.self) {
-                try await service.launchInstance(copy, on: phone, display: 25, restart: true)
             }
         }
         let calls = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
         #expect(calls.filter { $0.contains("-f 0x18000000") }.count == 1)
         #expect(calls.filter { $0.contains("install -r --user 10") }.count == 2)
-        #expect(calls.contains { $0.contains("am start --user 10 --display 25") && $0.contains("category.INFO") })
-        #expect(calls.filter { $0.contains("force-stop") } == ["-t 9 shell am force-stop --user 10 com.demo.client"])
         #expect(calls.filter { $0.contains("uninstall") } == ["-t 9 shell pm uninstall --user 10 com.demo.client"])
         #expect(calls.filter { $0.contains("install-existing") }.count == 1)
         #expect(!calls.contains { $0.contains("remove-user") || $0.contains("switch-user") })

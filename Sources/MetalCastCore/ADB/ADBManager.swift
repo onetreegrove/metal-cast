@@ -1,17 +1,5 @@
 import Foundation
 
-/// Explicit display geometry keeps Android layout independent of video scaling.
-/// Zero width and height select the physical display's size and density.
-public struct VirtualDisplaySpec: Equatable, Sendable {
-    public let width, height, dpi: Int
-    public init(width: Int, height: Int, dpi: Int) {
-        self.width = width
-        self.height = height
-        self.dpi = dpi
-    }
-    var argument: String { width == 0 ? "new_display=" : "new_display=\(width)x\(height)/\(dpi)" }
-}
-
 public actor ADBManager {
     public static let shared = ADBManager()
 
@@ -106,7 +94,7 @@ public actor ADBManager {
         guard sdk.exitCode == 0, let api = Int(sdk.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw ADBError.commandFailed("无法读取 Android 版本，请检查设备连接")
         }
-        guard api >= 29 else { throw ADBError.commandFailed("应用投屏需要 Android 10 或更高版本") }
+        guard api >= 29 else { throw ADBError.commandFailed("读取应用名称列表需要 Android 10 或更高版本") }
         let result = try await listServerInfo(on: device, serverPath: serverPath, option: "list_apps=true",
                                               timeout: 45, timeoutMessage: "读取应用列表超时，请检查设备并重试")
         guard result.exitCode == 0, result.stdout.contains("List of apps:") else {
@@ -560,10 +548,6 @@ public actor ADBManager {
         transportId: String? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
-        appDisplay: Bool = false,
-        muMuDisplayID: Int? = nil,
-        localIME: Bool = true,
-        virtualDisplay: VirtualDisplaySpec? = nil,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -582,8 +566,6 @@ public actor ADBManager {
         captureOrientation: String? = nil,
         scid: UInt32? = nil
     ) -> [String] {
-        // A virtual display has no dedicated audio stream or device power state.
-        let forwardAudio = audio && !appDisplay
         var args = Self.target(serial, transportId) + [
             "shell",
             "CLASSPATH=\(serverRemotePath)",
@@ -592,12 +574,12 @@ public actor ADBManager {
             version,
             "video_bit_rate=\(bitRate)",
             "video_codec=\(videoCodec)",
-            "audio=\(forwardAudio)",
+            "audio=\(audio)",
             "control=\(control)",
             "log_level=info"
         ]
 
-        if forwardAudio {
+        if audio {
             args.append("audio_codec=\(audioCodec)")
             if audioDup && audioSource != "mic" {
                 args.append("audio_source=playback")
@@ -607,21 +589,21 @@ public actor ADBManager {
             }
         }
 
-        if !powerOn || appDisplay { args.append("power_on=false") }
+        if !powerOn { args.append("power_on=false") }
         if control {
-            args.append("stay_awake=\(stayAwake && !appDisplay)")
-            if powerOffOnClose && !appDisplay {
+            args.append("stay_awake=\(stayAwake)")
+            if powerOffOnClose {
                 args.append("power_off_on_close=true")
             }
-            if showTouches && !appDisplay {
+            if showTouches {
                 args.append("show_touches=true")
             }
-            if !clipboardAutosync || appDisplay {
+            if !clipboardAutosync {
                 args.append("clipboard_autosync=false")
             }
         }
 
-        if !appDisplay, let captureOrientation, !captureOrientation.isEmpty {
+        if let captureOrientation, !captureOrientation.isEmpty {
             args.append("capture_orientation=\(captureOrientation)")
         }
 
@@ -630,25 +612,7 @@ public actor ADBManager {
             args.append("scid=\(hexScid)")
         }
 
-        if appDisplay, let id = muMuDisplayID, id > 0 {
-            args.append("display_id=\(id)")
-            let limit = virtualDisplay == nil && [720, 1080].contains(maxSize) ? (maxSize == 720 ? 1280 : 1920) : maxSize
-            if limit > 0 { args.append("max_size=\(limit)") }
-        } else if appDisplay {
-            if let virtualDisplay {
-                args += [virtualDisplay.argument, "flex_display=false"]
-                if maxSize > 0 { args.append("max_size=\(maxSize)") }
-            } else {
-                // Compatibility with callers using v1 short-edge presets.
-                switch maxSize {
-                case 720: args.append("new_display=720x1280/300")
-                case 1080: args.append("new_display=1080x1920/420")
-                default: args.append("new_display=")
-                }
-            }
-            args += ["vd_system_decorations=false", "vd_destroy_content=true"]
-            if localIME { args.append("display_ime_policy=local") }
-        } else if maxSize > 0 {
+        if maxSize > 0 {
             args.append("max_size=\(maxSize)")
         }
         if maxFps > 0 {
@@ -667,10 +631,6 @@ public actor ADBManager {
         transportId: String? = nil,
         serverRemotePath: String = "/data/local/tmp/scrcpy-server.jar",
         version: String = ADBManager.scrcpyVersion,
-        appDisplay: Bool = false,
-        muMuDisplayID: Int? = nil,
-        localIME: Bool = true,
-        virtualDisplay: VirtualDisplaySpec? = nil,
         maxSize: UInt16 = 0,
         bitRate: UInt32 = 16_000_000,
         maxFps: UInt16 = 120,
@@ -692,18 +652,11 @@ public actor ADBManager {
         onLog: (@Sendable (String) -> Void)? = nil
     ) throws -> Process {
         try Task.checkCancellation()
-        if let id = muMuDisplayID, !appDisplay || id <= 0 {
-            throw ADBError.commandFailed("无效的 MuMu 独立屏编号")
-        }
         let args = Self.buildServerArgs(
             serial: serial,
             transportId: transportId,
             serverRemotePath: serverRemotePath,
             version: version,
-            appDisplay: appDisplay,
-            muMuDisplayID: muMuDisplayID,
-            localIME: localIME,
-            virtualDisplay: virtualDisplay,
             maxSize: maxSize,
             bitRate: bitRate,
             maxFps: maxFps,

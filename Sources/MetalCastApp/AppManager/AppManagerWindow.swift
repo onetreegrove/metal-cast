@@ -107,7 +107,6 @@ final class AppManagerModel: ObservableObject {
     @Published private(set) var mutatingPackage = false
     @Published private(set) var message = ""
     @Published private(set) var hasError = false
-    var useMuMuScreen: Bool { session.appOptions(for: device).preferMuMuNativeDisplay }
 
     init(device: ADBDevice, session: SessionManager) {
         self.device = device
@@ -172,36 +171,6 @@ final class AppManagerModel: ObservableObject {
         }
     }
 
-    @discardableResult
-    func launch(
-        _ app: AndroidApp,
-        confirmSwitch: ((MirrorSession) -> Bool)? = nil
-    ) -> Bool {
-        guard canChange, let catalog,
-              let selected = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
-              !catalog.isUnavailable(selected), selected.canLaunch, session.canRequestApp(on: device) else { return false }
-        var projection = AppProjection(app: selected)
-        if catalog.profile == .muMu {
-            let native = session.appOptions(for: device, app: selected).preferMuMuNativeDisplay
-            projection.screen = native ? .muMuNative : .muMuVirtual
-        }
-        return session.requestAppProjection(projection, on: device) { full in
-            let confirmed: Bool
-            if let confirmSwitch {
-                confirmed = confirmSwitch(full)
-            } else {
-                let alert = NSAlert()
-                alert.messageText = "切换为应用投屏？"
-                alert.informativeText = "将停止「\(device.mirrorTitle)」的整机投屏和连点、录制，打开「\(app.title)」的独立窗口。其他设备和文件传输不受影响。"
-                alert.addButton(withTitle: "停止整机并投屏")
-                alert.addButton(withTitle: "取消")
-                confirmed = alert.runModal() == .alertFirstButtonReturn
-            }
-            return confirmed && canChange && self.catalog?.user == catalog.user &&
-                self.catalog?.apps.contains(selected) == true && self.catalog?.isUnavailable(selected) == false
-        }
-    }
-
     func chooseAPK() {
         guard canChange else { return }
         let panel = NSOpenPanel()
@@ -239,18 +208,15 @@ final class AppManagerModel: ObservableObject {
             configureProfile(for: app)
             return
         }
-        let target = session.session(for: device, app: app)
         let action = app.space.badge == nil ? "卸载应用" : "删除分身"
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "\(action)「\(app.title)」？"
-        let note = target == nil ? "" : "将先关闭此应用的投屏窗口。"
-        alert.informativeText = "\(device.mirrorTitle) · \(device.serial) · Android 用户 \(app.space.user)\n\(app.packageName)\n\n\(note)仅移除该用户的应用及其本地数据，此操作无法撤销。"
+        alert.informativeText = "\(device.mirrorTitle) · \(device.serial) · Android 用户 \(app.space.user)\n\(app.packageName)\n\n仅移除该用户的应用及其本地数据，此操作无法撤销。"
         alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: target == nil ? action : "停止投屏并\(action)")
+        alert.addButton(withTitle: action)
         alert.buttons.last?.hasDestructiveAction = true
-        guard alert.runModal() == .alertSecondButtonReturn, canChange,
-              session.session(for: device, app: app) === target else { return }
+        guard alert.runModal() == .alertSecondButtonReturn, canChange else { return }
         submit(.uninstall(app), user: user, progress: "正在移除 \(app.title)…", success: "已移除 \(app.title)")
     }
 
@@ -262,22 +228,10 @@ final class AppManagerModel: ObservableObject {
         case .muMu:
             alert.messageText = "打开 MuMu 应用分身"
             let selection = app.map { "选择「\($0.name)」" } ?? "选择应用"
-            alert.informativeText = "\(target)\n\n请在 MuMu 的分身工具里\(selection)，创建或删除分身。完成后回到这里按 ⌘R 刷新，分别点击原应用和分身旁的「投屏」。"
+            alert.informativeText = "\(target)\n\n请在 MuMu 的分身工具里\(selection)，创建或删除分身。完成后回到这里按 ⌘R 刷新查看分身列表，并在整机投屏中操作。"
             alert.addButton(withTitle: "取消")
-            if session.canChooseApp(on: device), let manager = catalog.muMuCloner {
-                alert.addButton(withTitle: "在 Mac 上操作")
-                alert.addButton(withTitle: "仅在模拟器打开")
-                let choice = alert.runModal()
-                guard canChange else { return }
-                if choice == .alertSecondButtonReturn {
-                    launch(manager)
-                    return
-                }
-                guard choice == .alertThirdButtonReturn else { return }
-            } else {
-                alert.addButton(withTitle: "在 MuMu 中打开")
-                guard alert.runModal() == .alertSecondButtonReturn, canChange else { return }
-            }
+            alert.addButton(withTitle: "在 MuMu 中打开")
+            guard alert.runModal() == .alertSecondButtonReturn, canChange else { return }
             submit(.openMuMuCloner, user: catalog.user, progress: "正在打开 MuMu 应用分身…",
                    success: "在 MuMu 中完成操作后，请按 ⌘R 刷新应用列表。")
         case .needsSetup:
@@ -322,7 +276,7 @@ final class AppManagerModel: ObservableObject {
             guard alert.runModal() == .alertSecondButtonReturn, canChange else { return }
             pendingCopy = nil
             submit(.createCopy(app, target: space), user: catalog.user, progress: "正在创建分身…",
-                   success: "已创建「\(app.name)」分身，可单独投屏并登录。")
+                   success: "已创建「\(app.name)」分身，可在整机投屏中单独登录使用。")
         case .blocked(let reason), .unavailable(_, let reason):
             alert.messageText = "暂时无法创建分身"
             alert.informativeText = reason
@@ -337,7 +291,7 @@ final class AppManagerModel: ObservableObject {
         input.placeholderString = "留空恢复原名称"
         let alert = NSAlert()
         alert.messageText = "分身别名"
-        alert.informativeText = "仅保存在这台 Mac 上，已打开的投屏窗口会同步更新。"
+        alert.informativeText = "仅保存在这台 Mac 上，用于应用管理列表标识。"
         alert.accessoryView = input
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")

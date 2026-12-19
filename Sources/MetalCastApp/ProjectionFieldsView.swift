@@ -1,24 +1,20 @@
 import MetalCastCore
 import SwiftUI
 
-/// Used unchanged by the library, both device modes and an individual app.
+/// Used by the profile library and per-device full-screen settings.
 /// The editor writes just the touched key, even when choosing the inherited value.
 struct ProjectionFieldsView: View {
-    let mode: ProjectionMode
     let base: ProjectionValues
     @Binding var patch: ProjectionValues
     var source: String?
-    var devicePatch: ProjectionValues?
     var protected = false
-    var isMuMu: Bool?
     var encoders: VideoEncoders?
     @State private var group = 0
     @ObservedObject private var keys = KeyMapManager.shared
 
     private var values: ProjectionValues { base.merging(patch) }
     private var readOnly: Bool { protected || values.readOnly == true }
-    private var native: Bool { values.source == .native || (values.source == .automatic && isMuMu == true) }
-    private var groups: [String] { ["画质", "显示与窗口", "输入与行为"] + (mode == .full ? ["声音与电源"] : []) }
+    private let groups = ["画质", "显示与窗口", "输入与行为", "声音与电源"]
 
     var body: some View {
         VStack(spacing: 12) {
@@ -49,7 +45,7 @@ struct ProjectionFieldsView: View {
     private func row<T, Content: View>(_ title: String, _ path: WritableKeyPath<ProjectionValues, T?>,
                                      disabled: Bool = false, @ViewBuilder control: () -> Content) -> some View {
         let local = patch[keyPath: path] != nil
-        let origin = devicePatch?[keyPath: path] != nil ? "设备" : source ?? ""
+        let origin = source ?? ""
         return HStack(spacing: 7) {
             Text(title).font(.system(size: 12.5, weight: .medium)).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 2)
@@ -132,48 +128,10 @@ struct ProjectionFieldsView: View {
         }
         note("长边或帧率填 0 表示不限。编码参数在下次投屏时生效，设备临时回退不会改写方案。")
         if let encoders, let hint = encoders.notice(for: values.codec ?? "auto") { note(hint, warning: true) }
-        if mode == .app, !native, let size = values.size, size != .physical {
-            let oriented = values.appOptions.displaySettings.oriented
-            let edge = Double(values.edge ?? 0)
-            let ratio = edge == 0 ? 1 : min(1, edge / Double(max(1, oriented.width, oriented.height)))
-            note("虚拟屏 \(oriented.title) · \(values.dpi ?? 300) DPI，预计编码 \(Int(Double(oriented.width) * ratio)) × \(Int(Double(oriented.height) * ratio))。实际尺寸取决于编码器对齐。")
-        }
     }
 
     @ViewBuilder private var display: some View {
-        if mode == .app {
-            card {
-                choices("屏幕来源", \.source, ScreenSource.allCases, name: { $0.rawValue })
-                Divider()
-                row("虚拟屏尺寸", \.size, disabled: native) {
-                    let size = value(\.size, .phone)
-                    if size.wrappedValue != .physical {
-                        TextField("宽", value: size.width, format: .number.grouping(.never)).frame(width: 48)
-                        Text("×")
-                        TextField("高", value: size.height, format: .number.grouping(.never)).frame(width: 48)
-                    }
-                    Menu(size.wrappedValue == .physical ? "跟随物理屏" : "尺寸") {
-                        ForEach([DisplaySize.phone, .hd, DisplaySize(width: 1280, height: 720), .physical], id: \.self) { item in
-                            Button(item.title) { size.wrappedValue = item }
-                        }
-                    }.fixedSize()
-                }
-                Divider()
-                number("虚拟屏密度", \.dpi, "DPI", [240, 300, 320, 420, 480], disabled: native || values.size == .physical)
-                Divider()
-                choices("虚拟屏方向", \.direction, DisplayDirection.allCases,
-                        disabled: native || values.size == .physical, name: { $0.rawValue })
-            }
-            if values.source == .native && isMuMu == false {
-                note("当前设备未检测到 MuMu 独立屏，启动前请选择自动或虚拟屏。", warning: true)
-            } else if native {
-                note("独立屏沿用现有尺寸和密度。切回虚拟屏可继续调整。")
-            } else {
-                note("自动模式在 MuMu 上优先使用独立屏。宽高可直接输入 320–8192 的偶数。方向只交换宽高，不强制应用旋转。")
-            }
-        } else {
-            card { choices("整机采集方向", \.orientation, MirrorCaptureOrientation.allCases, name: { $0.title }) }
-        }
+        card { choices("整机采集方向", \.orientation, MirrorCaptureOrientation.allCases, name: { $0.title }) }
         card {
             toggle("默认置顶", \.top)
             Divider()
@@ -211,38 +169,27 @@ struct ProjectionFieldsView: View {
 
     @ViewBuilder private var input: some View {
         card {
-            if mode == .app {
-                toggle("中文输入与 ⌘V 手动粘贴", \.paste, disabled: protected)
-                Divider()
-                choices("关闭应用窗口时", \.close, AppWindowClosePolicy.allCases, name: { $0.title })
-            } else {
-                toggle("整机只读", \.readOnly)
-                Divider()
-                toggle("双向剪贴板同步", \.sync, disabled: readOnly)
-                Divider()
-                toggle("键鼠映射", \.keyMap, disabled: readOnly)
-                Divider()
-                row("默认键位", \.preset, disabled: readOnly || values.keyMap != true) {
-                    Picker("默认键位", selection: value(\.preset, "")) {
-                        if let current = values.preset, !keys.availablePresets.contains(where: { $0.id == current }) {
-                            Text("键位不可用").tag(current)
-                        }
-                        ForEach(keys.availablePresets, id: \.id) { item in Text(item.displayName).tag(item.id) }
-                    }.labelsHidden().frame(width: 155)
-                }
+            toggle("整机只读", \.readOnly)
+            Divider()
+            toggle("双向剪贴板同步", \.sync, disabled: readOnly)
+            Divider()
+            toggle("键鼠映射", \.keyMap, disabled: readOnly)
+            Divider()
+            row("默认键位", \.preset, disabled: readOnly || values.keyMap != true) {
+                Picker("默认键位", selection: value(\.preset, "")) {
+                    if let current = values.preset, !keys.availablePresets.contains(where: { $0.id == current }) {
+                        Text("键位不可用").tag(current)
+                    }
+                    ForEach(keys.availablePresets, id: \.id) { item in Text(item.displayName).tag(item.id) }
+                }.labelsHidden().frame(width: 155)
             }
             Divider()
-            choices("右键行为", \.right, MirrorRightClickAction.allCases.filter { mode == .full || $0 != .home },
+            choices("右键行为", \.right, MirrorRightClickAction.allCases,
                     disabled: readOnly, name: { $0 == .ignore ? "忽略" : $0.title })
             Divider()
             toggle("反转滚轮", \.invert, disabled: readOnly)
         }
-        if mode == .app {
-            note("仅手动输入可能覆盖手机剪贴板，不自动同步。普通虚拟屏按窗口授权，MuMu 可识别前台时同时检查两个应用。应用窗口不转发音频。")
-            if values.close == .stopApp { note("手动关窗时将强制停止对应用户下的应用，未保存的内容可能丢失。", warning: true) }
-        } else {
-            note("只读时暂停输入和同步，保留设置。更改控制通道需确认停止受影响的投屏。")
-        }
+        note("只读时暂停输入和同步，保留设置。更改控制通道需确认停止受影响的投屏。")
     }
 
     @ViewBuilder private var audio: some View {

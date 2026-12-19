@@ -79,12 +79,7 @@ struct ServerStartupLog {
         text = String((text + fragment).suffix(16_384))
     }
 
-    var appLaunchFailed: Bool {
-        text.contains("No known display id to start app") || text.contains("No app found for package") ||
-            text.contains("Cannot create launch intent")
-    }
-
     var videoFailure: VideoEncoderFailure? {
-        appLaunchFailed ? nil : VideoEncoderFailure.classify(text)
+        VideoEncoderFailure.classify(text)
     }
 }

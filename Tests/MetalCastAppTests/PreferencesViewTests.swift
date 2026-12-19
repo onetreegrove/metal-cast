@@ -33,16 +33,12 @@ struct PreferencesViewTests {
         manager.applyDeviceList([phone], generation: 1)
         manager.options.applyPreset(.multiWindow)
         manager.globalDefaultFullOptions.readOnlyMode = true
-        manager.globalDefaultAppOptions.preferMuMuNativeDisplay = false
         manager.globalDefaultFullOptions.applyPreset(.smooth)
-        manager.globalDefaultAppOptions.applyPreset(.balanced)
         #expect(manager.options.qualityPreset == .multiWindow)
-        #expect(manager.appOptions.qualityPreset == .balanced)
         let store = MirrorPreferenceStore(defaults: defaults)
         #expect(store.load(for: nil).qualityPreset == .smooth)
         #expect(store.load(for: nil).readOnlyMode)
-        #expect(!store.loadAppOptions(for: nil).preferMuMuNativeDisplay)
-        #expect(!store.hasCustomAppOptions(for: phone))
+        #expect(store.hasCustomOptions(for: phone))
     }
 
     @Test("Switching between all four panes at the minimum size leaves preferences untouched",

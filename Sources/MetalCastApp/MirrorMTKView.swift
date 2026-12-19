@@ -130,7 +130,6 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return
         }
         let location = convert(event.locationInWindow, from: nil)
-        mirror?.recordMuMuInput()
         inputController.handleMouseDown(at: location, in: bounds.size)
     }
 
@@ -259,7 +258,6 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         // 4. Hardware / navigation keys when NOT composing in IME
         switch event.keyCode {
         case 36: // Enter / Return
-            mirror?.recordMuMuInput()
             inputController.sendKeycode(66) // AKEYCODE_ENTER
         case 51: // Delete / Backspace
             inputController.sendKeycode(67) // AKEYCODE_DEL
@@ -349,10 +347,6 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     // Check permission before reading the Mac pasteboard.
     func pasteText(_ text: @autoclosure () -> String?) {
         guard !isReadOnly, mirror?.canControl != false else { return }
-        guard inputController.projection?.allowClipboardPaste != false else {
-            showFeedback("请在「应用投屏设置」开启中文输入与 ⌘V 粘贴")
-            return
-        }
         guard let value = text(), !value.isEmpty else { return }
         inputController.sendUnicodeText(value)
     }
@@ -404,7 +398,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
     // MARK: - Drag and Drop (File push & APK silent install)
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard !isReadOnly, mirror?.canControl == true, mirror?.projection == nil else { return [] }
+        guard !isReadOnly, mirror?.canControl == true else { return [] }
         let pboard = sender.draggingPasteboard
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         if pboard.canReadObject(forClasses: [NSURL.self], options: options) {
@@ -419,7 +413,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             return false
         }
         let items = rawItems.filter(\.isFileURL)
-        guard !isReadOnly, !items.isEmpty, let mirror, mirror.canControl, mirror.projection == nil else { return false }
+        guard !isReadOnly, !items.isEmpty, let mirror, mirror.canControl else { return false }
         let device = mirror.device
         let files = items.filter { $0.pathExtension.lowercased() != "apk" }
         let packages = items.filter { $0.pathExtension.lowercased() == "apk" }
