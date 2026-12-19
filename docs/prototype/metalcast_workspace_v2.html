@@ -1,0 +1,2442 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MetalCast · 新 UI 架构可交互原型 (v2)</title>
+<style>
+  /* ===== Design Tokens (aligned with MCTheme in MetalCastTheme.swift) ===== */
+  :root, [data-theme="light"] {
+    --wallpaper: linear-gradient(135deg, #dce6f5 0%, #eaf0f8 38%, #e4e9f5 70%, #d5e2f2 100%);
+    --menubar-bg: rgba(255, 255, 255, 0.72);
+    --menubar-border: rgba(15, 23, 42, 0.08);
+    --menubar-text: #14171f;
+
+    --window-bg: #f6f7fa;
+    --sidebar-bg: #f1f3f7;
+    --card-bg: #ffffff;
+    --card-subtle: #f5f7fa;
+    --control-well: #ebeff5;
+    --hover-fill: rgba(15, 23, 42, 0.048);
+
+    --border: #dce1ea;
+    --border-subtle: #e8ecf3;
+    --border-strong: #cfd6e3;
+    --accent-border: #c2dcfb;
+
+    --text-primary: #14171f;
+    --text-secondary: #525b6c;
+    --text-tertiary: #727c8f;
+
+    --accent: #0057b8;
+    --accent-btn: #0068d6;
+    --accent-hover: #0053b3;
+    --accent-soft: #e8f2ff;
+
+    --success: #167940;
+    --success-soft: #e6f5ec;
+    --warning: #9f4f00;
+    --warning-soft: #fff7eb;
+    --danger: #c41e2a;
+    --danger-soft: #fdecee;
+
+    --modal-scrim: rgba(15, 23, 42, 0.28);
+    --window-shadow: 0 24px 60px rgba(15, 23, 42, 0.16), 0 4px 16px rgba(15, 23, 42, 0.08);
+    --window-shadow-focused: 0 30px 76px rgba(15, 23, 42, 0.22), 0 6px 20px rgba(15, 23, 42, 0.10);
+    --popover-shadow: 0 18px 44px rgba(15, 23, 42, 0.20), 0 2px 8px rgba(15, 23, 42, 0.08);
+    --phone-well: #e9edf4;
+    --phone-bezel: #1b1e27;
+  }
+
+  [data-theme="dark"] {
+    --wallpaper: linear-gradient(135deg, #10141f 0%, #161d2e 45%, #121723 75%, #0d111a 100%);
+    --menubar-bg: rgba(24, 28, 38, 0.78);
+    --menubar-border: rgba(255, 255, 255, 0.08);
+    --menubar-text: #f3f5f9;
+
+    --window-bg: #1a1d25;
+    --sidebar-bg: #14161d;
+    --card-bg: #222631;
+    --card-subtle: #1c1f29;
+    --control-well: #151821;
+    --hover-fill: rgba(255, 255, 255, 0.068);
+
+    --border: #323847;
+    --border-subtle: #2a303e;
+    --border-strong: #3e4658;
+    --accent-border: #2b5a96;
+
+    --text-primary: #f3f5f9;
+    --text-secondary: #b2bac9;
+    --text-tertiary: #8a94a8;
+
+    --accent: #6bb4ff;
+    --accent-btn: #0b74e5;
+    --accent-hover: #1a86f5;
+    --accent-soft: #193050;
+
+    --success: #4ade80;
+    --success-soft: #143020;
+    --warning: #ffb340;
+    --warning-soft: #362610;
+    --danger: #ff6b63;
+    --danger-soft: #3a191e;
+
+    --modal-scrim: rgba(0, 0, 0, 0.55);
+    --window-shadow: 0 24px 64px rgba(0, 0, 0, 0.50), 0 4px 16px rgba(0, 0, 0, 0.35);
+    --window-shadow-focused: 0 32px 84px rgba(0, 0, 0, 0.65), 0 6px 24px rgba(0, 0, 0, 0.42);
+    --popover-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), 0 2px 10px rgba(0, 0, 0, 0.30);
+    --phone-well: #141720;
+    --phone-bezel: #0e1016;
+  }
+
+  * { box-sizing: border-box; user-select: none; }
+  input, textarea { user-select: text; }
+
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    font-size: 13px; color: var(--text-primary);
+    background: var(--wallpaper);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* ===== macOS Menu Bar ===== */
+  .menubar {
+    position: fixed; top: 0; left: 0; right: 0; height: 28px; z-index: 900;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px;
+    background: var(--menubar-bg);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+    border-bottom: 1px solid var(--menubar-border);
+    color: var(--menubar-text); font-size: 13px;
+  }
+  .menubar-left, .menubar-right { display: flex; align-items: center; gap: 14px; }
+  .menubar-item { font-weight: 500; opacity: 0.9; cursor: default; white-space: nowrap; }
+  .menubar-item.bold { font-weight: 700; opacity: 1; }
+  .menubar-status-btn {
+    position: relative; display: inline-flex; align-items: center; gap: 5px;
+    height: 22px; padding: 0 7px; border: none; border-radius: 5px;
+    background: transparent; color: var(--menubar-text); cursor: pointer;
+    font-size: 12px; font-weight: 600;
+  }
+  .menubar-status-btn:hover, .menubar-status-btn.active { background: var(--hover-fill); }
+  .menubar-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--success);
+    box-shadow: 0 0 0 1.5px var(--menubar-bg);
+  }
+  .menubar-dot.idle { background: var(--text-tertiary); }
+  .menubar-dot.rec { background: var(--danger); animation: pulse 1.2s infinite; }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.5; transform: scale(0.88); }
+  }
+
+  /* ===== Desktop Stage ===== */
+  .desktop {
+    position: fixed; top: 28px; left: 0; right: 0; bottom: 0; overflow: hidden;
+  }
+  .wallpaper-hint {
+    position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 800;
+    display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+    padding: 6px 10px 6px 13px; border-radius: 999px;
+    background: var(--menubar-bg); backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid var(--border); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+    font-size: 11.5px; color: var(--text-secondary); white-space: nowrap;
+  }
+  .hint-sep { width: 1px; height: 14px; background: var(--border); }
+  .hint-btn {
+    border: 1px solid var(--border); background: var(--card-bg); color: var(--text-primary);
+    border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 500;
+    cursor: pointer; transition: all 0.12s;
+  }
+  .hint-btn:hover { border-color: var(--border-strong); background: var(--card-subtle); }
+  .hint-btn.primary { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+
+  /* ===== Generic Window Chrome ===== */
+  .mac-window {
+    position: absolute; display: flex; flex-direction: column;
+    background: var(--window-bg); border: 1px solid var(--border-strong);
+    border-radius: 13px; overflow: hidden;
+    box-shadow: var(--window-shadow);
+    transition: box-shadow 0.18s ease, width 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease, transform 0.18s ease;
+  }
+  .mac-window.resizing { transition: none !important; }
+  .mac-window.focused { box-shadow: var(--window-shadow-focused); border-color: var(--border-strong); }
+  .mac-window.hidden { opacity: 0; pointer-events: none; transform: scale(0.96); }
+
+  .window-titlebar {
+    height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 10px;
+    padding: 0 13px; background: var(--card-bg);
+    border-bottom: 1px solid var(--border); cursor: grab;
+  }
+  .window-titlebar:active { cursor: grabbing; }
+  .traffic-lights { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+  .tl {
+    width: 12px; height: 12px; border-radius: 50%; border: 0.5px solid rgba(0, 0, 0, 0.14);
+    cursor: pointer; position: relative; padding: 0;
+  }
+  .tl-close { background: #ff5f57; }
+  .tl-min { background: #febc2e; }
+  .tl-max { background: #28c840; }
+  .tl::after {
+    content: ""; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 9px; font-weight: 800; color: rgba(0, 0, 0, 0.55); opacity: 0; line-height: 11px;
+  }
+  .traffic-lights:hover .tl::after { opacity: 1; }
+  .traffic-lights:hover .tl-close::after { content: "×"; }
+  .traffic-lights:hover .tl-min::after { content: "−"; }
+  .traffic-lights:hover .tl-max::after { content: "+"; }
+
+  .titlebar-title { font-size: 13px; font-weight: 650; color: var(--text-primary); white-space: nowrap; }
+  .titlebar-meta { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
+  .titlebar-spacer { flex: 1; min-width: 8px; }
+  .titlebar-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+
+  /* ===== Buttons, Badges & Controls ===== */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    height: 29px; padding: 0 11px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--card-bg); color: var(--text-primary);
+    font-size: 12px; font-weight: 550; cursor: pointer; white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+  }
+  .btn:hover:not(:disabled) { background: var(--card-subtle); border-color: var(--border-strong); }
+  .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn.sm { height: 25px; padding: 0 8px; font-size: 11.5px; border-radius: 6px; }
+  .btn.icon { width: 26px; height: 26px; padding: 0; }
+  .btn.icon.lg { width: 32px; height: 30px; border-radius: 7px; }
+  .btn.primary { background: var(--accent-btn); border-color: transparent; color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
+  .btn.ghost:hover:not(:disabled) { background: var(--hover-fill); color: var(--text-primary); }
+  .btn.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+  .btn.danger { background: var(--danger); border-color: transparent; color: #fff; }
+  .btn.danger-outline { background: transparent; border-color: color-mix(in srgb, var(--danger) 42%, transparent); color: var(--danger); }
+  .btn.danger-outline:hover:not(:disabled) { background: var(--danger-soft); }
+  .btn.warning-active { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 40%, transparent); color: var(--warning); }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 19px; padding: 0 7px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600; white-space: nowrap;
+    background: var(--control-well); color: var(--text-secondary);
+  }
+  .badge .dot { width: 5.5px; height: 5.5px; border-radius: 50%; background: currentColor; }
+  .badge.success { background: var(--success-soft); color: var(--success); }
+  .badge.warning { background: var(--warning-soft); color: var(--warning); }
+  .badge.danger { background: var(--danger-soft); color: var(--danger); }
+  .badge.accent { background: var(--accent-soft); color: var(--accent); }
+
+  .card {
+    background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .input-box {
+    display: flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 9px; border-radius: 7px;
+    background: var(--card-bg); border: 1px solid var(--border);
+  }
+  .input-box:focus-within { border-color: var(--accent-btn); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .input-box input {
+    border: none; outline: none; background: transparent; width: 100%;
+    font-size: 12px; color: var(--text-primary); font-family: inherit;
+  }
+  .input-box input::placeholder { color: var(--text-tertiary); }
+
+  /* Switch */
+  .switch {
+    position: relative; width: 32px; height: 18px; border-radius: 999px;
+    background: var(--control-well); border: 1px solid var(--border-strong);
+    cursor: pointer; flex-shrink: 0; transition: all 0.16s ease;
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 12px; height: 12px; border-radius: 50%; background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22); transition: transform 0.16s ease;
+  }
+  .switch.on { background: var(--accent-btn); border-color: var(--accent-btn); }
+  .switch.on::after { transform: translateX(14px); }
+  .switch.disabled { opacity: 0.4; pointer-events: none; }
+
+  /* ===== Launcher Window & MenuBar Popover Shared Styles ===== */
+  .launcher-window { width: 382px; height: 556px; }
+  .launcher-body { flex: 1; overflow-y: auto; padding: 12px 13px; display: flex; flex-direction: column; gap: 10px; }
+  .launcher-section-title {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 650; color: var(--text-secondary); padding: 2px 3px 0;
+  }
+  .dev-card {
+    display: flex; align-items: center; gap: 10px;
+    padding: 11px 12px; border-radius: 10px;
+    background: var(--card-bg); border: 1px solid var(--border);
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .dev-card:hover { border-color: var(--border-strong); background: var(--card-subtle); }
+  .dev-icon {
+    width: 36px; height: 36px; border-radius: 9px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--control-well); color: var(--text-secondary);
+  }
+  .dev-icon.streaming { background: var(--success-soft); color: var(--success); }
+  .dev-icon.warn { background: var(--warning-soft); color: var(--warning); }
+  .dev-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .dev-name-row { display: flex; align-items: center; gap: 6px; }
+  .dev-name { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dev-sub { font-size: 11px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .launcher-footer {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 9px 12px; background: var(--sidebar-bg); border-top: 1px solid var(--border);
+  }
+  .launcher-tip {
+    padding: 9px 11px; border-radius: 9px; font-size: 11.5px; line-height: 1.48;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border);
+  }
+
+  .menubar-popover {
+    position: fixed; top: 34px; right: 10px; width: 356px; max-height: 560px; z-index: 950;
+    display: none; flex-direction: column; overflow: hidden;
+    background: var(--window-bg); border: 1px solid var(--border-strong); border-radius: 13px;
+    box-shadow: var(--popover-shadow);
+  }
+  .menubar-popover.open { display: flex; animation: popIn 0.14s ease-out; }
+  @keyframes popIn {
+    from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .popover-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 13px; background: var(--card-bg); border-bottom: 1px solid var(--border);
+  }
+
+  /* ===== Single-Device Integrated Workspace ===== */
+  .ws-body { flex: 1; min-height: 0; display: flex; position: relative; }
+
+  /* Left Phone Pane */
+  .phone-pane {
+    flex: 1 1 340px; min-width: 280px; display: flex; flex-direction: column;
+    background: var(--phone-well); position: relative; overflow: hidden;
+  }
+  .phone-stage {
+    flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    padding: 16px 14px 10px; position: relative;
+  }
+  .phone-frame {
+    position: relative; background: var(--phone-bezel); border-radius: 26px; padding: 8px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+    transition: width 0.24s cubic-bezier(0.22, 1, 0.36, 1), height 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-radius 0.2s;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .phone-frame.portrait { width: 268px; height: 564px; }
+  .phone-frame.landscape { width: 392px; height: 212px; border-radius: 20px; }
+  .ws-window.landscape-mode .phone-pane { flex-basis: 430px; min-width: 410px; }
+
+  .phone-screen {
+    width: 100%; height: 100%; border-radius: 19px; overflow: hidden; position: relative;
+    background: #0d1017; cursor: pointer; display: flex; flex-direction: column;
+  }
+  .phone-frame.landscape .phone-screen { border-radius: 14px; }
+
+  .android-statusbar {
+    height: 22px; flex-shrink: 0; padding: 0 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10px; font-weight: 600; color: rgba(255, 255, 255, 0.92);
+    z-index: 3;
+  }
+  .android-notch {
+    width: 8px; height: 8px; border-radius: 50%; background: #000;
+    position: absolute; top: 7px; left: 50%; transform: translateX(-50%);
+  }
+  .android-content { flex: 1; position: relative; display: flex; flex-direction: column; overflow: hidden; }
+  .android-navbar {
+    height: 18px; flex-shrink: 0; display: flex; align-items: center; justify-content: center;
+  }
+  .android-pill { width: 78px; height: 3.5px; border-radius: 99px; background: rgba(255, 255, 255, 0.55); }
+
+  /* Simulated Android Apps */
+  .sim-home {
+    flex: 1; display: flex; flex-direction: column; justify-content: space-between; padding: 18px 14px 10px;
+    background: linear-gradient(165deg, #1f3b73 0%, #2a5298 38%, #1a2a4c 72%, #131c31 100%);
+    color: #fff;
+  }
+  .sim-home.alt {
+    background: linear-gradient(160deg, #1f4f46 0%, #256e5c 42%, #15342d 100%);
+  }
+  .sim-clock { text-align: center; margin-top: 12px; }
+  .sim-clock-time { font-size: 40px; font-weight: 300; letter-spacing: -1px; line-height: 1; }
+  .sim-clock-date { font-size: 11px; opacity: 0.78; margin-top: 5px; }
+  .sim-app-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px 8px; margin-bottom: 10px; }
+  .sim-app-icon-btn {
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    background: transparent; border: none; color: #fff; cursor: pointer; padding: 0;
+  }
+  .sim-app-tile {
+    width: 40px; height: 40px; border-radius: 11px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 17px; font-weight: 700; box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
+    transition: transform 0.12s;
+  }
+  .sim-app-icon-btn:hover .sim-app-tile { transform: scale(1.08); }
+  .sim-app-label { font-size: 9.5px; opacity: 0.88; white-space: nowrap; }
+
+  .sim-app-view { flex: 1; display: flex; flex-direction: column; color: #fff; padding: 14px; }
+  .sim-app-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .sim-mock-card {
+    background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 12px; padding: 11px; margin-bottom: 9px; font-size: 11px;
+  }
+  .sim-mock-line { height: 7px; border-radius: 4px; background: rgba(255, 255, 255, 0.28); margin-top: 6px; }
+  .sim-mock-line.short { width: 58%; opacity: 0.7; }
+
+  /* Stopped / Physical Screen-off Overlay */
+  .screen-overlay {
+    position: absolute; inset: 0; z-index: 6;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; padding: 20px; text-align: center;
+    background: rgba(9, 12, 18, 0.78); backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px); color: #f3f5f9;
+  }
+  .screen-overlay.physical-off { background: rgba(4, 5, 8, 0.94); }
+  .overlay-title { font-size: 14px; font-weight: 650; }
+  .overlay-sub { font-size: 11px; color: rgba(243, 245, 249, 0.68); line-height: 1.45; }
+
+  /* Floating HUD inside phone screen */
+  .phone-hud {
+    position: absolute; top: 30px; left: 50%; transform: translateX(-50%); z-index: 8;
+    padding: 5px 11px; border-radius: 999px; max-width: 90%;
+    background: rgba(15, 20, 30, 0.86); backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #fff; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+    opacity: 0; pointer-events: none; transition: opacity 0.18s ease;
+  }
+  .phone-hud.show { opacity: 1; }
+
+  .touch-ripple {
+    position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px;
+    border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.9);
+    background: rgba(107, 180, 255, 0.35); pointer-events: none; z-index: 7;
+    animation: ripple 0.45s ease-out forwards;
+  }
+  @keyframes ripple {
+    from { transform: scale(0.4); opacity: 1; }
+    to { transform: scale(1.7); opacity: 0; }
+  }
+  .pick-banner {
+    position: absolute; bottom: 26px; left: 12px; right: 12px; z-index: 9;
+    padding: 6px 10px; border-radius: 8px; text-align: center;
+    background: var(--accent-btn); color: #fff; font-size: 11px; font-weight: 600;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+  }
+  .pick-dot {
+    position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; z-index: 7;
+    border-radius: 50%; background: var(--accent-btn); border: 2px solid #fff;
+    color: #fff; font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+    pointer-events: none; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  }
+
+  /* Quick Launcher (Cmd+K) inside phone pane */
+  .quick-k {
+    position: absolute; top: 24px; left: 50%; transform: translateX(-50%);
+    width: 246px; z-index: 15; overflow: hidden;
+    background: var(--card-bg); border: 1px solid var(--border-strong); border-radius: 11px;
+    box-shadow: var(--popover-shadow);
+  }
+  .quick-k-item {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px; cursor: pointer;
+    font-size: 12px; color: var(--text-primary);
+  }
+  .quick-k-item:hover { background: var(--hover-fill); }
+
+  /* Bottom compact action bar under phone */
+  .phone-bottom-bar {
+    height: 46px; flex-shrink: 0; padding: 0 10px;
+    display: flex; align-items: center; justify-content: center; gap: 5px;
+    background: var(--card-bg); border-top: 1px solid var(--border);
+  }
+  .bar-sep { width: 1px; height: 18px; background: var(--border); margin: 0 3px; }
+  .rec-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); animation: pulse 1s infinite; }
+
+  /* Drag Resizer */
+  .pane-resizer {
+    width: 5px; flex-shrink: 0; cursor: col-resize; position: relative;
+    background: var(--border); transition: background 0.12s;
+  }
+  .pane-resizer::before { content: ""; position: absolute; inset: 0 -3px; }
+  .pane-resizer:hover, .pane-resizer.dragging { background: var(--accent-btn); }
+  .ws-window.collapsed .pane-resizer, .ws-window.collapsed .inspector-pane { display: none; }
+
+  /* Right Device Inspector Pane */
+  .inspector-pane {
+    flex-shrink: 0; display: flex; flex-direction: column; min-height: 0;
+    background: var(--window-bg);
+  }
+  .ws-tabs {
+    height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 2px;
+    padding: 0 12px; background: var(--card-bg); border-bottom: 1px solid var(--border);
+  }
+  .ws-tab {
+    position: relative; height: 40px; padding: 0 12px; border: none; background: transparent;
+    color: var(--text-secondary); font-size: 12.5px; font-weight: 550; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .ws-tab:hover { color: var(--text-primary); }
+  .ws-tab.active { color: var(--accent); font-weight: 650; }
+  .ws-tab.active::after {
+    content: ""; position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px;
+    border-radius: 2px 2px 0 0; background: var(--accent-btn);
+  }
+  .tab-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--warning);
+  }
+  .tab-count {
+    font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 999px;
+    background: var(--control-well); color: var(--text-secondary);
+  }
+  .ws-tab.active .tab-count { background: var(--accent-soft); color: var(--accent); }
+
+  .inspector-content { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .inspector-footer {
+    height: 30px; flex-shrink: 0; padding: 0 13px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--sidebar-bg); border-top: 1px solid var(--border);
+    font-size: 11px; color: var(--text-secondary);
+  }
+
+  /* Inspector Content Elements */
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11.5px; font-weight: 650; color: var(--text-secondary); margin-bottom: 6px;
+  }
+  .tile-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+  .ctrl-tile {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+    padding: 10px 10px 9px; border-radius: 9px;
+    background: var(--card-bg); border: 1px solid var(--border);
+    color: var(--text-primary); cursor: pointer; text-align: left;
+    transition: all 0.12s;
+  }
+  .ctrl-tile:hover:not(:disabled) { border-color: var(--border-strong); background: var(--card-subtle); }
+  .ctrl-tile.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+  .ctrl-tile.danger-on { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 40%, transparent); color: var(--danger); }
+  .ctrl-tile:disabled { opacity: 0.42; cursor: not-allowed; }
+  .ctrl-tile-title { font-size: 11.5px; font-weight: 600; }
+  .ctrl-tile-sub { font-size: 10px; color: var(--text-tertiary); }
+  .ctrl-tile.active .ctrl-tile-sub { color: var(--accent); opacity: 0.85; }
+
+  .slider-row {
+    display: flex; align-items: center; gap: 8px; padding: 9px 12px;
+    background: var(--card-bg); border: 1px solid var(--border); border-radius: 9px;
+  }
+  .slider-row input[type="range"] { flex: 1; accent-color: var(--accent-btn); height: 4px; }
+
+  .tool-card { padding: 11px 12px; background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; }
+  .tool-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .tool-card-title { font-size: 12.5px; font-weight: 650; }
+  .chip-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .chip {
+    height: 24px; padding: 0 9px; border-radius: 6px; font-size: 11px; font-weight: 550;
+    border: 1px solid var(--border); background: var(--card-subtle); color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .chip:hover { color: var(--text-primary); border-color: var(--border-strong); }
+  .chip.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 650; }
+
+  /* Tasks Tab */
+  .pin-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+  .pin-tile {
+    display: flex; flex-direction: column; align-items: center; gap: 5px;
+    padding: 9px 4px; border-radius: 9px; background: var(--card-bg); border: 1px solid var(--border);
+    cursor: pointer; transition: all 0.12s;
+  }
+  .pin-tile:hover { border-color: var(--accent-border); background: var(--card-subtle); }
+  .app-icon-box {
+    width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    color: #fff; font-size: 14px; font-weight: 700;
+  }
+  .app-icon-box.sm { width: 30px; height: 30px; border-radius: 8px; font-size: 12.5px; }
+  .list-row {
+    display: flex; align-items: center; gap: 10px; padding: 8px 11px;
+    background: var(--card-bg); border: 1px solid var(--border); border-radius: 9px;
+    transition: background 0.1s, border-color 0.1s;
+  }
+  .list-row:hover { background: var(--card-subtle); border-color: var(--border-strong); }
+  .list-row.active-app { border-color: var(--accent-border); background: var(--accent-soft); }
+  .list-main { flex: 1; min-width: 0; }
+  .list-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .list-sub { font-size: 10.5px; color: var(--text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Files Tab */
+  .crumb-bar {
+    display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; overflow-x: auto;
+    padding: 5px 8px; border-radius: 7px; background: var(--control-well); font-size: 11.5px;
+  }
+  .crumb {
+    padding: 2px 6px; border-radius: 5px; cursor: pointer; color: var(--text-secondary);
+    white-space: nowrap; border: none; background: transparent; font-size: 11.5px;
+  }
+  .crumb:hover { background: var(--hover-fill); color: var(--text-primary); }
+  .crumb.current { color: var(--text-primary); font-weight: 650; }
+  .file-table { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .file-row {
+    display: grid; grid-template-columns: 22px 24px 1fr 68px 92px;
+    align-items: center; gap: 6px; padding: 7px 10px;
+    border-bottom: 1px solid var(--border-subtle); font-size: 12px; cursor: pointer;
+  }
+  .file-row:last-child { border-bottom: none; }
+  .file-row.head {
+    background: var(--card-subtle); color: var(--text-tertiary); font-size: 11px;
+    font-weight: 600; cursor: default; padding: 6px 10px;
+  }
+  .file-row:not(.head):hover { background: var(--hover-fill); }
+  .file-row.selected { background: var(--accent-soft); }
+  .file-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+  .transfer-drawer {
+    background: var(--card-bg); border: 1px solid var(--border); border-radius: 9px; overflow: hidden;
+  }
+  .transfer-row { padding: 8px 11px; border-top: 1px solid var(--border-subtle); font-size: 11.5px; }
+  .progress-track { height: 4px; border-radius: 99px; background: var(--control-well); overflow: hidden; margin-top: 5px; }
+  .progress-fill { height: 100%; background: var(--accent-btn); transition: width 0.2s linear; }
+
+  /* Settings Tab */
+  .form-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .form-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 9px 12px; border-bottom: 1px solid var(--border-subtle); font-size: 12px;
+  }
+  .form-row:last-child { border-bottom: none; }
+  .form-label-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .form-label { display: flex; align-items: center; gap: 5px; font-weight: 550; }
+  .form-hint { font-size: 10.5px; color: var(--text-tertiary); }
+  .pin-ind {
+    font-size: 10px; padding: 1px 5px; border-radius: 4px;
+    background: var(--control-well); color: var(--text-tertiary); cursor: pointer;
+  }
+  .pin-ind.pinned { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  select.mc-select {
+    height: 27px; padding: 0 8px; border-radius: 6px; font-size: 11.5px;
+    background: var(--card-subtle); border: 1px solid var(--border); color: var(--text-primary);
+    cursor: pointer; outline: none;
+  }
+  .draft-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 12px; background: var(--warning-soft);
+    border-top: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+    font-size: 11.5px; color: var(--warning); font-weight: 600;
+  }
+
+  /* Dropzone visual highlight */
+  .drop-active { outline: 2px dashed var(--accent-btn); outline-offset: -4px; background: var(--accent-soft) !important; }
+
+  /* ===== Modal Overlay (Add Device / Preferences / Draft Guard / APK Confirm) ===== */
+  .modal-scrim {
+    position: fixed; inset: 0; z-index: 1100; display: none;
+    align-items: center; justify-content: center;
+    background: var(--modal-scrim); backdrop-filter: blur(4px);
+  }
+  .modal-scrim.open { display: flex; }
+  .modal-card {
+    width: 520px; max-width: calc(100vw - 40px); max-height: calc(100vh - 80px);
+    display: flex; flex-direction: column; overflow: hidden;
+    background: var(--window-bg); border: 1px solid var(--border-strong); border-radius: 13px;
+    box-shadow: var(--popover-shadow);
+  }
+  .modal-card.sm { width: 390px; }
+  .modal-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 13px 17px; background: var(--card-bg); border-bottom: 1px solid var(--border);
+  }
+  .modal-body { padding: 16px 17px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+  .modal-foot {
+    display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+    padding: 11px 17px; background: var(--sidebar-bg); border-top: 1px solid var(--border);
+  }
+
+  /* Diagnostics list */
+  .diag-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 0; border-bottom: 1px solid var(--border-subtle); font-size: 11.5px;
+  }
+  .diag-row:last-child { border-bottom: none; }
+
+  /* Toast */
+  .toast-wrap {
+    position: fixed; top: 40px; left: 50%; transform: translateX(-50%); z-index: 1200;
+    display: flex; flex-direction: column; gap: 6px; pointer-events: none;
+  }
+  .toast {
+    padding: 7px 13px; border-radius: 999px; font-size: 12px; font-weight: 550;
+    background: var(--card-bg); border: 1px solid var(--border-strong); color: var(--text-primary);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.16);
+    animation: popIn 0.15s ease-out;
+  }
+
+  /* Utility */
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row.between { justify-content: space-between; }
+  .grow { flex: 1; min-width: 0; }
+  .muted { color: var(--text-secondary); }
+  .dim { color: var(--text-tertiary); }
+  .small { font-size: 11px; }
+  .bold { font-weight: 650; }
+  .empty { text-align: center; padding: 26px 14px; color: var(--text-tertiary); font-size: 12px; }
+</style>
+</head>
+<body>
+
+<!-- ===== macOS Menu Bar ===== -->
+<header class="menubar">
+  <div class="menubar-left">
+    <span class="menubar-item bold" style="font-size:15px;"></span>
+    <span class="menubar-item bold">MetalCast</span>
+    <span class="menubar-item">文件</span>
+    <span class="menubar-item">设备</span>
+    <span class="menubar-item">窗口</span>
+    <span class="menubar-item">帮助</span>
+  </div>
+  <div class="menubar-right">
+    <button id="menubar-trigger" class="menubar-status-btn" title="打开菜单栏控制中心">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+        <rect x="2" y="3" width="8" height="10" rx="1.6"/>
+        <rect x="6.5" y="1.8" width="7.5" height="9.2" rx="1.6" fill="var(--menubar-bg)"/>
+        <rect x="6.5" y="1.8" width="7.5" height="9.2" rx="1.6"/>
+      </svg>
+      <span id="menubar-dot" class="menubar-dot idle"></span>
+      <span id="menubar-count" class="mono"></span>
+    </button>
+    <span id="menubar-clock" class="menubar-item mono" style="font-size:12px;">15:20</span>
+  </div>
+</header>
+
+<!-- ===== MenuBar Control Center Popover ===== -->
+<div id="menubar-popover" class="menubar-popover"></div>
+
+<!-- ===== Desktop Workspace ===== -->
+<main id="desktop" class="desktop"></main>
+
+<!-- ===== Prototype Guide Pill ===== -->
+<div class="wallpaper-hint">
+  <span class="bold" style="color:var(--text-primary);">原型 v2</span>
+  <span>拖拽顶栏移动 · 拖中间线调宽 · <span class="mono">Ctrl/⌘+]</span> 折叠侧栏 · <span class="mono">Ctrl/⌘+K</span> 快启</span>
+  <span class="hint-sep"></span>
+  <button class="hint-btn primary" onclick="demoDualWorkspace()">双机并排演示</button>
+  <button class="hint-btn" onclick="openLauncherForce()">显示控制台</button>
+  <button class="hint-btn" id="theme-toggle-btn" onclick="toggleTheme()">暗色</button>
+  <button class="hint-btn" onclick="resetDemo()">重置</button>
+</div>
+
+<!-- ===== Modal Root ===== -->
+<div id="modal-scrim" class="modal-scrim" onclick="if(event.target===this) closeModal()">
+  <div id="modal-content"></div>
+</div>
+
+<!-- ===== Toast Root ===== -->
+<div id="toast-wrap" class="toast-wrap"></div>
+
+<script>
+// ===== Mock Data =====
+const APPS_POOL = [
+  { pkg: 'com.tencent.mm', name: '微信', color: '#07c160', icon: '微', type: 'user', copy: false, pinned: true, running: true, active: '刚刚' },
+  { pkg: 'com.tencent.mm', name: '微信 · 工作', color: '#0ea572', icon: '微', type: 'copy', copy: true, pinned: true, running: true, active: '3 分钟前', user: 10 },
+  { pkg: 'tv.danmaku.bili', name: '哔哩哔哩', color: '#fb7299', icon: 'B', type: 'user', copy: false, pinned: true, running: true, active: '8 分钟前' },
+  { pkg: 'com.eg.android.AlipayGphone', name: '支付宝', color: '#1677ff', icon: '支', type: 'user', copy: false, pinned: true, running: false, active: '1 小时前' },
+  { pkg: 'com.miHoYo.Yuanshen', name: '原神', color: '#5c6bc0', icon: '原', type: 'user', copy: false, pinned: false, running: true, active: '15 分钟前' },
+  { pkg: 'com.android.settings', name: '系统设置', color: '#64748b', icon: '设', type: 'system', copy: false, pinned: false, running: true, active: '22 分钟前' },
+  { pkg: 'com.android.chrome', name: 'Chrome', color: '#ea4335', icon: 'C', type: 'system', copy: false, pinned: false, running: false, active: '昨天' },
+];
+
+function makeInitialFiles() {
+  return {
+    '/': [
+      { name: 'Download', dir: true, size: '—', time: '今天 14:12' },
+      { name: 'DCIM', dir: true, size: '—', time: '今天 11:05' },
+      { name: 'Documents', dir: true, size: '—', time: '昨天 20:30' },
+      { name: 'Pictures', dir: true, size: '—', time: '12-16 18:22' },
+      { name: 'backups', dir: true, size: '—', time: '12-12 09:10' },
+    ],
+    '/Download': [
+      { name: 'MetalCastHelper.apk', dir: false, size: '16.5 KB', time: '今天 14:12' },
+      { name: 'release_notes_v2.pdf', dir: false, size: '1.8 MB', time: '今天 10:44' },
+      { name: 'demo_screen.mp4', dir: false, size: '42.6 MB', time: '昨天 19:21' },
+      { name: 'keymap_fps.json', dir: false, size: '3.2 KB', time: '12-17 15:08' },
+    ],
+    '/DCIM': [
+      { name: 'Camera', dir: true, size: '—', time: '今天 11:05' },
+      { name: 'IMG_20261219_1105.jpg', dir: false, size: '4.1 MB', time: '今天 11:05' },
+      { name: 'Screenshot_20261218.png', dir: false, size: '1.2 MB', time: '昨天 22:14' },
+    ],
+    '/DCIM/Camera': [
+      { name: 'PXL_20261219_0921.jpg', dir: false, size: '3.9 MB', time: '今天 09:21' },
+      { name: 'PXL_20261218_1802.mp4', dir: false, size: '86.4 MB', time: '昨天 18:02' },
+    ],
+    '/Documents': [
+      { name: 'notes.md', dir: false, size: '12.4 KB', time: '昨天 20:30' },
+    ],
+    '/Pictures': [
+      { name: 'wallpaper.png', dir: false, size: '2.7 MB', time: '12-16 18:22' },
+    ],
+    '/backups': [
+      { name: 'contacts_2026.vcf', dir: false, size: '248 KB', time: '12-12 09:10' },
+    ],
+  };
+}
+
+const DEFAULT_SETTINGS = {
+  profile: '均衡 · 默认',
+  preset: 'balanced',
+  edge: '1280',
+  fps: '60',
+  bitrate: '12',
+  codec: 'auto',
+  readOnly: false,
+  clipboardSync: true,
+  audioEnabled: true,
+  audioSource: 'device',
+  powerOffOnClose: false,
+  keepAwake: true,
+  screenOffOnStart: false,
+  rightClick: 'back',
+  invertScroll: false,
+  showTouches: false,
+};
+
+function createDevice(cfg) {
+  return {
+    id: cfg.id,
+    name: cfg.name,
+    conn: cfg.conn,
+    serial: cfg.serial,
+    resolution: cfg.resolution,
+    state: cfg.state, // 'online' | 'unauthorized' | 'nearby'
+    streaming: false,
+    physicalScreenOff: false,
+    landscape: false,
+    muted: false,
+    volume: 75,
+    recording: false,
+    recSeconds: 0,
+    keyMapEnabled: false,
+    keyMapPreset: '和平精英 · 键鼠',
+    pickMode: false,
+    autoRunning: false,
+    clickPoints: [{ x: 50, y: 68 }, { x: 74, y: 52 }],
+    currentApp: null, // null = Home screen
+    fpsLive: cfg.fpsLive,
+    mbpsLive: cfg.mbpsLive,
+    latencyMs: cfg.latencyMs,
+    apps: JSON.parse(JSON.stringify(APPS_POOL)),
+    appFilter: 'user',
+    appQuery: '',
+    taskQuery: '',
+    stoppedExpanded: false,
+    files: makeInitialFiles(),
+    currentPath: '/Download',
+    fileQuery: '',
+    selectedFiles: [],
+    transferOpen: true,
+    transfers: [],
+    settings: { ...DEFAULT_SETTINGS },
+    savedSettings: { ...DEFAULT_SETTINGS },
+    pinnedKeys: ['edge', 'fps'],
+    showAdvanced: false,
+    // Window geometry & state
+    open: false,
+    collapsed: false,
+    inspectorWidth: 536,
+    activeTab: 'control', // control | tasks | apps | files | settings
+    x: cfg.x,
+    y: cfg.y,
+    z: 10,
+    quickKOpen: false,
+    quickKQuery: '',
+    hudTimer: null,
+  };
+}
+
+const state = {
+  theme: 'light',
+  launcherVisible: true,
+  launcherPos: { x: 480, y: 72 },
+  popoverOpen: false,
+  clipboardOwnerId: null,
+  groupLeaderId: null,
+  focusedId: null,
+  zCounter: 20,
+  autoReturnLauncher: true,
+  autoMuteExtra: true,
+  profiles: [
+    { id: 'balanced', name: '均衡 · 默认', default: true, desc: '1280px · 60fps · 12 Mbps · 自动编码', refs: 2 },
+    { id: 'ultra', name: '极清录制', default: false, desc: '1920px · 60fps · 24 Mbps · H.265', refs: 0 },
+    { id: 'eco', name: '多机省流', default: false, desc: '720px · 30fps · 6 Mbps · H.264', refs: 0 },
+  ],
+  devices: [],
+};
+
+function initDevices() {
+  state.devices = [
+    createDevice({
+      id: 'pixel', name: 'Pixel 8 Pro', conn: 'USB', serial: '3B120DLJG00142',
+      resolution: '1344×2992', state: 'online', fpsLive: 60, mbpsLive: 11.8, latencyMs: 18.4,
+      x: 110, y: 34,
+    }),
+    createDevice({
+      id: 'xiaomi', name: 'Xiaomi 14', conn: 'Wi-Fi', serial: '192.168.1.48:5555',
+      resolution: '1200×2670', state: 'online', fpsLive: 59, mbpsLive: 9.6, latencyMs: 26.1,
+      x: 196, y: 58,
+    }),
+    createDevice({
+      id: 'samsung', name: 'Galaxy S24 (附近广播)', conn: 'mDNS', serial: '192.168.1.82:38411',
+      resolution: '1080×2340', state: 'nearby', fpsLive: 0, mbpsLive: 0, latencyMs: 0,
+      x: 240, y: 80,
+    }),
+  ];
+  // Center launcher neatly
+  state.launcherPos.x = Math.max(24, Math.round((window.innerWidth - 382) / 2));
+  state.launcherPos.y = Math.max(26, Math.round((window.innerHeight - 584) / 2));
+}
+initDevices();
+
+// ===== Helpers =====
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const getDev = (id) => state.devices.find((d) => d.id === id);
+const openDevices = () => state.devices.filter((d) => d.open);
+const streamingDevices = () => state.devices.filter((d) => d.open && d.streaming);
+const isDirty = (d) => JSON.stringify(d.settings) !== JSON.stringify(d.savedSettings);
+
+function toast(msg) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  $('toast-wrap').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.2s'; setTimeout(() => el.remove(), 220); }, 2300);
+}
+
+function showHud(devId, text) {
+  const hud = document.getElementById(`hud-${devId}`);
+  if (!hud) return;
+  hud.textContent = text;
+  hud.classList.add('show');
+  const d = getDev(devId);
+  if (d.hudTimer) clearTimeout(d.hudTimer);
+  d.hudTimer = setTimeout(() => hud.classList.remove('show'), 2100);
+}
+
+function bringToFront(devId) {
+  const d = getDev(devId);
+  if (!d) return;
+  state.zCounter += 1;
+  d.z = state.zCounter;
+  state.focusedId = devId;
+  if (d.streaming && !d.settings.readOnly && d.settings.clipboardSync) {
+    state.clipboardOwnerId = devId;
+  }
+  document.querySelectorAll('.ws-window').forEach((w) => {
+    const wid = w.dataset.devId;
+    w.classList.toggle('focused', wid === devId);
+    const dd = getDev(wid);
+    if (dd) w.style.zIndex = dd.z;
+  });
+  updateFooterMeta(devId);
+  document.querySelectorAll('.ws-window').forEach((w) => {
+    if (w.dataset.devId !== devId) updateFooterMeta(w.dataset.devId);
+  });
+}
+
+function updateMenubar() {
+  const active = streamingDevices();
+  const opened = openDevices();
+  const dot = $('menubar-dot');
+  const hasRec = active.some((d) => d.recording);
+  dot.className = 'menubar-dot ' + (hasRec ? 'rec' : active.length > 0 ? '' : 'idle');
+  $('menubar-count').textContent = opened.length > 0 ? `${opened.length}` : '';
+  $('menubar-trigger').classList.toggle('active', state.popoverOpen);
+}
+
+// ===== Global Actions =====
+function toggleTheme() {
+  state.theme = state.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', state.theme);
+  $('theme-toggle-btn').textContent = state.theme === 'light' ? '暗色' : '浅色';
+}
+
+function openLauncherForce() {
+  state.popoverOpen = false;
+  state.launcherVisible = true;
+  renderAll();
+}
+
+function resetDemo() {
+  state.popoverOpen = false;
+  state.launcherVisible = true;
+  state.clipboardOwnerId = null;
+  state.groupLeaderId = null;
+  state.focusedId = null;
+  closeModal();
+  initDevices();
+  renderAll();
+  toast('已重置为初始状态：轻量控制台模式');
+}
+
+function demoDualWorkspace() {
+  state.popoverOpen = false;
+  state.launcherVisible = false;
+  const p = getDev('pixel');
+  const x = getDev('xiaomi');
+  const vw = window.innerWidth;
+  p.open = true; p.streaming = true; p.collapsed = false; p.inspectorWidth = Math.min(500, Math.max(440, vw - 700));
+  p.x = 18; p.y = 30; p.activeTab = 'control';
+  x.open = true; x.streaming = true; x.collapsed = true; x.muted = state.autoMuteExtra;
+  x.x = Math.max(360, vw - 318); x.y = 30; x.activeTab = 'tasks';
+  state.focusedId = 'pixel';
+  state.clipboardOwnerId = 'pixel';
+  state.zCounter += 2; p.z = state.zCounter; x.z = state.zCounter - 1;
+  renderAll();
+  toast('已切换双机演示：左主力展开工作台 · 右副机折叠纯净投屏');
+}
+
+function openWorkspace(devId, autoStream = true) {
+  const d = getDev(devId);
+  if (!d) return;
+  if (d.state !== 'online') {
+    openConnectModal(d.state === 'nearby' ? 'pair' : 'nearby');
+    return;
+  }
+  const wasOpen = d.open;
+  const alreadyOpen = openDevices().length;
+  d.open = true;
+  if (autoStream && !wasOpen) {
+    d.streaming = true;
+    d.physicalScreenOff = false;
+    if (alreadyOpen >= 1 && state.autoMuteExtra) d.muted = true;
+  }
+  if (!wasOpen) {
+    // Fit nicely on viewport
+    const totalW = d.collapsed ? 304 : 304 + d.inspectorWidth + 5;
+    d.x = Math.max(16, Math.min(window.innerWidth - totalW - 16, 80 + alreadyOpen * 42));
+    d.y = Math.max(16, 30 + alreadyOpen * 26);
+    if (alreadyOpen >= 1 && window.innerWidth < 1180) {
+      d.collapsed = true;
+    }
+  }
+  // Core interaction rule: launcher collapses into menu bar popover when opening a device
+  state.launcherVisible = false;
+  state.popoverOpen = false;
+  state.zCounter += 1; d.z = state.zCounter;
+  state.focusedId = d.id;
+  if (d.streaming && !d.settings.readOnly && d.settings.clipboardSync) state.clipboardOwnerId = d.id;
+  renderAll();
+  if (!wasOpen) toast(`已打开 ${d.name} 工作台 · 控制台已收起至菜单栏右上角`);
+}
+
+function requestCloseWorkspace(devId) {
+  const d = getDev(devId);
+  if (!d) return;
+  const performClose = () => {
+    d.open = false;
+    d.streaming = false;
+    d.recording = false;
+    d.pickMode = false;
+    d.quickKOpen = false;
+    if (state.groupLeaderId === devId) state.groupLeaderId = null;
+    if (state.clipboardOwnerId === devId) state.clipboardOwnerId = streamingDevices()[0]?.id || null;
+    const remaining = openDevices();
+    if (remaining.length === 0 && state.autoReturnLauncher) {
+      state.launcherVisible = true;
+      toast('已关闭全部设备窗口，控制台已恢复');
+    } else if (remaining.length > 0) {
+      state.focusedId = remaining[0].id;
+    }
+    renderAll();
+  };
+
+  if (isDirty(d)) {
+    openDraftGuardModal(d, performClose);
+    return;
+  }
+  performClose();
+}
+
+function toggleStreaming(devId) {
+  const d = getDev(devId);
+  if (!d) return;
+  d.streaming = !d.streaming;
+  if (!d.streaming) {
+    d.recording = false;
+    d.pickMode = false;
+    d.autoRunning = false;
+    if (state.groupLeaderId === devId) state.groupLeaderId = null;
+    if (state.clipboardOwnerId === devId) state.clipboardOwnerId = null;
+    toast(`${d.name} 已停止投屏 · 右侧管理区上下文已保留`);
+  } else {
+    d.physicalScreenOff = false;
+    if (!d.settings.readOnly && d.settings.clipboardSync) state.clipboardOwnerId = devId;
+    toast(`${d.name} 已开始实时投屏`);
+  }
+  renderWorkspace(devId);
+  updateMenubar();
+  if (state.popoverOpen) renderPopover();
+}
+
+function toggleCollapse(devId) {
+  const d = getDev(devId);
+  if (!d) return;
+  d.collapsed = !d.collapsed;
+  if (!d.collapsed) {
+    const needed = (d.landscape ? 430 : 304) + d.inspectorWidth + 5;
+    if (d.x + needed > window.innerWidth - 12) {
+      d.x = Math.max(12, window.innerWidth - needed - 12);
+    }
+  }
+  renderWorkspace(devId);
+}
+
+function switchTab(devId, tab) {
+  const d = getDev(devId);
+  if (!d || d.activeTab === tab) return;
+  const go = () => {
+    d.activeTab = tab;
+    if (tab !== 'control') d.pickMode = false;
+    renderWorkspace(devId);
+  };
+  if (d.activeTab === 'settings' && isDirty(d)) {
+    openDraftGuardModal(d, go);
+    return;
+  }
+  go();
+}
+
+// ===== Broadcast Helper (Group Control) =====
+function broadcastGroup(leaderId, label, fn) {
+  if (state.groupLeaderId !== leaderId) return;
+  const followers = streamingDevices().filter((d) => d.id !== leaderId && !d.settings.readOnly);
+  followers.forEach((f) => {
+    fn(f);
+    showHud(f.id, `群控同步 · ${label}`);
+    renderWorkspace(f.id);
+  });
+}
+
+function triggerNav(devId, action) {
+  const d = getDev(devId);
+  if (!d || !d.streaming || d.settings.readOnly) return;
+  const apply = (dev) => {
+    if (action === 'back') dev.currentApp = null;
+    if (action === 'home') dev.currentApp = null;
+    if (action === 'screenOff') dev.physicalScreenOff = !dev.physicalScreenOff;
+    if (action === 'volUp') dev.volume = Math.min(100, dev.volume + 10);
+    if (action === 'volDown') dev.volume = Math.max(0, dev.volume - 10);
+  };
+  if (action === 'back') { apply(d); showHud(devId, '返回 (Back)'); broadcastGroup(devId, '返回', apply); }
+  if (action === 'home') { apply(d); showHud(devId, '主屏幕 (Home)'); broadcastGroup(devId, '主屏幕', apply); }
+  if (action === 'screenOff') {
+    apply(d);
+    const label = d.physicalScreenOff ? '已熄灭手机物理屏' : '已点亮手机物理屏';
+    showHud(devId, label);
+    broadcastGroup(devId, d.physicalScreenOff ? '息屏' : '亮屏', (f) => { f.physicalScreenOff = d.physicalScreenOff; });
+  }
+  if (action === 'rotate') {
+    d.landscape = !d.landscape;
+    showHud(devId, d.landscape ? '横屏模式（右侧管理区保持稳定）' : '竖屏模式');
+  }
+  if (action === 'screenshot') {
+    showHud(devId, '已保存原画截图并复制剪贴板');
+    toast(`${d.name} 截图已写入剪贴板`);
+  }
+  if (action === 'record') {
+    d.recording = !d.recording;
+    d.recSeconds = 0;
+    showHud(devId, d.recording ? '开始零重编码 MP4 录屏' : '录屏已保存至桌面');
+    if (!d.recording) toast(`MP4 录屏已保存：MetalCast_${d.name.replace(/\s+/g, '_')}.mp4`);
+    updateMenubar();
+  }
+  if (action === 'notif') showHud(devId, '已展开手机通知栏');
+  if (action === 'power') showHud(devId, '已发送电源 / 锁屏按键');
+  if (action === 'volUp') { apply(d); showHud(devId, `音量 ${d.volume}%`); broadcastGroup(devId, '音量 +', apply); }
+  if (action === 'volDown') { apply(d); showHud(devId, `音量 ${d.volume}%`); broadcastGroup(devId, '音量 −', apply); }
+  if (action === 'mute') { d.muted = !d.muted; showHud(devId, d.muted ? '本地已静音' : '已恢复本地声音'); }
+  renderWorkspace(devId);
+}
+
+function toggleGroupControl(devId) {
+  const d = getDev(devId);
+  if (!d || !d.streaming || d.settings.readOnly) return;
+  if (state.groupLeaderId === devId) {
+    state.groupLeaderId = null;
+    showHud(devId, '已关闭群控同步');
+  } else {
+    state.groupLeaderId = devId;
+    const count = streamingDevices().filter((x) => x.id !== devId && !x.settings.readOnly).length;
+    showHud(devId, `已开启群控主控（${count} 台跟随）`);
+  }
+  openDevices().forEach((x) => renderWorkspace(x.id));
+  if (state.popoverOpen) renderPopover();
+}
+
+function launchSimApp(devId, pkg, isCopy = false) {
+  const d = getDev(devId);
+  const app = d.apps.find((a) => a.pkg === pkg && a.copy === isCopy);
+  if (!app) return;
+  app.running = true;
+  app.active = '刚刚';
+  d.currentApp = app;
+  d.quickKOpen = false;
+  showHud(devId, `已打开 ${app.name}`);
+  renderWorkspace(devId);
+}
+
+function cleanBackground(devId) {
+  const d = getDev(devId);
+  d.apps.forEach((a) => { if (a.pkg !== d.currentApp?.pkg) a.running = false; });
+  showHud(devId, '已清理后台应用');
+  broadcastGroup(devId, '清理后台', (f) => { f.apps.forEach((a) => { if (a.pkg !== f.currentApp?.pkg) a.running = false; }); });
+  renderWorkspace(devId);
+}
+
+function simulateTransfer(devId, fileName, targetPath) {
+  const d = getDev(devId);
+  const id = 't_' + Date.now() + Math.random().toString(36).slice(2, 5);
+  const item = { id, name: fileName, path: targetPath, pct: 8, status: '上传中' };
+  d.transfers.unshift(item);
+  d.transferOpen = true;
+  if (!d.files[targetPath]) d.files[targetPath] = [];
+  renderWorkspace(devId);
+  const timer = setInterval(() => {
+    item.pct = Math.min(100, item.pct + 24 + Math.random() * 14);
+    if (item.pct >= 100) {
+      item.pct = 100;
+      item.status = '已完成';
+      clearInterval(timer);
+      if (!d.files[targetPath].some((f) => f.name === fileName)) {
+        d.files[targetPath].unshift({ name: fileName, dir: false, size: '2.4 MB', time: '刚刚' });
+      }
+      toast(`${d.name}：已上传 ${fileName}`);
+    }
+    if (d.open && d.activeTab === 'files') renderWorkspace(devId);
+  }, 300);
+}
+
+// ===== Rendering: Launcher & Popover Content =====
+function renderLauncherInner(isPopover = false) {
+  const online = state.devices.filter((d) => d.state === 'online');
+  const others = state.devices.filter((d) => d.state !== 'online');
+  const activeCount = streamingDevices().length;
+
+  return `
+    <div class="launcher-body">
+      ${!isPopover ? `
+        <div class="launcher-tip">
+          <strong>新控制台理念：</strong>仅管理设备列表、无线添加与全局配置。点击任意设备打开一体化工作台后，本窗口自动收起至右上角菜单栏。
+        </div>
+      ` : ''}
+
+      <div class="launcher-section-title">
+        <span>已连接设备 (${online.length})</span>
+        <button class="btn ghost sm" onclick="toast('已刷新 ADB 设备列表')">刷新</button>
+      </div>
+
+      ${online.map((d) => {
+        const iconCls = d.streaming ? 'streaming' : '';
+        const statusHtml = d.open
+          ? (d.streaming
+            ? `<span class="badge success"><span class="dot"></span>投屏中</span>`
+            : `<span class="badge accent">已打开</span>`)
+          : `<span class="badge"><span class="dot" style="color:var(--success)"></span>在线</span>`;
+        const sub = d.streaming
+          ? `${d.conn} · ${d.fpsLive}fps · ${d.mbpsLive} Mbps${state.groupLeaderId === d.id ? ' · 群控主控' : ''}`
+          : `${d.conn} · ${d.resolution} · 未投屏`;
+        return `
+          <div class="dev-card">
+            <div class="dev-icon ${iconCls}">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6" y="2.5" width="12" height="19" rx="2.5"/><line x1="10" y1="18.5" x2="14" y2="18.5"/>
+              </svg>
+            </div>
+            <div class="dev-info">
+              <div class="dev-name-row">
+                <span class="dev-name">${esc(d.name)}</span>
+                ${statusHtml}
+              </div>
+              <span class="dev-sub mono">${esc(sub)}</span>
+            </div>
+            <button class="btn ${d.open ? '' : 'primary'} sm" onclick="openWorkspace('${d.id}')">
+              ${d.open ? '显示' : '打开 ›'}
+            </button>
+          </div>
+        `;
+      }).join('')}
+
+      ${others.length ? `
+        <div class="launcher-section-title" style="margin-top:4px;">
+          <span>附近无线广播 (${others.length})</span>
+        </div>
+        ${others.map((d) => `
+          <div class="dev-card">
+            <div class="dev-icon warn">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <path d="M5 12.55a11 11 0 0 1 14 0"/><path d="M8.5 16.05a6 6 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/>
+              </svg>
+            </div>
+            <div class="dev-info">
+              <div class="dev-name-row">
+                <span class="dev-name">${esc(d.name)}</span>
+                <span class="badge warning">待配对</span>
+              </div>
+              <span class="dev-sub mono">${esc(d.serial)}</span>
+            </div>
+            <button class="btn sm" onclick="openConnectModal('pair')">配对</button>
+          </div>
+        `).join('')}
+      ` : ''}
+
+      ${activeCount >= 2 ? `
+        <div class="card" style="padding:10px 12px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <div>
+            <div class="bold small">多设备协同 (${activeCount} 台投屏中)</div>
+            <div class="dim" style="font-size:10.5px;">${state.groupLeaderId ? `主控：${esc(getDev(state.groupLeaderId).name)}` : '当前为独立控制模式'}</div>
+          </div>
+          <button class="btn sm ${state.groupLeaderId ? 'warning-active' : ''}" onclick="toggleGroupControl('${streamingDevices()[0].id}')">
+            ${state.groupLeaderId ? '关闭群控' : '开启群控'}
+          </button>
+        </div>
+      ` : ''}
+    </div>
+
+    <div class="launcher-footer">
+      <div class="row" style="gap:4px;">
+        <button class="btn ghost sm" onclick="openPrefsModal('profiles')">投屏方案</button>
+        <button class="btn ghost sm" onclick="openPrefsModal('general')">偏好设置</button>
+      </div>
+      ${isPopover
+        ? `<button class="btn ghost sm" onclick="openLauncherForce()">打开主窗口</button>`
+        : `<button class="btn sm" onclick="openConnectModal('nearby')">+ 添加设备</button>`}
+    </div>
+  `;
+}
+
+function renderLauncherWindow() {
+  let win = $('launcher-win');
+  if (!state.launcherVisible) {
+    if (win) win.remove();
+    return;
+  }
+  if (!win) {
+    win = document.createElement('section');
+    win.id = 'launcher-win';
+    win.className = 'mac-window launcher-window';
+    $('desktop').appendChild(win);
+  }
+  win.style.left = state.launcherPos.x + 'px';
+  win.style.top = state.launcherPos.y + 'px';
+  win.style.zIndex = 12;
+  win.innerHTML = `
+    <div class="window-titlebar" data-drag="launcher">
+      <div class="traffic-lights">
+        <button class="tl tl-close" title="隐藏至菜单栏" onclick="state.launcherVisible=false;renderLauncherWindow();toast('MetalCast 已隐藏至菜单栏');"></button>
+        <button class="tl tl-min" onclick="state.launcherVisible=false;renderLauncherWindow();"></button>
+        <button class="tl tl-max" disabled></button>
+      </div>
+      <span class="titlebar-title">MetalCast 设备</span>
+      <span class="titlebar-spacer"></span>
+      <button class="btn ghost icon" title="添加无线设备" onclick="openConnectModal('nearby')">+</button>
+      <button class="btn ghost icon" title="偏好设置" onclick="openPrefsModal('general')">⚙</button>
+    </div>
+    ${renderLauncherInner(false)}
+  `;
+}
+
+function renderPopover() {
+  const pop = $('menubar-popover');
+  pop.classList.toggle('open', state.popoverOpen);
+  if (!state.popoverOpen) return;
+  pop.innerHTML = `
+    <div class="popover-head">
+      <div class="row" style="gap:7px;">
+        <span class="bold" style="font-size:13px;">MetalCast 控制中心</span>
+        <span class="badge ${streamingDevices().length ? 'success' : ''}">${streamingDevices().length} 投屏</span>
+      </div>
+      <button class="btn sm" onclick="state.popoverOpen=false;renderPopover();openConnectModal('nearby')">+ 添加</button>
+    </div>
+    ${renderLauncherInner(true)}
+  `;
+}
+
+// ===== Rendering: Single-Device Workspace =====
+function renderPhoneScreenContent(d) {
+  if (!d.currentApp) {
+    return `
+      <div class="sim-home ${d.id === 'xiaomi' ? 'alt' : ''}">
+        <div class="sim-clock">
+          <div class="sim-clock-time mono">15:20</div>
+          <div class="sim-clock-date">12 月 19 日 · 星期六</div>
+        </div>
+        <div class="sim-app-grid">
+          ${d.apps.slice(0, 4).map((a) => `
+            <button class="sim-app-icon-btn" onclick="event.stopPropagation();launchSimApp('${d.id}','${a.pkg}',${a.copy})">
+              <span class="sim-app-tile" style="background:${a.color};">${esc(a.icon)}</span>
+              <span class="sim-app-label">${esc(a.name.replace(' · 工作', ''))}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+  const a = d.currentApp;
+  return `
+    <div class="sim-app-view" style="background:linear-gradient(160deg, ${a.color}dd 0%, #141824 95%);">
+      <div class="sim-app-head">
+        <span class="bold" style="font-size:14px;">${esc(a.name)}</span>
+        <span class="badge" style="background:rgba(255,255,255,0.2);color:#fff;">模拟界面</span>
+      </div>
+      <div class="sim-mock-card">
+        <div class="bold">${esc(a.name)} · 当前前台任务</div>
+        <div class="sim-mock-line"></div>
+        <div class="sim-mock-line short"></div>
+      </div>
+      <div class="sim-mock-card">
+        <div class="small" style="opacity:0.85;">在左侧点击可模拟触控波纹；右侧可实时管理任务、应用、文件或设置。</div>
+        <div class="sim-mock-line"></div>
+      </div>
+      ${a.pkg === 'com.miHoYo.Yuanshen' ? `
+        <div class="sim-mock-card" style="margin-top:auto;text-align:center;">
+          按 <span class="mono bold">~</span> 可锁定视角 · ${d.keyMapEnabled ? '键鼠映射已启用' : '在控制页开启键鼠映射'}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderInspectorTabContent(d) {
+  switch (d.activeTab) {
+    case 'control': return renderControlTab(d);
+    case 'tasks': return renderTasksTab(d);
+    case 'apps': return renderAppsTab(d);
+    case 'files': return renderFilesTab(d);
+    case 'settings': return renderSettingsTab(d);
+  }
+}
+
+function renderControlTab(d) {
+  const ro = d.settings.readOnly || !d.streaming;
+  const isLeader = state.groupLeaderId === d.id;
+  const isFollower = state.groupLeaderId && state.groupLeaderId !== d.id && d.streaming && !d.settings.readOnly;
+  const followCount = streamingDevices().filter((x) => x.id !== d.id && !x.settings.readOnly).length;
+
+  return `
+    <div>
+      <div class="section-head">
+        <span>高频设备控制</span>
+        ${d.settings.readOnly ? `<span class="badge warning">只读保护已开启</span>` : ''}
+      </div>
+      <div class="tile-grid">
+        <button class="ctrl-tile ${d.physicalScreenOff ? 'active' : ''}" ${ro ? 'disabled' : ''} onclick="triggerNav('${d.id}','screenOff')">
+          <span class="ctrl-tile-title">${d.physicalScreenOff ? '☀ 点亮屏幕' : '🌙 物理息屏'}</span>
+          <span class="ctrl-tile-sub">${d.physicalScreenOff ? '已熄灭省电' : '⌘⇧P'}</span>
+        </button>
+        <button class="ctrl-tile ${d.muted ? 'danger-on' : ''}" ${!d.streaming ? 'disabled' : ''} onclick="triggerNav('${d.id}','mute')">
+          <span class="ctrl-tile-title">${d.muted ? '🔇 已静音' : '🔊 本地声音'}</span>
+          <span class="ctrl-tile-sub">${d.muted ? '点击恢复' : 'Mac 播放'}</span>
+        </button>
+        <button class="ctrl-tile" ${ro ? 'disabled' : ''} onclick="triggerNav('${d.id}','rotate')">
+          <span class="ctrl-tile-title">↻ 旋转屏幕</span>
+          <span class="ctrl-tile-sub">${d.landscape ? '当前横屏' : '当前竖屏'} · ⌘R</span>
+        </button>
+        <button class="ctrl-tile" ${ro ? 'disabled' : ''} onclick="triggerNav('${d.id}','notif')">
+          <span class="ctrl-tile-title">🔔 通知栏</span>
+          <span class="ctrl-tile-sub">下拉展开 · ⌘N</span>
+        </button>
+        <button class="ctrl-tile ${d.recording ? 'danger-on' : ''}" ${!d.streaming ? 'disabled' : ''} onclick="triggerNav('${d.id}','record')">
+          <span class="ctrl-tile-title">${d.recording ? '■ 停止录屏' : '● MP4 录屏'}</span>
+          <span class="ctrl-tile-sub">${d.recording ? `录制中 ${d.recSeconds}s` : '零重编码 · ⌘⇧E'}</span>
+        </button>
+        <button class="ctrl-tile" ${!d.streaming ? 'disabled' : ''} onclick="triggerNav('${d.id}','screenshot')">
+          <span class="ctrl-tile-title">📷 原画截图</span>
+          <span class="ctrl-tile-sub">剪贴板/PNG · ⌘⇧S</span>
+        </button>
+        <button class="ctrl-tile" ${ro ? 'disabled' : ''} onclick="triggerNav('${d.id}','power')">
+          <span class="ctrl-tile-title">⏻ 电源键</span>
+          <span class="ctrl-tile-sub">锁屏 / 唤醒</span>
+        </button>
+        <button class="ctrl-tile ${d.settings.readOnly ? 'active' : ''}" onclick="toggleReadOnlyQuick('${d.id}')">
+          <span class="ctrl-tile-title">🛡 只读模式</span>
+          <span class="ctrl-tile-sub">${d.settings.readOnly ? '已锁定输入' : '允许键鼠控制'}</span>
+        </button>
+        <button class="ctrl-tile ${isLeader ? 'active' : ''}" ${ro ? 'disabled' : ''} onclick="toggleGroupControl('${d.id}')">
+          <span class="ctrl-tile-title">⇄ ${isLeader ? '群控主控中' : '群控同步'}</span>
+          <span class="ctrl-tile-sub">${isLeader ? `${followCount} 台跟随` : isFollower ? '当前为跟随端' : '广播导航/音量'}</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="slider-row">
+      <button class="btn sm icon" ${ro ? 'disabled' : ''} onclick="triggerNav('${d.id}','volDown')">−</button>
+      <span class="small muted">音量</span>
+      <input type="range" min="0" max="100" value="${d.volume}" ${!d.streaming ? 'disabled' : ''}
+        oninput="const d=getDev('${d.id}');d.volume=+this.value;this.nextElementSibling.textContent=d.volume+'%';">
+      <span class="mono small" style="width:32px;text-align:right;">${d.volume}%</span>
+      <button class="btn sm icon" ${ro ? 'disabled' : ''} onclick="triggerNav('${d.id}','volUp')">+</button>
+    </div>
+
+    <div class="tool-card">
+      <div class="tool-card-head">
+        <div>
+          <span class="tool-card-title">手游键鼠映射</span>
+          <span class="badge ${d.keyMapEnabled ? 'success' : ''}" style="margin-left:6px;">${d.keyMapEnabled ? '已启用' : '关闭'}</span>
+        </div>
+        <div class="switch ${d.keyMapEnabled ? 'on' : ''} ${ro ? 'disabled' : ''}"
+          onclick="const d=getDev('${d.id}');d.keyMapEnabled=!d.keyMapEnabled;showHud(d.id,d.keyMapEnabled?'已启用键鼠映射 (~ 锁视角)':'已关闭键鼠映射');renderWorkspace(d.id);"></div>
+      </div>
+      <div class="chip-row">
+        ${['和平精英 · 键鼠', '原神 · 战斗', '通用 MOBA'].map((p) => `
+          <button class="chip ${d.keyMapPreset === p && d.keyMapEnabled ? 'active' : ''}"
+            onclick="const d=getDev('${d.id}');d.keyMapPreset='${p}';d.keyMapEnabled=true;renderWorkspace(d.id);">${p}</button>
+        `).join('')}
+      </div>
+      <div class="dim small" style="margin-top:7px;">提示：按 <span class="mono">~</span> 锁定/释放鼠标视角 · <span class="mono">WASD</span> 移动 · <span class="mono">Alt</span> 自由视角</div>
+    </div>
+
+    <div class="tool-card">
+      <div class="tool-card-head">
+        <div>
+          <span class="tool-card-title">连点器与宏（内嵌，无外部浮窗）</span>
+          <span class="badge ${d.autoRunning ? 'warning' : d.pickMode ? 'accent' : ''}" style="margin-left:6px;">
+            ${d.autoRunning ? '运行中' : d.pickMode ? '取点模式' : `${d.clickPoints.length} 个点`}
+          </span>
+        </div>
+        <div class="row" style="gap:5px;">
+          <button class="btn sm ${d.pickMode ? 'active' : ''}" ${ro ? 'disabled' : ''}
+            onclick="const d=getDev('${d.id}');d.pickMode=!d.pickMode;renderWorkspace(d.id);">
+            ${d.pickMode ? '完成取点' : '+ 画面取点'}
+          </button>
+          <button class="btn sm ${d.autoRunning ? 'danger' : 'primary'}" ${ro ? 'disabled' : ''}
+            onclick="const d=getDev('${d.id}');d.autoRunning=!d.autoRunning;d.pickMode=false;showHud(d.id,d.autoRunning?'连点运行中 (⌘⇧A 停止)':'连点已停止');renderWorkspace(d.id);">
+            ${d.autoRunning ? '停止' : '运行'}
+          </button>
+        </div>
+      </div>
+      <div class="dim small">打开「画面取点」后直接在左侧手机屏幕点击即可添加点位（无需再弹出贴边悬浮面板）。</div>
+    </div>
+
+    <div class="tool-card">
+      <div class="tool-card-head">
+        <span class="tool-card-title">连接诊断摘要</span>
+        <span class="badge ${d.streaming ? 'success' : ''}">${d.streaming ? '6/6 正常' : '未推流'}</span>
+      </div>
+      <div class="diag-row"><span class="muted">1. ADB 传输通道</span><span class="mono">${esc(d.conn)} · ${esc(d.serial)}</span></div>
+      <div class="diag-row"><span class="muted">2. VideoToolbox 解码</span><span class="mono">${d.streaming ? `${d.fpsLive} fps · ${d.latencyMs} ms` : '空闲'}</span></div>
+      <div class="diag-row"><span class="muted">3. 控制与剪贴板</span><span class="mono">${d.settings.readOnly ? '只读' : state.clipboardOwnerId === d.id ? '焦点同步中' : '手动 ⌘V'}</span></div>
+    </div>
+  `;
+}
+
+function toggleReadOnlyQuick(devId) {
+  const d = getDev(devId);
+  d.settings.readOnly = !d.settings.readOnly;
+  d.savedSettings.readOnly = d.settings.readOnly;
+  if (d.settings.readOnly && state.clipboardOwnerId === devId) state.clipboardOwnerId = null;
+  if (d.settings.readOnly && state.groupLeaderId === devId) state.groupLeaderId = null;
+  showHud(devId, d.settings.readOnly ? '已开启只读保护' : '已恢复可控制');
+  renderWorkspace(devId);
+}
+
+function renderTasksTab(d) {
+  const q = d.taskQuery.trim().toLowerCase();
+  const matches = q ? d.apps.filter((a) => a.name.toLowerCase().includes(q) || a.pkg.toLowerCase().includes(q)) : null;
+  const pinned = d.apps.filter((a) => a.pinned);
+  const running = d.apps.filter((a) => a.running);
+  const stopped = d.apps.filter((a) => !a.running);
+
+  return `
+    <div class="row">
+      <div class="input-box grow">
+        <span class="dim">⌕</span>
+        <input data-focus-key="task-search" placeholder="搜索应用、包名或分身快速启动…" value="${esc(d.taskQuery)}"
+          oninput="getDev('${d.id}').taskQuery=this.value;renderWorkspace('${d.id}');" />
+      </div>
+      <button class="btn sm danger-outline" onclick="cleanBackground('${d.id}')">清理后台</button>
+    </div>
+
+    ${matches ? `
+      <div>
+        <div class="section-head"><span>搜索结果 (${matches.length})</span></div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${matches.length ? matches.map((a) => taskRow(d, a)).join('') : `<div class="empty">未匹配到应用</div>`}
+        </div>
+      </div>
+    ` : `
+      <div>
+        <div class="section-head"><span>置顶常用 (${pinned.length})</span><span class="dim" style="font-weight:400;">点击切换</span></div>
+        <div class="pin-grid">
+          ${pinned.map((a) => `
+            <div class="pin-tile" onclick="launchSimApp('${d.id}','${a.pkg}',${a.copy})">
+              <div class="app-icon-box" style="background:${a.color};">${esc(a.icon)}</div>
+              <span class="small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;">${esc(a.name)}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <div>
+        <div class="section-head"><span>运行中 (${running.length})</span></div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${running.length ? running.map((a) => taskRow(d, a)).join('') : `<div class="empty">暂无后台运行应用</div>`}
+        </div>
+      </div>
+
+      <div>
+        <button class="btn ghost sm" style="padding-left:2px;" onclick="const d=getDev('${d.id}');d.stoppedExpanded=!d.stoppedExpanded;renderWorkspace(d.id);">
+          ${d.stoppedExpanded ? '▾' : '▸'} 最近已停止 (${stopped.length})
+        </button>
+        ${d.stoppedExpanded ? `
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+            ${stopped.map((a) => taskRow(d, a)).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `}
+  `;
+}
+
+function taskRow(d, a) {
+  const isCurrent = d.currentApp && d.currentApp.pkg === a.pkg && d.currentApp.copy === a.copy;
+  return `
+    <div class="list-row ${isCurrent ? 'active-app' : ''}" onclick="launchSimApp('${d.id}','${a.pkg}',${a.copy})" style="cursor:pointer;">
+      <div class="app-icon-box sm" style="background:${a.color};">${esc(a.icon)}</div>
+      <div class="list-main">
+        <div class="list-title">${esc(a.name)} ${a.copy ? '<span class="badge accent">分身</span>' : ''} ${isCurrent ? '<span class="badge success">前台</span>' : ''}</div>
+        <div class="list-sub mono">${esc(a.pkg)} · ${esc(a.active)}</div>
+      </div>
+      <button class="btn sm ghost" onclick="event.stopPropagation();const a=getDev('${d.id}').apps.find(x=>x.pkg==='${a.pkg}'&&x.copy===${a.copy});a.running=false;toast('已结束 '+a.name);renderWorkspace('${d.id}');">结束</button>
+    </div>
+  `;
+}
+
+function renderAppsTab(d) {
+  const q = d.appQuery.trim().toLowerCase();
+  const rows = d.apps.filter((a) => {
+    const typeOk =
+      d.appFilter === 'all' ? true :
+      d.appFilter === 'user' ? a.type !== 'system' :
+      d.appFilter === 'copy' ? a.copy : a.type === 'system';
+    const qOk = !q || a.name.toLowerCase().includes(q) || a.pkg.toLowerCase().includes(q);
+    return typeOk && qOk;
+  });
+
+  return `
+    <div class="row">
+      <div class="input-box grow">
+        <span class="dim">⌕</span>
+        <input data-focus-key="app-search" placeholder="搜索应用、包名或分身别名…" value="${esc(d.appQuery)}"
+          oninput="getDev('${d.id}').appQuery=this.value;renderWorkspace('${d.id}');" />
+      </div>
+      <button class="btn sm" onclick="toast('工作资料分身管理：Helper 已就绪')">分身管理</button>
+      <button class="btn sm primary" onclick="openInstallApkModal('${d.id}')">安装 APK</button>
+    </div>
+
+    <div class="chip-row">
+      ${[['user', '用户应用'], ['copy', '应用分身'], ['system', '系统应用'], ['all', '全部']].map(([k, label]) => `
+        <button class="chip ${d.appFilter === k ? 'active' : ''}" onclick="getDev('${d.id}').appFilter='${k}';renderWorkspace('${d.id}');">${label}</button>
+      `).join('')}
+      <span class="grow"></span>
+      <span class="dim small mono">共 ${rows.length} 项</span>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;"
+      ondragover="event.preventDefault();this.classList.add('drop-active')"
+      ondragleave="this.classList.remove('drop-active')"
+      ondrop="event.preventDefault();this.classList.remove('drop-active');openInstallApkModal('${d.id}')">
+      ${rows.map((a) => `
+        <div class="list-row">
+          <div class="app-icon-box sm" style="background:${a.color};">${esc(a.icon)}</div>
+          <div class="list-main">
+            <div class="list-title">${esc(a.name)} ${a.copy ? `<span class="badge accent">分身 u${a.user || 10}</span>` : a.type === 'system' ? '<span class="badge">系统</span>' : ''}</div>
+            <div class="list-sub mono">${esc(a.pkg)}</div>
+          </div>
+          <button class="btn sm" onclick="launchSimApp('${d.id}','${a.pkg}',${a.copy})">打开</button>
+          ${a.type !== 'system'
+            ? `<button class="btn sm danger-outline" onclick="uninstallApp('${d.id}','${a.pkg}',${a.copy})">${a.copy ? '删分身' : '卸载'}</button>`
+            : `<button class="btn sm" disabled>卸载</button>`}
+        </div>
+      `).join('')}
+    </div>
+    <div class="dim small" style="text-align:center;">提示：可将 .apk 拖入此列表或左侧手机画面安装（确认目标设备与用户后执行）。</div>
+  `;
+}
+
+function uninstallApp(devId, pkg, isCopy) {
+  const d = getDev(devId);
+  const idx = d.apps.findIndex((a) => a.pkg === pkg && a.copy === isCopy);
+  if (idx === -1) return;
+  const name = d.apps[idx].name;
+  d.apps.splice(idx, 1);
+  if (d.currentApp && d.currentApp.pkg === pkg && d.currentApp.copy === isCopy) d.currentApp = null;
+  toast(`已移除 ${name}`);
+  renderWorkspace(devId);
+}
+
+function renderFilesTab(d) {
+  const parts = d.currentPath === '/' ? [] : d.currentPath.split('/').filter(Boolean);
+  const list = (d.files[d.currentPath] || []).filter((f) => !d.fileQuery || f.name.toLowerCase().includes(d.fileQuery.toLowerCase()));
+
+  return `
+    <div class="row">
+      <div class="input-box grow">
+        <span class="dim">⌕</span>
+        <input data-focus-key="file-search" placeholder="搜索当前目录…" value="${esc(d.fileQuery)}"
+          oninput="getDev('${d.id}').fileQuery=this.value;renderWorkspace('${d.id}');" />
+      </div>
+      <button class="btn sm" onclick="newFolderPrompt('${d.id}')">新建文件夹</button>
+      <button class="btn sm primary" onclick="simulateTransfer('${d.id}','sample_${Math.floor(Math.random()*90+10)}.pdf','${d.currentPath}')">上传</button>
+    </div>
+
+    <div class="row" style="gap:6px;">
+      <button class="btn sm icon" ${d.currentPath === '/' ? 'disabled' : ''} onclick="goParentDir('${d.id}')" title="返回上一级">↑</button>
+      <div class="crumb-bar grow">
+        <button class="crumb ${parts.length === 0 ? 'current' : ''}" onclick="navDir('${d.id}','/')">共享存储</button>
+        ${parts.map((p, i) => {
+          const path = '/' + parts.slice(0, i + 1).join('/');
+          return `<span class="dim">/</span><button class="crumb ${i === parts.length - 1 ? 'current' : ''}" onclick="navDir('${d.id}','${path}')">${esc(p)}</button>`;
+        }).join('')}
+      </div>
+    </div>
+
+    <div class="file-table">
+      <div class="file-row head">
+        <span></span><span></span><span>名称</span><span style="text-align:right;">大小</span><span style="text-align:right;">修改时间</span>
+      </div>
+      ${list.length ? list.map((f) => {
+        const sel = d.selectedFiles.includes(f.name);
+        return `
+          <div class="file-row ${sel ? 'selected' : ''}"
+            onclick="toggleFileSel('${d.id}','${esc(f.name)}')"
+            ondblclick="${f.dir ? `navDir('${d.id}','${d.currentPath === '/' ? '' : d.currentPath}/${esc(f.name)}')` : `toast('模拟下载：${esc(f.name)}')`}">
+            <input type="checkbox" ${sel ? 'checked' : ''} onclick="event.stopPropagation();toggleFileSel('${d.id}','${esc(f.name)}')" />
+            <span>${f.dir ? '📁' : f.name.endsWith('.apk') ? '📦' : f.name.endsWith('.mp4') ? '🎬' : f.name.endsWith('.png') || f.name.endsWith('.jpg') ? '🖼' : '📄'}</span>
+            <span class="file-name">${esc(f.name)}</span>
+            <span class="mono small muted" style="text-align:right;">${esc(f.size)}</span>
+            <span class="mono small dim" style="text-align:right;">${esc(f.time)}</span>
+          </div>
+        `;
+      }).join('') : `<div class="empty">当前目录为空</div>`}
+    </div>
+
+    ${d.selectedFiles.length ? `
+      <div class="row between" style="padding:7px 11px;background:var(--accent-soft);border:1px solid var(--accent-border);border-radius:8px;">
+        <span class="small bold" style="color:var(--accent);">已选 ${d.selectedFiles.length} 项</span>
+        <div class="row" style="gap:5px;">
+          <button class="btn sm" onclick="toast('已加入下载队列');getDev('${d.id}').selectedFiles=[];renderWorkspace('${d.id}');">下载</button>
+          <button class="btn sm danger-outline" onclick="deleteSelectedFiles('${d.id}')">删除</button>
+        </div>
+      </div>
+    ` : ''}
+
+    <div class="transfer-drawer">
+      <div class="row between" style="padding:8px 11px;cursor:pointer;" onclick="const d=getDev('${d.id}');d.transferOpen=!d.transferOpen;renderWorkspace(d.id);">
+        <span class="small bold">传输记录 (${d.transfers.length})</span>
+        <span class="dim small">${d.transferOpen ? '▾ 收起' : '▸ 展开'}</span>
+      </div>
+      ${d.transferOpen ? (d.transfers.length ? d.transfers.slice(0, 4).map((t) => `
+        <div class="transfer-row">
+          <div class="row between">
+            <span class="bold" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.name)}</span>
+            <span class="mono small ${t.status === '已完成' ? '' : 'muted'}" style="${t.status === '已完成' ? 'color:var(--success)' : ''}">${t.status} · ${Math.round(t.pct)}%</span>
+          </div>
+          <div class="dim" style="font-size:10px;">→ ${esc(t.path)}</div>
+          <div class="progress-track"><div class="progress-fill" style="width:${t.pct}%"></div></div>
+        </div>
+      `).join('') : `<div class="dim small" style="padding:10px 11px;border-top:1px solid var(--border-subtle);">暂无传输任务 · 点击「上传」或拖文件到左侧画面</div>`) : ''}
+    </div>
+  `;
+}
+
+function navDir(devId, path) {
+  const d = getDev(devId);
+  d.currentPath = path;
+  d.selectedFiles = [];
+  d.fileQuery = '';
+  renderWorkspace(devId);
+}
+function goParentDir(devId) {
+  const d = getDev(devId);
+  const parts = d.currentPath.split('/').filter(Boolean);
+  parts.pop();
+  navDir(devId, parts.length ? '/' + parts.join('/') : '/');
+}
+function toggleFileSel(devId, name) {
+  const d = getDev(devId);
+  const i = d.selectedFiles.indexOf(name);
+  if (i >= 0) d.selectedFiles.splice(i, 1); else d.selectedFiles.push(name);
+  renderWorkspace(devId);
+}
+function deleteSelectedFiles(devId) {
+  const d = getDev(devId);
+  d.files[d.currentPath] = (d.files[d.currentPath] || []).filter((f) => !d.selectedFiles.includes(f.name));
+  toast(`已删除 ${d.selectedFiles.length} 项`);
+  d.selectedFiles = [];
+  renderWorkspace(devId);
+}
+function newFolderPrompt(devId) {
+  const d = getDev(devId);
+  const name = '新建文件夹_' + ((d.files[d.currentPath]?.length || 0) + 1);
+  if (!d.files[d.currentPath]) d.files[d.currentPath] = [];
+  d.files[d.currentPath].unshift({ name, dir: true, size: '—', time: '刚刚' });
+  toast(`已创建 ${name}`);
+  renderWorkspace(devId);
+}
+
+function renderSettingsTab(d) {
+  const s = d.settings;
+  const dirty = isDirty(d);
+  const pinBadge = (key) => {
+    const pinned = d.pinnedKeys.includes(key);
+    return `<span class="pin-ind ${pinned ? 'pinned' : ''}" title="切换独立覆盖 / 跟随方案"
+      onclick="togglePinKey('${d.id}','${key}')">${pinned ? '已固定' : '跟随'}</span>`;
+  };
+
+  return `
+    <div class="row between">
+      <div>
+        <div class="bold" style="font-size:13px;">继承方案：${esc(s.profile)}</div>
+        <div class="dim small">改动常用项即时进入草稿，不中断左侧画面与文件浏览；点击「保存并重连」应用画质变更。</div>
+      </div>
+      <button class="btn sm ghost" onclick="openPrefsModal('profiles')">管理方案库</button>
+    </div>
+
+    <div>
+      <div class="section-head"><span>画质快捷档位</span></div>
+      <div class="chip-row">
+        ${[
+          ['ultra', '极清 1920p', '1920', '60', '24', 'h265'],
+          ['balanced', '均衡 1280p', '1280', '60', '12', 'auto'],
+          ['smooth', '流畅 1080p', '1080', '60', '8', 'h264'],
+          ['eco', '省流 720p', '720', '30', '6', 'h264'],
+        ].map(([id, label, e, f, b, c]) => `
+          <button class="chip ${s.preset === id ? 'active' : ''}"
+            onclick="applyPresetDraft('${d.id}','${id}','${e}','${f}','${b}','${c}')">${label}</button>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="form-card">
+      <div class="form-row">
+        <div class="form-label-wrap"><span class="form-label">编码长边 ${pinBadge('edge')}</span><span class="form-hint">重连后生效</span></div>
+        <select class="mc-select" onchange="updateSettingDraft('${d.id}','edge',this.value)">
+          ${[['720','720 px'],['1080','1080 px'],['1280','1280 px'],['1920','1920 px'],['0','原生分辨率']].map(([v,t]) => `<option value="${v}" ${s.edge===v?'selected':''}>${t}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-row">
+        <div class="form-label-wrap"><span class="form-label">最大帧率 ${pinBadge('fps')}</span></div>
+        <select class="mc-select" onchange="updateSettingDraft('${d.id}','fps',this.value)">
+          ${[['30','30 fps'],['60','60 fps'],['90','90 fps'],['120','120 fps']].map(([v,t]) => `<option value="${v}" ${s.fps===v?'selected':''}>${t}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-row">
+        <div class="form-label-wrap"><span class="form-label">目标码率 ${pinBadge('bitrate')}</span></div>
+        <select class="mc-select" onchange="updateSettingDraft('${d.id}','bitrate',this.value)">
+          ${[['6','6 Mbps'],['8','8 Mbps'],['12','12 Mbps'],['16','16 Mbps'],['24','24 Mbps']].map(([v,t]) => `<option value="${v}" ${s.bitrate===v?'selected':''}>${t}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-row">
+        <div class="form-label-wrap"><span class="form-label">视频编码 ${pinBadge('codec')}</span></div>
+        <select class="mc-select" onchange="updateSettingDraft('${d.id}','codec',this.value)">
+          ${[['auto','自动探测'],['h264','H.264'],['h265','H.265 (HEVC)']].map(([v,t]) => `<option value="${v}" ${s.codec===v?'selected':''}>${t}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-row">
+        <div class="form-label-wrap"><span class="form-label">双向剪贴板同步</span><span class="form-hint">仅当前焦点窗口自动同步</span></div>
+        <div class="switch ${s.clipboardSync ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','clipboardSync',${!s.clipboardSync})"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-label-wrap"><span class="form-label">转发手机音频</span></div>
+        <div class="switch ${s.audioEnabled ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','audioEnabled',${!s.audioEnabled})"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-label-wrap"><span class="form-label">设备只读保护</span><span class="form-hint">禁键鼠、拖放与息屏</span></div>
+        <div class="switch ${s.readOnly ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','readOnly',${!s.readOnly})"></div>
+      </div>
+    </div>
+
+    <button class="btn ghost sm" style="align-self:flex-start;"
+      onclick="const d=getDev('${d.id}');d.showAdvanced=!d.showAdvanced;renderWorkspace(d.id);">
+      ${d.showAdvanced ? '▾ 收起高级参数' : '▸ 展开高级参数（右键 / 滚轮 / 电源 / 唤醒等）'}
+    </button>
+
+    ${d.showAdvanced ? `
+      <div class="form-card">
+        <div class="form-row">
+          <div class="form-label-wrap"><span class="form-label">鼠标右键行为</span></div>
+          <select class="mc-select" onchange="updateSettingDraft('${d.id}','rightClick',this.value)">
+            <option value="back" ${s.rightClick==='back'?'selected':''}>返回 (Back)</option>
+            <option value="home" ${s.rightClick==='home'?'selected':''}>主屏幕 (Home)</option>
+            <option value="ignore" ${s.rightClick==='ignore'?'selected':''}>忽略</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <div class="form-label-wrap"><span class="form-label">反向滚轮</span></div>
+          <div class="switch ${s.invertScroll ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','invertScroll',${!s.invertScroll})"></div>
+        </div>
+        <div class="form-row">
+          <div class="form-label-wrap"><span class="form-label">启动时自动息屏</span></div>
+          <div class="switch ${s.screenOffOnStart ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','screenOffOnStart',${!s.screenOffOnStart})"></div>
+        </div>
+        <div class="form-row">
+          <div class="form-label-wrap"><span class="form-label">保持手机唤醒</span></div>
+          <div class="switch ${s.keepAwake ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','keepAwake',${!s.keepAwake})"></div>
+        </div>
+        <div class="form-row">
+          <div class="form-label-wrap"><span class="form-label">关窗时熄灭屏幕</span></div>
+          <div class="switch ${s.powerOffOnClose ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','powerOffOnClose',${!s.powerOffOnClose})"></div>
+        </div>
+        <div class="form-row">
+          <div class="form-label-wrap"><span class="form-label">显示触摸位置</span></div>
+          <div class="switch ${s.showTouches ? 'on' : ''}" onclick="updateSettingDraft('${d.id}','showTouches',${!s.showTouches})"></div>
+        </div>
+      </div>
+    ` : ''}
+
+    ${dirty ? `<div class="dim small" style="padding:2px 2px 6px;">提示：当前有未保存修改，切换 Tab 或关窗时会提示保存。</div>` : ''}
+  `;
+}
+
+function updateSettingDraft(devId, key, val) {
+  const d = getDev(devId);
+  d.settings[key] = val;
+  if (!d.pinnedKeys.includes(key)) d.pinnedKeys.push(key);
+  if (['edge', 'fps', 'bitrate', 'codec'].includes(key)) d.settings.preset = 'custom';
+  renderWorkspace(devId);
+}
+function applyPresetDraft(devId, id, edge, fps, bitrate, codec) {
+  const d = getDev(devId);
+  d.settings.preset = id;
+  d.settings.edge = edge;
+  d.settings.fps = fps;
+  d.settings.bitrate = bitrate;
+  d.settings.codec = codec;
+  renderWorkspace(devId);
+}
+function togglePinKey(devId, key) {
+  const d = getDev(devId);
+  const idx = d.pinnedKeys.indexOf(key);
+  if (idx >= 0) d.pinnedKeys.splice(idx, 1); else d.pinnedKeys.push(key);
+  renderWorkspace(devId);
+}
+function saveSettings(devId, reconnect) {
+  const d = getDev(devId);
+  d.savedSettings = { ...d.settings };
+  if (reconnect && d.streaming) {
+    d.fpsLive = +d.settings.fps;
+    d.mbpsLive = (+d.settings.bitrate - 0.3).toFixed(1);
+    toast(`${d.name}：已保存并重连视频流（右侧工作区保留）`);
+    showHud(devId, `已重连 · ${d.settings.edge === '0' ? '原生' : d.settings.edge + 'p'} · ${d.settings.fps}fps`);
+  } else {
+    toast(`${d.name}：设置已保存`);
+  }
+  renderWorkspace(devId);
+}
+function discardSettings(devId) {
+  const d = getDev(devId);
+  d.settings = { ...d.savedSettings };
+  renderWorkspace(devId);
+}
+
+function updateFooterMeta(devId) {
+  const el = document.getElementById(`footer-meta-${devId}`);
+  if (!el) return;
+  const d = getDev(devId);
+  const clip = state.clipboardOwnerId === devId ? '剪贴板焦点' : d.settings.clipboardSync ? '失焦暂停同步' : '剪贴板已关';
+  const activeTransfers = d.transfers.filter((t) => t.status !== '已完成').length;
+  el.innerHTML = `
+    <span>${activeTransfers ? `传输中 ${activeTransfers} 项 · ` : ''}${esc(d.resolution)} · ${esc(d.conn)}</span>
+    <span class="${state.clipboardOwnerId === devId ? '' : 'dim'}" style="${state.clipboardOwnerId === devId ? 'color:var(--accent);font-weight:600;' : ''}">${clip}</span>
+  `;
+}
+
+function renderWorkspace(devId) {
+  const d = getDev(devId);
+  let win = document.querySelector(`.ws-window[data-dev-id="${devId}"]`);
+  if (!d || !d.open) {
+    if (win) win.remove();
+    return;
+  }
+  if (!win) {
+    win = document.createElement('section');
+    win.className = 'mac-window ws-window';
+    win.dataset.devId = devId;
+    win.addEventListener('mousedown', () => bringToFront(devId));
+    $('desktop').appendChild(win);
+  }
+
+  const phoneW = d.landscape ? 430 : 304;
+  const totalW = d.collapsed ? phoneW : phoneW + d.inspectorWidth + 5;
+  const maxH = Math.min(720, Math.max(580, window.innerHeight - 76));
+  win.style.left = d.x + 'px';
+  win.style.top = d.y + 'px';
+  win.style.width = totalW + 'px';
+  win.style.height = maxH + 'px';
+  win.style.zIndex = d.z;
+  win.classList.toggle('collapsed', d.collapsed);
+  win.classList.toggle('focused', state.focusedId === devId);
+  win.classList.toggle('landscape-mode', d.landscape);
+
+  const runningCount = d.apps.filter((a) => a.running).length;
+  const dirty = isDirty(d);
+  const isLeader = state.groupLeaderId === devId;
+  const isFollower = state.groupLeaderId && state.groupLeaderId !== devId && d.streaming && !d.settings.readOnly;
+  const quickList = d.apps.filter((a) => !d.quickKQuery || a.name.toLowerCase().includes(d.quickKQuery.toLowerCase()) || a.pkg.toLowerCase().includes(d.quickKQuery.toLowerCase()));
+
+  // Preserve scroll positions and focused search input across re-renders
+  const prevScroll = win.querySelector('.inspector-content')?.scrollTop || 0;
+  const activeEl = document.activeElement;
+  const focusState = (activeEl && win.contains(activeEl) && activeEl.dataset?.focusKey)
+    ? { key: activeEl.dataset.focusKey, start: activeEl.selectionStart, end: activeEl.selectionEnd }
+    : null;
+
+  win.innerHTML = `
+    <div class="window-titlebar" data-drag="${devId}">
+      <div class="traffic-lights">
+        <button class="tl tl-close" title="关闭设备窗口" onclick="event.stopPropagation();requestCloseWorkspace('${devId}')"></button>
+        <button class="tl tl-min" title="收起" onclick="event.stopPropagation();toast('演示原型不支持最小化到 Dock')"></button>
+        <button class="tl tl-max" title="切换折叠/展开" onclick="event.stopPropagation();toggleCollapse('${devId}')"></button>
+      </div>
+      <span class="titlebar-title">${esc(d.name)}</span>
+      ${d.collapsed ? '' : `<span class="titlebar-meta mono">${esc(d.conn)}${d.streaming ? ` · ${d.fpsLive}fps · ${d.mbpsLive} Mbps` : ''}</span>`}
+      ${d.streaming ? `<span class="badge success"><span class="dot"></span>投屏中</span>` : `<span class="badge">息屏待机</span>`}
+      ${isLeader ? `<span class="badge accent">群控主控</span>` : isFollower ? `<span class="badge warning">跟随群控</span>` : ''}
+      ${d.recording ? `<span class="badge danger"><span class="dot"></span>REC ${d.recSeconds}s</span>` : ''}
+      <span class="titlebar-spacer"></span>
+      <div class="titlebar-actions">
+        <button class="btn sm ghost" title="快速启动 (Ctrl/⌘+K)" onclick="event.stopPropagation();const d=getDev('${devId}');d.quickKOpen=!d.quickKOpen;renderWorkspace('${devId}');">⌘K</button>
+        <button class="btn sm ${d.collapsed ? 'active' : ''}" title="折叠/展开设备管理区 (Ctrl/⌘+])" onclick="event.stopPropagation();toggleCollapse('${devId}')">
+          ${d.collapsed ? '展开管理 ◨' : '◧'}
+        </button>
+      </div>
+    </div>
+
+    <div class="ws-body">
+      <!-- Left: Phone Live Mirror / Idle Placeholder -->
+      <div class="phone-pane"
+        ondragover="event.preventDefault();this.classList.add('drop-active')"
+        ondragleave="this.classList.remove('drop-active')"
+        ondrop="event.preventDefault();this.classList.remove('drop-active');handleDropOnPhone('${devId}')">
+        <div class="phone-stage">
+          <div class="phone-frame ${d.landscape ? 'landscape' : 'portrait'}">
+            <div class="phone-screen" id="screen-${devId}" onclick="handlePhoneClick(event,'${devId}')">
+              <div class="android-notch"></div>
+              <div class="android-statusbar">
+                <span>15:20</span>
+                <span>5G · 92%</span>
+              </div>
+              <div class="android-content">
+                ${renderPhoneScreenContent(d)}
+              </div>
+              <div class="android-navbar"><div class="android-pill"></div></div>
+
+              <div class="phone-hud" id="hud-${devId}"></div>
+
+              ${d.pickMode ? `
+                ${d.clickPoints.map((pt, i) => `<div class="pick-dot" style="left:${pt.x}%;top:${pt.y}%;">${i + 1}</div>`).join('')}
+                <div class="pick-banner">点击手机画面添加连点坐标（已记录 ${d.clickPoints.length} 个）</div>
+              ` : ''}
+
+              ${!d.streaming ? `
+                <div class="screen-overlay">
+                  <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.6)" stroke-width="1.5">
+                    <rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10 10l5 2.5-5 2.5v-5z" fill="rgba(255,255,255,0.6)" stroke="none"/>
+                  </svg>
+                  <div class="overlay-title">未在投屏 · 息屏 / 末帧占位</div>
+                  <div class="overlay-sub">${esc(d.name)} (${esc(d.resolution)})<br/>右侧应用、文件与设置仍可正常管理</div>
+                  <button class="btn primary" onclick="event.stopPropagation();toggleStreaming('${devId}')">▶ 开始投屏</button>
+                </div>
+              ` : d.physicalScreenOff ? `
+                <div class="screen-overlay physical-off" style="background:rgba(4,6,10,0.42);backdrop-filter:none;pointer-events:none;">
+                  <span class="badge accent" style="margin-top:auto;margin-bottom:32px;">手机物理屏已熄灭 · Mac 画面正常</span>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+
+          ${d.quickKOpen ? `
+            <div class="quick-k" onclick="event.stopPropagation()">
+              <div class="input-box" style="border:none;border-bottom:1px solid var(--border);border-radius:0;">
+                <span class="dim">⌘K</span>
+                <input data-focus-key="quickk-search" autofocus placeholder="快速切换 / 启动应用…" value="${esc(d.quickKQuery)}"
+                  oninput="getDev('${devId}').quickKQuery=this.value;renderWorkspace('${devId}');" />
+                <button class="btn ghost sm" onclick="getDev('${devId}').quickKOpen=false;renderWorkspace('${devId}');">Esc</button>
+              </div>
+              <div style="max-height:210px;overflow-y:auto;">
+                ${quickList.map((a) => `
+                  <div class="quick-k-item" onclick="launchSimApp('${devId}','${a.pkg}',${a.copy})">
+                    <span class="app-icon-box sm" style="width:22px;height:22px;font-size:10px;border-radius:6px;background:${a.color};">${esc(a.icon)}</span>
+                    <span class="grow">${esc(a.name)}</span>
+                    ${a.running ? '<span class="badge success">运行中</span>' : ''}
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="phone-bottom-bar">
+          <button class="btn icon lg ghost" title="返回 (⌘B)" ${!d.streaming || d.settings.readOnly ? 'disabled' : ''} onclick="triggerNav('${devId}','back')">‹</button>
+          <button class="btn icon lg ghost" title="主屏幕 (⌘H)" ${!d.streaming || d.settings.readOnly ? 'disabled' : ''} onclick="triggerNav('${devId}','home')">○</button>
+          <button class="btn icon lg ghost" title="打开任务 Tab (⌘S)" onclick="if(getDev('${devId}').collapsed)getDev('${devId}').collapsed=false;switchTab('${devId}','tasks')">□</button>
+          <span class="bar-sep"></span>
+          <button class="btn icon lg ghost ${d.physicalScreenOff ? 'active' : ''}" title="物理息屏" ${!d.streaming || d.settings.readOnly ? 'disabled' : ''} onclick="triggerNav('${devId}','screenOff')">🌙</button>
+          <button class="btn icon lg ghost" title="截图" ${!d.streaming ? 'disabled' : ''} onclick="triggerNav('${devId}','screenshot')">📷</button>
+          <button class="btn icon lg ghost ${d.recording ? 'danger-outline' : ''}" title="MP4 录屏" ${!d.streaming ? 'disabled' : ''} onclick="triggerNav('${devId}','record')">${d.recording ? '<span class="rec-dot"></span>' : '●'}</button>
+          <span class="bar-sep"></span>
+          <button class="btn sm ${d.streaming ? 'danger-outline' : 'primary'}" onclick="toggleStreaming('${devId}')">${d.streaming ? '停止' : '投屏'}</button>
+        </div>
+      </div>
+
+      <!-- Resizer Handle -->
+      <div class="pane-resizer" data-resize="${devId}" title="拖拽调整右侧管理区宽度"></div>
+
+      <!-- Right: Device Inspector Pane -->
+      <div class="inspector-pane" style="width:${d.inspectorWidth}px;">
+        <nav class="ws-tabs">
+          <button class="ws-tab ${d.activeTab === 'control' ? 'active' : ''}" onclick="switchTab('${devId}','control')">控制</button>
+          <button class="ws-tab ${d.activeTab === 'tasks' ? 'active' : ''}" onclick="switchTab('${devId}','tasks')">任务 <span class="tab-count">${runningCount}</span></button>
+          <button class="ws-tab ${d.activeTab === 'apps' ? 'active' : ''}" onclick="switchTab('${devId}','apps')">应用</button>
+          <button class="ws-tab ${d.activeTab === 'files' ? 'active' : ''}" onclick="switchTab('${devId}','files')">文件</button>
+          <button class="ws-tab ${d.activeTab === 'settings' ? 'active' : ''}" onclick="switchTab('${devId}','settings')">设置 ${dirty ? '<span class="tab-dot" title="有未保存更改"></span>' : ''}</button>
+        </nav>
+
+        <div class="inspector-content">${renderInspectorTabContent(d)}</div>
+
+        ${d.activeTab === 'settings' && dirty ? `
+          <div class="draft-bar">
+            <span>● 设置有未保存的更改</span>
+            <div class="row" style="gap:5px;">
+              <button class="btn sm" onclick="discardSettings('${devId}')">放弃</button>
+              <button class="btn sm" onclick="saveSettings('${devId}',false)">仅保存</button>
+              <button class="btn sm primary" onclick="saveSettings('${devId}',true)">保存并重连</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="inspector-footer" id="footer-meta-${devId}"></div>
+      </div>
+    </div>
+  `;
+
+  const nextScroll = win.querySelector('.inspector-content');
+  if (nextScroll) nextScroll.scrollTop = prevScroll;
+  if (focusState) {
+    const nextInput = win.querySelector(`[data-focus-key="${focusState.key}"]`);
+    if (nextInput) {
+      nextInput.focus();
+      try { nextInput.setSelectionRange(focusState.start, focusState.end); } catch (_) {}
+    }
+  }
+  updateFooterMeta(devId);
+}
+
+function handlePhoneClick(event, devId) {
+  const d = getDev(devId);
+  if (!d || !d.streaming) return;
+  const screen = event.currentTarget;
+  const rect = screen.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+
+  if (d.pickMode) {
+    d.clickPoints.push({ x: Math.round((x / rect.width) * 100), y: Math.round((y / rect.height) * 100) });
+    renderWorkspace(devId);
+    return;
+  }
+
+  const rip = document.createElement('div');
+  rip.className = 'touch-ripple';
+  rip.style.left = x + 'px';
+  rip.style.top = y + 'px';
+  screen.appendChild(rip);
+  setTimeout(() => rip.remove(), 460);
+}
+
+function handleDropOnPhone(devId) {
+  const d = getDev(devId);
+  d.activeTab = 'files';
+  d.collapsed = false;
+  d.currentPath = '/Download';
+  simulateTransfer(devId, 'dropped_file.zip', '/Download');
+}
+
+function renderAll() {
+  renderLauncherWindow();
+  state.devices.forEach((d) => renderWorkspace(d.id));
+  renderPopover();
+  updateMenubar();
+}
+
+// ===== Modals =====
+function openModal(html, small = false) {
+  $('modal-content').innerHTML = `<div class="modal-card ${small ? 'sm' : ''}">${html}</div>`;
+  $('modal-scrim').classList.add('open');
+}
+function closeModal() {
+  $('modal-scrim').classList.remove('open');
+  $('modal-content').innerHTML = '';
+}
+
+function openConnectModal(tab = 'nearby') {
+  state.popoverOpen = false; renderPopover();
+  openModal(`
+    <div class="modal-head">
+      <span class="bold" style="font-size:14px;">添加与无线连接设备</span>
+      <button class="btn ghost icon" onclick="closeModal()">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="chip-row">
+        <button class="chip ${tab==='nearby'?'active':''}" onclick="openConnectModal('nearby')">附近广播 (1)</button>
+        <button class="chip ${tab==='ip'?'active':''}" onclick="openConnectModal('ip')">IP 手动连接</button>
+        <button class="chip ${tab==='pair'?'active':''}" onclick="openConnectModal('pair')">6 位无线配对</button>
+        <button class="chip ${tab==='usb'?'active':''}" onclick="openConnectModal('usb')">USB 切无线</button>
+      </div>
+      ${tab === 'nearby' ? `
+        <div class="dev-card">
+          <div class="dev-icon warn">📡</div>
+          <div class="dev-info">
+            <span class="dev-name">Galaxy S24</span>
+            <span class="dev-sub mono">192.168.1.82:38411 · _adb-tls-connect</span>
+          </div>
+          <button class="btn sm primary" onclick="toast('已发起连接 Galaxy S24（演示）');closeModal();">连接</button>
+        </div>
+      ` : tab === 'ip' ? `
+        <div class="row"><span style="width:70px;" class="muted small">IP : 端口</span><div class="input-box grow"><input value="192.168.1.48:5555" /></div></div>
+        <div class="dim small">仅输入已开启无线调试的局域网设备地址。</div>
+      ` : tab === 'pair' ? `
+        <div class="row"><span style="width:70px;" class="muted small">配对地址</span><div class="input-box grow"><input value="192.168.1.82:38411" /></div></div>
+        <div class="row"><span style="width:70px;" class="muted small">6 位配对码</span><div class="input-box grow"><input placeholder="例如 482910" maxlength="6" /></div></div>
+      ` : `
+        <div class="dev-card">
+          <div class="dev-icon">📱</div>
+          <div class="dev-info"><span class="dev-name">Pixel 8 Pro</span><span class="dev-sub mono">USB · 3B120DLJG00142</span></div>
+          <button class="btn sm primary" onclick="toast('已模拟切换 Pixel 8 Pro 至无线连接');closeModal();">一键切无线</button>
+        </div>
+      `}
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal()">关闭</button>
+      ${tab === 'ip' || tab === 'pair' ? `<button class="btn primary" onclick="toast('已发起连接请求（演示）');closeModal();">确认连接</button>` : ''}
+    </div>
+  `);
+}
+
+function openPrefsModal(tab = 'general') {
+  state.popoverOpen = false; renderPopover();
+  openModal(`
+    <div class="modal-head">
+      <span class="bold" style="font-size:14px;">全局偏好设置</span>
+      <button class="btn ghost icon" onclick="closeModal()">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="chip-row">
+        <button class="chip ${tab==='general'?'active':''}" onclick="openPrefsModal('general')">通用与外观</button>
+        <button class="chip ${tab==='profiles'?'active':''}" onclick="openPrefsModal('profiles')">投屏方案库</button>
+        <button class="chip ${tab==='capture'?'active':''}" onclick="openPrefsModal('capture')">截图与录屏</button>
+      </div>
+      ${tab === 'general' ? `
+        <div class="form-card">
+          <div class="form-row">
+            <div class="form-label-wrap"><span class="form-label">界面外观</span></div>
+            <button class="btn sm" onclick="toggleTheme();openPrefsModal('general');">当前：${state.theme === 'light' ? '浅色' : '暗色'}（点击切换）</button>
+          </div>
+          <div class="form-row">
+            <div class="form-label-wrap"><span class="form-label">关掉最后一个设备窗口后回到控制台</span><span class="form-hint">关闭则仅保留在菜单栏图标中</span></div>
+            <div class="switch ${state.autoReturnLauncher ? 'on' : ''}" onclick="state.autoReturnLauncher=!state.autoReturnLauncher;openPrefsModal('general');"></div>
+          </div>
+          <div class="form-row">
+            <div class="form-label-wrap"><span class="form-label">第二个及后续窗口默认静音</span></div>
+            <div class="switch ${state.autoMuteExtra ? 'on' : ''}" onclick="state.autoMuteExtra=!state.autoMuteExtra;openPrefsModal('general');"></div>
+          </div>
+        </div>
+      ` : tab === 'profiles' ? `
+        <div style="display:flex;flex-direction:column;gap:7px;">
+          ${state.profiles.map((p) => `
+            <div class="list-row">
+              <div class="list-main">
+                <div class="list-title">${esc(p.name)} ${p.default ? '<span class="badge accent">默认 ★</span>' : ''}</div>
+                <div class="list-sub mono">${esc(p.desc)}</div>
+              </div>
+              <span class="badge">${p.refs} 台引用</span>
+            </div>
+          `).join('')}
+        </div>
+        <div class="dim small">修改默认方案会同步影响未固定对应字段的所有设备；设备内部可在「设置」Tab 逐项固定覆盖。</div>
+      ` : `
+        <div class="form-card">
+          <div class="form-row"><span class="form-label">默认保存目录</span><span class="mono small muted">~/Desktop</span></div>
+          <div class="form-row"><span class="form-label">截图仅复制到剪贴板</span><div class="switch"></div></div>
+          <div class="form-row"><span class="form-label">MP4 录屏模式</span><span class="badge success">零重编码直封装</span></div>
+        </div>
+      `}
+    </div>
+    <div class="modal-foot"><button class="btn primary" onclick="closeModal()">完成</button></div>
+  `);
+}
+
+function openInstallApkModal(devId) {
+  const d = getDev(devId);
+  openModal(`
+    <div class="modal-head">
+      <span class="bold" style="font-size:14px;">确认安装 APK</span>
+      <button class="btn ghost icon" onclick="closeModal()">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="small muted">目标设备：<strong>${esc(d.name)}</strong>（<span class="mono">${esc(d.serial)}</span> · Android 用户 0）</div>
+      <div class="card" style="padding:11px 12px;font-size:12px;">
+        <div class="bold">📦 DemoApp_v3.2.apk</div>
+        <div class="dim small" style="margin-top:3px;">覆盖同包名应用会同步更新其他用户和分身使用的版本，请仅安装可信来源安装包。</div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="confirmInstallApk('${devId}')">安装</button>
+    </div>
+  `, true);
+}
+
+function confirmInstallApk(devId) {
+  const d = getDev(devId);
+  if (!d.apps.some((a) => a.pkg === 'com.example.demo')) {
+    d.apps.unshift({ pkg: 'com.example.demo', name: 'DemoApp', color: '#0ea5e9', icon: 'D', type: 'user', copy: false, pinned: false, running: false, active: '刚刚安装' });
+  }
+  d.activeTab = 'apps';
+  closeModal();
+  toast(`${d.name}：已安装 DemoApp_v3.2.apk`);
+  renderWorkspace(devId);
+}
+
+function openDraftGuardModal(dev, proceed) {
+  window.__pendingProceed = proceed;
+  openModal(`
+    <div class="modal-head"><span class="bold" style="font-size:14px;">要保存「${esc(dev.name)}」的设置更改吗？</span></div>
+    <div class="modal-body"><div class="small muted">当前「设置」Tab 存在未保存的草稿，直接离开将丢失这些修改。</div></div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal()">继续编辑</button>
+      <button class="btn danger-outline" onclick="discardSettings('${dev.id}');closeModal();window.__pendingProceed();">放弃更改</button>
+      <button class="btn primary" onclick="saveSettings('${dev.id}',false);closeModal();window.__pendingProceed();">保存</button>
+    </div>
+  `, true);
+}
+
+// ===== Drag & Resize Engine =====
+let dragCtx = null;
+document.addEventListener('mousedown', (e) => {
+  const dragTarget = e.target.closest('[data-drag]');
+  if (dragTarget && !e.target.closest('button')) {
+    const id = dragTarget.dataset.drag;
+    if (id === 'launcher') {
+      const win = $('launcher-win');
+      dragCtx = { kind: 'launcher', startX: e.clientX, startY: e.clientY, ox: state.launcherPos.x, oy: state.launcherPos.y, win };
+    } else {
+      const d = getDev(id);
+      bringToFront(id);
+      const win = document.querySelector(`.ws-window[data-dev-id="${id}"]`);
+      dragCtx = { kind: 'move', id, startX: e.clientX, startY: e.clientY, ox: d.x, oy: d.y, win };
+    }
+    return;
+  }
+  const resizeTarget = e.target.closest('[data-resize]');
+  if (resizeTarget) {
+    const id = resizeTarget.dataset.resize;
+    const d = getDev(id);
+    const win = document.querySelector(`.ws-window[data-dev-id="${id}"]`);
+    win.classList.add('resizing');
+    resizeTarget.classList.add('dragging');
+    dragCtx = { kind: 'resize', id, startX: e.clientX, startW: d.inspectorWidth, win, handle: resizeTarget };
+    e.preventDefault();
+  }
+});
+
+document.addEventListener('mousemove', (e) => {
+  if (!dragCtx) return;
+  if (dragCtx.kind === 'launcher') {
+    const nx = Math.max(8, Math.min(window.innerWidth - 180, dragCtx.ox + e.clientX - dragCtx.startX));
+    const ny = Math.max(0, Math.min(window.innerHeight - 80, dragCtx.oy + e.clientY - dragCtx.startY));
+    state.launcherPos.x = nx; state.launcherPos.y = ny;
+    dragCtx.win.style.left = nx + 'px'; dragCtx.win.style.top = ny + 'px';
+  } else if (dragCtx.kind === 'move') {
+    const d = getDev(dragCtx.id);
+    d.x = Math.max(0, Math.min(window.innerWidth - 160, dragCtx.ox + e.clientX - dragCtx.startX));
+    d.y = Math.max(0, Math.min(window.innerHeight - 80, dragCtx.oy + e.clientY - dragCtx.startY));
+    dragCtx.win.style.left = d.x + 'px'; dragCtx.win.style.top = d.y + 'px';
+  } else if (dragCtx.kind === 'resize') {
+    const d = getDev(dragCtx.id);
+    const delta = e.clientX - dragCtx.startX;
+    const nextW = Math.max(430, Math.min(680, dragCtx.startW + delta));
+    d.inspectorWidth = nextW;
+    const phoneW = d.landscape ? 430 : 304;
+    dragCtx.win.querySelector('.inspector-pane').style.width = nextW + 'px';
+    dragCtx.win.style.width = (phoneW + nextW + 5) + 'px';
+  }
+});
+
+document.addEventListener('mouseup', () => {
+  if (!dragCtx) return;
+  if (dragCtx.kind === 'resize') {
+    dragCtx.win.classList.remove('resizing');
+    dragCtx.handle.classList.remove('dragging');
+  }
+  dragCtx = null;
+});
+
+// ===== Menu Bar Toggle & Outside Click =====
+$('menubar-trigger').addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.popoverOpen = !state.popoverOpen;
+  renderPopover();
+  updateMenubar();
+});
+document.addEventListener('click', (e) => {
+  if (state.popoverOpen && !e.target.closest('#menubar-popover') && !e.target.closest('#menubar-trigger')) {
+    state.popoverOpen = false;
+    renderPopover();
+    updateMenubar();
+  }
+});
+
+// ===== Keyboard Shortcuts =====
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if ($('modal-scrim').classList.contains('open')) { closeModal(); return; }
+    if (state.popoverOpen) { state.popoverOpen = false; renderPopover(); updateMenubar(); return; }
+    const fd = getDev(state.focusedId);
+    if (fd && fd.quickKOpen) { fd.quickKOpen = false; renderWorkspace(fd.id); return; }
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key === ']') {
+    const fd = getDev(state.focusedId);
+    if (fd && fd.open) { e.preventDefault(); toggleCollapse(fd.id); }
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    const fd = getDev(state.focusedId);
+    if (fd && fd.open) { e.preventDefault(); fd.quickKOpen = !fd.quickKOpen; renderWorkspace(fd.id); }
+  }
+});
+
+// ===== Live Clocks & Recording Ticker =====
+setInterval(() => {
+  const now = new Date();
+  $('menubar-clock').textContent = now.toTimeString().slice(0, 5);
+  let recChanged = false;
+  state.devices.forEach((d) => {
+    if (d.open && d.recording) {
+      d.recSeconds += 1;
+      recChanged = true;
+      renderWorkspace(d.id);
+    }
+  });
+  if (recChanged) updateMenubar();
+}, 1000);
+
+// ===== Boot =====
+renderAll();
+</script>
+</body>
+</html>
