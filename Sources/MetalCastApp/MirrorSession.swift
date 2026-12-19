@@ -127,6 +127,9 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var hasReceivedFirstFrame = false
     @Published private(set) var hasControlChannel = false
     @Published private(set) var isScreenOffState = false
+    @Published private(set) var isRecordingVideo = false
+    let videoRecorder = MP4Recorder()
+    private var latestFormatDesc: CMVideoFormatDescription?
     private let telemetryAccumulator = StreamTelemetryAccumulator()
     var frameProgress: FrameProgress {
         telemetryAccumulator.progress(presented: mirrorWindowController?.lastPresentation)
@@ -242,6 +245,44 @@ final class MirrorSession: ObservableObject, Identifiable {
     func toggleLocalAudioMute() {
         guard isAudioAvailable else { return }
         setAudioMuted(!isAudioMuted)
+    }
+
+    func toggleVideoRecording() {
+        if isRecordingVideo {
+            isRecordingVideo = false
+            videoRecorder.stop { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch result {
+                    case .success(let url):
+                        self.mirrorWindowController?.mtkView.showFeedback("录屏已保存：\(url.lastPathComponent)", symbolName: "record.circle")
+                    case .failure(let error):
+                        self.mirrorWindowController?.mtkView.showFeedback("录屏结束：\(error.localizedDescription)")
+                    }
+                    self.owner?.objectWillChange.send()
+                }
+            }
+            return
+        }
+        guard isStreaming, let formatDesc = latestFormatDesc else {
+            mirrorWindowController?.mtkView.showFeedback("视频流尚未就绪，暂无法录屏")
+            return
+        }
+        let dir = owner?.resolvedScreenshotDirectoryURL
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+        let safeModel = (device.model ?? "Android")
+            .replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let fileURL = dir.appendingPathComponent("MetalCast_\(safeModel)_\(formatter.string(from: Date())).mp4")
+        do {
+            try videoRecorder.start(outputURL: fileURL, formatDescription: formatDesc)
+            isRecordingVideo = true
+            mirrorWindowController?.mtkView.showFeedback("开始录屏（等待关键帧…）", symbolName: "record.circle.fill")
+            owner?.objectWillChange.send()
+        } catch {
+            mirrorWindowController?.mtkView.showFeedback("录屏启动失败：\(error.localizedDescription)")
+        }
     }
 
     func updateScreenOffState(_ isOff: Bool) {
@@ -397,7 +438,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
 
-            parser.onSampleBuffer = { [weak decoder] sample in
+            parser.onSampleBuffer = { [weak decoder, videoRecorder] sample in
+                videoRecorder.append(sampleBuffer: sample)
                 decoder?.decode(sampleBuffer: sample)
             }
 
@@ -444,12 +486,13 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
 
-            parser.onFormatDescription = { [weak winController, weak decoder] formatDesc in
+            parser.onFormatDescription = { [weak self, weak winController, weak decoder] formatDesc in
                 let dim = CMVideoFormatDescriptionGetDimensions(formatDesc)
                 print("📐 [Session] 提取到视频格式描述: \(dim.width)x\(dim.height)")
                 telemetryAccumulator.recordResolution(width: Int(dim.width), height: Int(dim.height))
                 decoder?.updateFormatDescription(formatDesc)
                 DispatchQueue.main.async {
+                    self?.latestFormatDesc = formatDesc
                     winController?.updateResolution(width: Int(dim.width), height: Int(dim.height))
                 }
             }
@@ -636,6 +679,10 @@ final class MirrorSession: ObservableObject, Identifiable {
         owner?.cancelRestart(self)
         guard phase != .stopping else { return }
         phase = .stopping
+        if isRecordingVideo {
+            isRecordingVideo = false
+            videoRecorder.stop { _ in }
+        }
         hasControlChannel = false
         let launch = launchTask
         launchTask = nil

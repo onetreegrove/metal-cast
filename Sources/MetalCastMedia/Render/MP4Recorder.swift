@@ -1,0 +1,149 @@
+import AVFoundation
+import CoreMedia
+import Foundation
+
+/// Zero-reencode MP4 passthrough recorder fed directly from the scrcpy H.264/H.265 `CMSampleBuffer` stream.
+public final class MP4Recorder: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.metalcast.mp4.recorder")
+    private let lock = NSLock()
+    private var writer: AVAssetWriter?
+    private var videoInput: AVAssetWriterInput?
+    private var outputURL: URL?
+    private var startPTS: CMTime?
+    private var frameCount: Int = 0
+    private var active = false
+
+    public var isRecording: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
+    }
+
+    public init() {}
+
+    public func start(outputURL: URL, formatDescription: CMVideoFormatDescription) throws {
+        var setupError: Error?
+        queue.sync {
+            if self.active { return }
+            do {
+                if FileManager.default.fileExists(atPath: outputURL.path) {
+                    try FileManager.default.removeItem(at: outputURL)
+                }
+                let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+                let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formatDescription)
+                input.expectsMediaDataInRealTime = true
+                guard writer.canAdd(input) else {
+                    throw NSError(domain: "MetalCast.MP4Recorder", code: -1,
+                                  userInfo: [NSLocalizedDescriptionKey: "无法添加视频录制轨道"])
+                }
+                writer.add(input)
+                guard writer.startWriting() else {
+                    throw writer.error ?? NSError(domain: "MetalCast.MP4Recorder", code: -2,
+                                                  userInfo: [NSLocalizedDescriptionKey: "无法启动 MP4 写入"])
+                }
+                self.writer = writer
+                self.videoInput = input
+                self.outputURL = outputURL
+                self.startPTS = nil
+                self.frameCount = 0
+                self.lock.lock()
+                self.active = true
+                self.lock.unlock()
+            } catch {
+                setupError = error
+            }
+        }
+        if let setupError { throw setupError }
+    }
+
+    public func append(sampleBuffer: CMSampleBuffer) {
+        guard isRecording else { return }
+        nonisolated(unsafe) let sample = sampleBuffer
+        queue.async { [weak self] in
+            guard let self, let writer = self.writer, let input = self.videoInput,
+                  writer.status == .writing else { return }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+            guard pts.isValid else { return }
+
+            if self.startPTS == nil {
+                guard Self.isSyncSample(sample) else { return }
+                self.startPTS = pts
+                writer.startSession(atSourceTime: .zero)
+            }
+            guard let origin = self.startPTS, input.isReadyForMoreMediaData else { return }
+            let rebasedPTS = CMTimeSubtract(pts, origin)
+            let duration = CMSampleBufferGetDuration(sample)
+            var timing = CMSampleTimingInfo(
+                duration: duration.isValid ? duration : CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: rebasedPTS.seconds >= 0 ? rebasedPTS : .zero,
+                decodeTimeStamp: .invalid
+            )
+            var copy: CMSampleBuffer?
+            let status = CMSampleBufferCreateCopyWithNewTiming(
+                allocator: kCFAllocatorDefault,
+                sampleBuffer: sample,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timing,
+                sampleBufferOut: &copy
+            )
+            guard status == noErr, let copy else { return }
+            if input.append(copy) {
+                self.frameCount += 1
+            }
+        }
+    }
+
+    public func stop(completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion(.failure(NSError(domain: "MetalCast.MP4Recorder", code: -3,
+                                            userInfo: [NSLocalizedDescriptionKey: "录制器已释放"])))
+                return
+            }
+            guard let writer = self.writer, let input = self.videoInput, let url = self.outputURL else {
+                self.lock.lock()
+                self.active = false
+                self.lock.unlock()
+                completion(.failure(NSError(domain: "MetalCast.MP4Recorder", code: -4,
+                                            userInfo: [NSLocalizedDescriptionKey: "当前未在录屏"])))
+                return
+            }
+            let wroteFrames = self.frameCount > 0
+            self.lock.lock()
+            self.active = false
+            self.lock.unlock()
+            self.writer = nil
+            self.videoInput = nil
+            self.outputURL = nil
+            self.startPTS = nil
+            self.frameCount = 0
+
+            guard wroteFrames else {
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: url)
+                completion(.failure(NSError(domain: "MetalCast.MP4Recorder", code: -5,
+                                            userInfo: [NSLocalizedDescriptionKey: "尚未捕获关键帧，录屏未保存（请稍等画面变化后重试）"])))
+                return
+            }
+            input.markAsFinished()
+            writer.finishWriting {
+                if writer.status == .completed {
+                    completion(.success(url))
+                } else {
+                    let err = writer.error ?? NSError(domain: "MetalCast.MP4Recorder", code: -6,
+                                                      userInfo: [NSLocalizedDescriptionKey: "保存 MP4 失败"])
+                    completion(.failure(err))
+                }
+            }
+        }
+    }
+
+    private static func isSyncSample(_ sample: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]],
+              let first = attachments.first else {
+            return true
+        }
+        let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        return !notSync
+    }
+}

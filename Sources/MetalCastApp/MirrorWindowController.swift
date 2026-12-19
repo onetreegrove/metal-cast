@@ -5,6 +5,10 @@ import MetalCastCore
 import MetalCastMedia
 import SwiftUI
 
+extension Notification.Name {
+    static let metalCastQuickSwitch = Notification.Name("MetalCast.QuickSwitch")
+}
+
 public final class MirrorWindowController: NSWindowController, NSWindowDelegate, DockToolbarDelegate, NSPopoverDelegate {
     private typealias PrefKey = MirrorLayoutKey
 
@@ -62,6 +66,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var activeConstraints: [NSLayoutConstraint] = []
     private var keyMonitor: Any?
     private var appResignObserver: Any?
+    private var quickSwitchObserver: Any?
     private var isTornDown = false
     private var isRotatingDevice = false
     private var lastRequestedRotation: Int?
@@ -420,10 +425,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 }
             }
 
-            // When focus is inside the detached popover, only allow Cmd+S to toggle it closed.
+            // When focus is inside the detached popover, only allow Cmd+S / Cmd+K to toggle it closed.
             if !mirrorIsKey {
-                if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "s" {
-                    self.toolbarDidToggleTaskSwitcher()
+                if flags == .command, let key = event.charactersIgnoringModifiers?.lowercased(), key == "s" || key == "k" {
+                    if key == "k" { self.toggleQuickSwitcher() } else { self.toolbarDidToggleTaskSwitcher() }
                     return nil
                 }
                 return event
@@ -458,6 +463,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 case "s":
                     self.toolbarDidToggleTaskSwitcher()
                     return nil
+                case "k":
+                    self.toggleQuickSwitcher()
+                    return nil
                 case "r":
                     guard !self.isReadOnly else { return event }
                     self.toolbarDidClickRotate()
@@ -487,6 +495,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 case "s":
                     self.toolbarDidClickScreenshot()
                     return nil
+                case "e":
+                    self.mirror?.toggleVideoRecording()
+                    return nil
                 case "n":
                     guard !self.isReadOnly else { return event }
                     self.mtkView.inputController.expandSettingsPanel()
@@ -512,6 +523,16 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 guard let self = self, self.mtkView.gameInputController.isGameModeActive else { return }
                 self.mtkView.gameInputController.deactivateGameMode()
                 self.toolbarView.setGameModeActive(false)
+            }
+        }
+        quickSwitchObserver = NotificationCenter.default.addObserver(
+            forName: .metalCastQuickSwitch,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor [weak self] in
+                guard let self, let id = note.object as? UUID, self.mirror?.id == id else { return }
+                self.toggleQuickSwitcher()
             }
         }
     }
@@ -901,6 +922,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             NotificationCenter.default.removeObserver(obs)
             appResignObserver = nil
         }
+        if let obs = quickSwitchObserver {
+            NotificationCenter.default.removeObserver(obs)
+            quickSwitchObserver = nil
+        }
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -1151,6 +1176,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             onNotifications: { [weak self] in self?.toolbarDidClickNotificationPanel() },
             onSystemRecents: { [weak self] in self?.toolbarDidClickRecents() },
             onPower: { [weak self] in self?.toolbarDidClickPower() },
+            onToggleRecording: { [weak self] in self?.mirror?.toggleVideoRecording() },
             onVolumeUp: { [weak self] in self?.toolbarDidClickVolumeUp() },
             onVolumeDown: { [weak self] in self?.toolbarDidClickVolumeDown() },
             onTogglePosition: { [weak self] in self?.toolbarDidTogglePosition() },
@@ -1170,6 +1196,30 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         controlCenterPopover = pop
         let edge: NSRectEdge = toolbarPosition == .bottom ? .maxY : .minX
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+    }
+
+    private func toggleQuickSwitcher() {
+        guard let taskModel else { return }
+        if let pop = taskPopover, pop.isShown {
+            pop.performClose(nil)
+            taskModel.setVisible(isTaskDrawerDocked)
+            toolbarView.setTaskSwitcherActive(isTaskDrawerDocked)
+            window?.makeFirstResponder(mtkView)
+            return
+        }
+        let pop = taskPopover ?? {
+            let p = NSPopover()
+            p.behavior = .semitransient
+            p.contentViewController = NSHostingController(rootView: TaskSwitcherView(model: taskModel, isPopover: true))
+            p.delegate = self
+            taskPopover = p
+            return p
+        }()
+        let anchorRect = NSRect(x: containerView.bounds.midX - 1, y: containerView.bounds.maxY - 46, width: 2, height: 2)
+        pop.show(relativeTo: anchorRect, of: containerView, preferredEdge: .minY)
+        toolbarView.setTaskSwitcherActive(true)
+        taskModel.setVisible(true)
+        taskModel.requestSearchFocus()
     }
 
     private func toggleTaskPopover() {

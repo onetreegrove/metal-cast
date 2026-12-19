@@ -12,6 +12,7 @@ struct ControlCenterPopoverView: View {
     let onNotifications: () -> Void
     let onSystemRecents: () -> Void
     let onPower: () -> Void
+    let onToggleRecording: () -> Void
     let onVolumeUp: () -> Void
     let onVolumeDown: () -> Void
     let onTogglePosition: () -> Void
@@ -85,6 +86,26 @@ struct ControlCenterPopoverView: View {
                     active: false,
                     enabled: !isReadOnly,
                     action: onPower
+                )
+                tile(
+                    title: mirror.isRecordingVideo ? "停止录屏" : "开始录屏",
+                    icon: mirror.isRecordingVideo ? "stop.circle.fill" : "record.circle",
+                    active: mirror.isRecordingVideo,
+                    enabled: mirror.isStreaming || mirror.isRecordingVideo,
+                    action: {
+                        onClose()
+                        onToggleRecording()
+                    }
+                )
+                tile(
+                    title: "快速启动 ⌘K",
+                    icon: "magnifyingglass",
+                    active: false,
+                    enabled: true,
+                    action: {
+                        onClose()
+                        NotificationCenter.default.post(name: .metalCastQuickSwitch, object: mirror.id)
+                    }
                 )
             }
 
