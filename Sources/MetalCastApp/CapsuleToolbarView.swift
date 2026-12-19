@@ -8,6 +8,7 @@ public enum DockToolbarPosition: Sendable {
 public protocol DockToolbarDelegate: AnyObject {
     func toolbarDidClickBack()
     func toolbarDidClickHome()
+    func toolbarDidToggleTaskSwitcher()
     func toolbarDidClickRecents()
     func toolbarDidToggleGameKeyMap()
     func toolbarDidToggleAutoClicker()
@@ -32,11 +33,26 @@ public final class DockToolbarView: NSVisualEffectView {
     private var isAudioEnabled = true
     private var isGameModeActive = false
     private var isReadOnly = false
+    private var isTaskSwitcherActive = false
+    private var runningTaskCount = 0
     var onTogglePin: (() -> Void)?
     var onOpenFiles: (() -> Void)?
     private var pinned = false
     private weak var pinButton: ToolBarButton?
+    private weak var tasksButton: ToolBarButton?
+    private weak var moreButton: ToolBarButton?
     private var separatorViews: [NSBox] = []
+
+    func setTaskSwitcherActive(_ active: Bool) {
+        isTaskSwitcherActive = active
+        tasksButton?.activeTone = active ? .accent : .none
+        tasksButton?.toolTip = active ? "收起多任务抽屉 (⌘S)" : "打开多任务抽屉 (⌘S)"
+    }
+
+    func setRunningTaskCount(_ count: Int) {
+        runningTaskCount = max(0, count)
+        tasksButton?.badgeCount = runningTaskCount
+    }
 
     func setPinned(_ value: Bool) {
         pinned = value
@@ -259,20 +275,39 @@ public final class DockToolbarView: NSVisualEffectView {
     private func buildButtons() {
         controlButtons.removeAll()
 
-        // Navigation buttons
-        let backBtn = createButton(systemName: "chevron.backward", fallbackText: "‹", tooltip: "返回 (Back · Cmd+B / Esc)") { [weak self] in
+        // 1. High-frequency navigation group
+        let backBtn = createButton(systemName: "chevron.backward", fallbackText: "‹", tooltip: "返回 (Back · ⌘B / Esc)") { [weak self] in
             self?.delegate?.toolbarDidClickBack()
         }
-        let homeBtn = createButton(systemName: "circle", fallbackText: "○", tooltip: "主屏幕 (Home · Cmd+H)") { [weak self] in
+        let homeBtn = createButton(systemName: "circle", fallbackText: "○", tooltip: "主屏幕 (Home · ⌘H)") { [weak self] in
             self?.delegate?.toolbarDidClickHome()
         }
-        let recentsBtn = createButton(systemName: "square", fallbackText: "□", tooltip: "多任务后台 (Recents · Cmd+S)") { [weak self] in
-            self?.delegate?.toolbarDidClickRecents()
+        let tasksBtn = createButton(
+            systemName: "rectangle.stack",
+            fallbackText: "□",
+            tooltip: isTaskSwitcherActive ? "收起多任务抽屉 (⌘S)" : "打开多任务抽屉 (⌘S)"
+        ) { [weak self] in
+            self?.delegate?.toolbarDidToggleTaskSwitcher()
         }
+        tasksBtn.activeTone = isTaskSwitcherActive ? .accent : .none
+        tasksBtn.badgeCount = runningTaskCount
+        tasksButton = tasksBtn
 
         let sep1 = createSeparator()
 
-        // Device Controls
+        // 2. High-frequency tool group
+        let gameBtn = createButton(systemName: "gamecontroller.fill", fallbackText: "⌖", tooltip: "手游键鼠映射模式 (按 ~ 锁定/释放视角)") { [weak self] in
+            self?.delegate?.toolbarDidToggleGameKeyMap()
+        }
+        gameBtn.activeTone = isGameModeActive ? .green : .none
+        self.gameButton = gameBtn
+
+        let autoBtn = createButton(systemName: "hand.tap.fill", fallbackText: "◎", tooltip: "连点器与宏录制 (⌘⇧A 运行/停止 · ⌘⇧R 录制)") { [weak self] in
+            self?.delegate?.toolbarDidToggleAutoClicker()
+        }
+        autoBtn.activeTone = autoClickTone
+        self.autoClickButton = autoBtn
+
         let screenBtn = createButton(
             systemName: isScreenOff ? "sun.max.fill" : "moon.fill",
             fallbackText: "◐",
@@ -283,67 +318,8 @@ public final class DockToolbarView: NSVisualEffectView {
         screenBtn.activeTone = isScreenOff ? .accent : .none
         self.moonButton = screenBtn
 
-        let gameBtn = createButton(systemName: "gamecontroller.fill", fallbackText: "⌖", tooltip: "手游键鼠映射模式 (按 ~ 锁定/释放视角)") { [weak self] in
-            self?.delegate?.toolbarDidToggleGameKeyMap()
-        }
-        gameBtn.activeTone = isGameModeActive ? .green : .none
-        self.gameButton = gameBtn
-
-        let autoBtn = createButton(systemName: "hand.tap.fill", fallbackText: "◎", tooltip: "连点器与宏录制 (⌘⇧A 运行/停止 · ⌘⇧R 录制)") { [weak self] in
-            self?.delegate?.toolbarDidToggleAutoClicker()
-        }
-        autoBtn.activeTone = autoClickTone; autoClickButton = autoBtn
-
-        let rotateBtn = createButton(systemName: "rotate.right", fallbackText: "↻", tooltip: "切换手机横竖屏 (自动锁定方向 · Cmd+R)") { [weak self] in
-            self?.delegate?.toolbarDidClickRotate()
-        }
-
-        let notifBtn = createButton(systemName: "bell.badge", fallbackText: "☰", tooltip: "展开手机通知栏 (Cmd+N)") { [weak self] in
-            self?.delegate?.toolbarDidClickNotificationPanel()
-        }
-
-        let snapBtn = createButton(systemName: "camera.fill", fallbackText: "⊞", tooltip: "截图并写入剪贴板 (Cmd+Shift+S)") { [weak self] in
+        let snapBtn = createButton(systemName: "camera.fill", fallbackText: "⊞", tooltip: "截图并写入剪贴板 (⌘⇧S)") { [weak self] in
             self?.delegate?.toolbarDidClickScreenshot()
-        }
-
-        let volUpBtn = createButton(systemName: "speaker.plus.fill", fallbackText: "+", tooltip: "音量 +") { [weak self] in
-            self?.delegate?.toolbarDidClickVolumeUp()
-        }
-
-        let volDownBtn = createButton(systemName: "speaker.minus.fill", fallbackText: "-", tooltip: "音量 -") { [weak self] in
-            self?.delegate?.toolbarDidClickVolumeDown()
-        }
-
-        let muteBtn = createButton(
-            systemName: isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-            fallbackText: "×",
-            tooltip: isAudioMuted ? "取消静音 (Mac 音频播放)" : "静音 (关闭 Mac 音频播放)"
-        ) { [weak self] in
-            guard let self = self else { return }
-            self.setAudioMuted(!self.isAudioMuted)
-            self.delegate?.toolbarDidToggleAudioMute(self.isAudioMuted)
-        }
-        muteBtn.activeTone = isAudioMuted ? .danger : .none
-        muteBtn.isEnabled = isAudioEnabled
-        muteBtn.alphaValue = isAudioEnabled ? 1.0 : 0.45
-        if !isAudioEnabled {
-            muteBtn.toolTip = "当前投屏会话未开启音频转发"
-        }
-        self.audioMuteButton = muteBtn
-
-        let powerBtn = createButton(systemName: "power", fallbackText: "⏻", tooltip: "电源 / 锁屏键") { [weak self] in
-            self?.delegate?.toolbarDidClickPower()
-        }
-
-        let sep2 = createSeparator()
-
-        // Window & Layout Controls
-        let posBtn = createButton(systemName: "dock.rectangle", fallbackText: "⇄", tooltip: position == .right ? "切换到窗口底部停靠" : "切换到窗口右侧停靠") { [weak self] in
-            self?.delegate?.toolbarDidTogglePosition()
-        }
-
-        let hideBtn = createButton(systemName: position == .right ? "chevron.right" : "chevron.down", fallbackText: "›", tooltip: "收起工具栏 (Cmd+T 随时唤出)") { [weak self] in
-            self?.delegate?.toolbarDidClickHide()
         }
 
         let pinBtn = createButton(systemName: "pin.fill", fallbackText: "钉", tooltip: "窗口置顶") { [weak self] in
@@ -356,21 +332,87 @@ public final class DockToolbarView: NSVisualEffectView {
             self?.onOpenFiles?()
         }
 
-        controlButtons = [
-            backBtn, homeBtn, recentsBtn,
-            gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, volUpBtn, volDownBtn, powerBtn
-        ]
+        // 3. Overflow menu for low-frequency controls
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.defaultLow, for: position == .right ? .vertical : .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: position == .right ? .vertical : .horizontal)
+
+        let sep2 = createSeparator()
+
+        let moreBtn = createButton(systemName: "ellipsis", fallbackText: "···", tooltip: "更多控制（旋转 / 通知 / 音量 / 电源 / 布局）") { [weak self] in
+            self?.showMoreMenu()
+        }
+        moreButton = moreBtn
+
+        // Keep references cleared for overflow-only buttons so state updates remain safe.
+        audioMuteButton = nil
+
+        controlButtons = [backBtn, homeBtn, gameBtn, autoBtn, screenBtn]
         applyReadOnlyState()
 
         let items: [NSView] = [
-            backBtn, homeBtn, recentsBtn,
+            backBtn, homeBtn, tasksBtn,
             sep1,
-            gameBtn, autoBtn, screenBtn, rotateBtn, notifBtn, snapBtn, pinBtn, filesBtn, volUpBtn, volDownBtn, muteBtn, powerBtn,
+            gameBtn, autoBtn, screenBtn, snapBtn, pinBtn, filesBtn,
+            spacer,
             sep2,
-            posBtn, hideBtn
+            moreBtn
         ]
 
         items.forEach { stackView.addArrangedSubview($0) }
+    }
+
+    private func showMoreMenu() {
+        guard let anchor = moreButton else { return }
+        let menu = NSMenu(title: "更多控制")
+        menu.autoenablesItems = false
+
+        func add(_ title: String, key: String = "", enabled: Bool = true, state: NSControl.StateValue = .off, action: @escaping () -> Void) {
+            let item = MenuActionItem(title: title, keyEquivalent: key, actionHandler: action)
+            item.isEnabled = enabled
+            item.state = state
+            if !key.isEmpty { item.keyEquivalentModifierMask = .command }
+            menu.addItem(item)
+        }
+
+        add("切换横竖屏", key: "r", enabled: !isReadOnly) { [weak self] in
+            self?.delegate?.toolbarDidClickRotate()
+        }
+        add("展开通知栏", key: "n", enabled: !isReadOnly) { [weak self] in
+            self?.delegate?.toolbarDidClickNotificationPanel()
+        }
+        add("系统原生多任务", enabled: !isReadOnly) { [weak self] in
+            self?.delegate?.toolbarDidClickRecents()
+        }
+        menu.addItem(.separator())
+        add("音量 +", enabled: !isReadOnly) { [weak self] in
+            self?.delegate?.toolbarDidClickVolumeUp()
+        }
+        add("音量 −", enabled: !isReadOnly) { [weak self] in
+            self?.delegate?.toolbarDidClickVolumeDown()
+        }
+        add(isAudioMuted ? "取消静音（Mac 音频）" : "静音（Mac 音频）", enabled: isAudioEnabled, state: isAudioMuted ? .on : .off) { [weak self] in
+            guard let self else { return }
+            self.setAudioMuted(!self.isAudioMuted)
+            self.delegate?.toolbarDidToggleAudioMute(self.isAudioMuted)
+        }
+        menu.addItem(.separator())
+        add("电源 / 锁屏键", enabled: !isReadOnly) { [weak self] in
+            self?.delegate?.toolbarDidClickPower()
+        }
+        menu.addItem(.separator())
+        add(position == .right ? "切换到底部停靠" : "切换到右侧停靠") { [weak self] in
+            self?.delegate?.toolbarDidTogglePosition()
+        }
+        add("收起工具栏", key: "t") { [weak self] in
+            self?.delegate?.toolbarDidClickHide()
+        }
+
+        let point = position == .right
+            ? NSPoint(x: 0, y: anchor.bounds.maxY)
+            : NSPoint(x: anchor.bounds.minX, y: anchor.bounds.minY)
+        menu.popUp(positioning: nil, at: point, in: anchor)
     }
 
     private func createSeparator() -> NSView {
@@ -438,6 +480,42 @@ private final class ToolBarButton: NSButton {
     private let actionClosure: () -> Void
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
+
+    var badgeCount: Int = 0 {
+        didSet {
+            updateBadge()
+        }
+    }
+
+    private lazy var badgeLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "")
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+        label.textColor = .white
+        label.alignment = .center
+        label.wantsLayer = true
+        label.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        label.layer?.cornerRadius = 6
+        label.layer?.masksToBounds = true
+        label.isHidden = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
+            label.heightAnchor.constraint(equalToConstant: 12),
+            label.widthAnchor.constraint(greaterThanOrEqualToConstant: 12)
+        ])
+        return label
+    }()
+
+    private func updateBadge() {
+        if badgeCount > 0 {
+            badgeLabel.stringValue = badgeCount > 99 ? "99+" : " \(badgeCount) "
+            badgeLabel.isHidden = false
+        } else {
+            badgeLabel.isHidden = true
+        }
+    }
 
     var activeTone: DockActiveTone = .none {
         didSet {
@@ -531,5 +609,23 @@ private final class ToolBarButton: NSButton {
 
     @objc private func handleClick() {
         actionClosure()
+    }
+}
+
+private final class MenuActionItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, keyEquivalent: String = "", actionHandler: @escaping () -> Void) {
+        self.handler = actionHandler
+        super.init(title: title, action: #selector(invoke), keyEquivalent: keyEquivalent)
+        self.target = self
+    }
+
+    required init(coder: NSCoder) {
+        fatalError()
+    }
+
+    @objc private func invoke() {
+        handler()
     }
 }

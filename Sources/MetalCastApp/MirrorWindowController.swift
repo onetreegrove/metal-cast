@@ -1,9 +1,11 @@
 import AppKit
+import Combine
 import MetalKit
 import MetalCastCore
 import MetalCastMedia
+import SwiftUI
 
-public final class MirrorWindowController: NSWindowController, NSWindowDelegate, DockToolbarDelegate {
+public final class MirrorWindowController: NSWindowController, NSWindowDelegate, DockToolbarDelegate, NSPopoverDelegate {
     private typealias PrefKey = MirrorLayoutKey
 
     private weak var mirror: MirrorSession?
@@ -40,6 +42,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
     private var toolbarView: DockToolbarView!
+    private var taskDrawerView: NSView?
+    private var taskDrawerHosting: NSHostingController<TaskSwitcherView>?
+    private var taskPopover: NSPopover?
+    private var taskModel: TaskSwitcherModel?
+    private var taskCountCancellable: AnyCancellable?
     private var autoClick: AutoClickModel?
     private var autoPanel: AutoClickPanelController?
     private var autoOverlay: AutoClickOverlay?
@@ -49,6 +56,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var initialContentWidth: CGFloat?
     private var toolbarPosition: DockToolbarPosition = .right
     private var isToolbarHidden = false
+    private var isTaskDrawerOpen = false
     public private(set) var isAlwaysOnTop = false
     private var activeConstraints: [NSLayoutConstraint] = []
     private var keyMonitor: Any?
@@ -61,9 +69,24 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var liveResizeUsesWidth: Bool?
 
     private let rightToolbarWidth: CGFloat = 44
+    private let taskDrawerWidth: CGFloat = 258
     private let bottomToolbarHeight: CGFloat = 40
     private let windowCornerRadius: CGFloat = 10
     private static let sharedCIContext = CIContext()
+
+    private var isTaskDrawerDocked: Bool {
+        isTaskDrawerOpen && !isToolbarHidden && toolbarPosition == .right
+    }
+
+    private var rightChromeWidth: CGFloat {
+        guard !isToolbarHidden, toolbarPosition == .right else { return 0 }
+        return rightToolbarWidth + (isTaskDrawerOpen ? taskDrawerWidth : 0)
+    }
+
+    private var bottomChromeHeight: CGFloat {
+        guard !isToolbarHidden, toolbarPosition == .bottom else { return 0 }
+        return bottomToolbarHeight
+    }
 
     public var onClose: (() -> Void)?
 
@@ -90,10 +113,14 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         let bottom = layout.dock == .remembered ? stored(PrefKey.toolbarPosition) as? String == "bottom" : layout.dock == .bottom
         let initialToolbarPosition: DockToolbarPosition = bottom ? .bottom : .right
         let initialToolbarHidden = layout.toolbar == .remembered ? (stored(PrefKey.toolbarHidden) as? Bool ?? false) : layout.toolbar == .hidden
+        let initialDrawerOpen = (stored(PrefKey.taskDrawerOpen) as? Bool ?? false) && initialToolbarPosition == .right && !initialToolbarHidden
         self.toolbarPosition = initialToolbarPosition
         self.isToolbarHidden = initialToolbarHidden
+        self.isTaskDrawerOpen = initialDrawerOpen
 
-        let extraW: CGFloat = (initialToolbarPosition == .right && !initialToolbarHidden) ? rightToolbarWidth : 0
+        let extraW: CGFloat = (initialToolbarPosition == .right && !initialToolbarHidden)
+            ? (rightToolbarWidth + (initialDrawerOpen ? taskDrawerWidth : 0))
+            : 0
         let extraH: CGFloat = (initialToolbarPosition == .bottom && !initialToolbarHidden) ? bottomToolbarHeight : 0
         let rawVideoHeight: CGFloat
         switch layout.size {
@@ -233,8 +260,15 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.delegate = self
         toolbarView.setAudioEnabled(self.isAudioEnabled)
         toolbarView.setReadOnlyMode(self.isReadOnly)
+        toolbarView.setTaskSwitcherActive(self.isTaskDrawerDocked)
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         containerView.addSubview(toolbarView)
+
+        let drawerHost = NSView()
+        drawerHost.translatesAutoresizingMaskIntoConstraints = false
+        drawerHost.isHidden = !isTaskDrawerDocked
+        containerView.addSubview(drawerHost)
+        taskDrawerView = drawerHost
 
         windowControls = MirrorWindowControls(window: window, title: deviceName, deviceKey: serial) { [weak self] in
             guard let self else { return false }
@@ -267,6 +301,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         activeConstraints.removeAll()
 
         toolbarView.isHidden = isToolbarHidden
+        taskDrawerView?.isHidden = !isTaskDrawerDocked
 
         if isToolbarHidden {
             // MTKView fills the entire window
@@ -279,17 +314,36 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         } else {
             switch toolbarPosition {
             case .right:
-                activeConstraints = [
-                    mtkView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-                    mtkView.topAnchor.constraint(equalTo: containerView.topAnchor),
-                    mtkView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-                    mtkView.trailingAnchor.constraint(equalTo: toolbarView.leadingAnchor),
+                if isTaskDrawerOpen, let drawer = taskDrawerView {
+                    activeConstraints = [
+                        mtkView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+                        mtkView.topAnchor.constraint(equalTo: containerView.topAnchor),
+                        mtkView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+                        mtkView.trailingAnchor.constraint(equalTo: toolbarView.leadingAnchor),
 
-                    toolbarView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-                    toolbarView.topAnchor.constraint(equalTo: containerView.topAnchor),
-                    toolbarView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-                    toolbarView.widthAnchor.constraint(equalToConstant: rightToolbarWidth)
-                ]
+                        toolbarView.topAnchor.constraint(equalTo: containerView.topAnchor),
+                        toolbarView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+                        toolbarView.widthAnchor.constraint(equalToConstant: rightToolbarWidth),
+                        toolbarView.trailingAnchor.constraint(equalTo: drawer.leadingAnchor),
+
+                        drawer.topAnchor.constraint(equalTo: containerView.topAnchor),
+                        drawer.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+                        drawer.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+                        drawer.widthAnchor.constraint(equalToConstant: taskDrawerWidth)
+                    ]
+                } else {
+                    activeConstraints = [
+                        mtkView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+                        mtkView.topAnchor.constraint(equalTo: containerView.topAnchor),
+                        mtkView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+                        mtkView.trailingAnchor.constraint(equalTo: toolbarView.leadingAnchor),
+
+                        toolbarView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+                        toolbarView.topAnchor.constraint(equalTo: containerView.topAnchor),
+                        toolbarView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+                        toolbarView.widthAnchor.constraint(equalToConstant: rightToolbarWidth)
+                    ]
+                }
 
             case .bottom:
                 activeConstraints = [
@@ -311,12 +365,53 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     private func setupKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self, let window = self.window, window.isKeyWindow else {
+            guard let self = self, let window = self.window else {
+                return event
+            }
+            let popWindow = self.taskPopover?.isShown == true ? self.taskPopover?.contentViewController?.view.window : nil
+            let mirrorIsKey = window.isKeyWindow
+            let popIsKey = popWindow?.isKeyWindow == true
+            guard mirrorIsKey || popIsKey else {
                 return event
             }
 
             // Arrow events can include .numericPad and .function even on a laptop keyboard.
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+            let taskPanelOpen = self.isTaskDrawerDocked || self.taskPopover?.isShown == true
+            if taskPanelOpen, let taskModel = self.taskModel {
+                let activeWindow = popIsKey ? popWindow : window
+                // Let active IME composition (e.g. Pinyin candidates) handle arrows/Return/Esc first.
+                if let textView = activeWindow?.firstResponder as? NSTextView, textView.hasMarkedText() {
+                    return event
+                }
+                let responderInTaskPanel: Bool = {
+                    if popIsKey { return true }
+                    guard let responder = window.firstResponder as? NSView,
+                          let drawer = self.taskDrawerView else { return false }
+                    return responder.isDescendant(of: drawer)
+                }()
+
+                if event.keyCode == 53, flags.isEmpty { // Esc closes task panel first
+                    self.closeTaskSwitcher()
+                    return nil
+                }
+                if responderInTaskPanel {
+                    if flags.isEmpty && event.keyCode == 126 { taskModel.moveSelection(by: -1); return nil }
+                    if flags.isEmpty && event.keyCode == 125 { taskModel.moveSelection(by: 1); return nil }
+                    if flags.isEmpty && (event.keyCode == 36 || event.keyCode == 76) { taskModel.activateSelected(); return nil }
+                    if flags == .command && event.keyCode == 51 { taskModel.stopSelected(); return nil }
+                }
+            }
+
+            // When focus is inside the detached popover, only allow Cmd+S to toggle it closed.
+            if !mirrorIsKey {
+                if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "s" {
+                    self.toolbarDidToggleTaskSwitcher()
+                    return nil
+                }
+                return event
+            }
 
             // Cmd + shortcuts
             if flags == .command {
@@ -345,8 +440,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                     self.toolbarDidClickHome()
                     return nil
                 case "s":
-                    guard !self.isReadOnly else { return event }
-                    self.toolbarDidClickRecents()
+                    self.toolbarDidToggleTaskSwitcher()
                     return nil
                 case "r":
                     guard !self.isReadOnly else { return event }
@@ -409,17 +503,27 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func toggleToolbarVisibility() {
         guard let window = self.window else { return }
 
+        let oldRight = rightChromeWidth
+        let oldBottom = bottomChromeHeight
         isToolbarHidden.toggle()
+        if isToolbarHidden {
+            taskPopover?.performClose(nil)
+            taskModel?.setVisible(false)
+            toolbarView.setTaskSwitcherActive(false)
+        } else if isTaskDrawerDocked {
+            taskModel?.setVisible(true)
+            toolbarView.setTaskSwitcherActive(true)
+        }
         applyLayoutConstraints()
 
         if !window.styleMask.contains(.fullScreen) {
             var frame = window.frame
             if toolbarPosition == .right {
-                let delta = isToolbarHidden ? -rightToolbarWidth : rightToolbarWidth
+                let delta = rightChromeWidth - oldRight
                 frame.size.width += delta
                 frame.origin.x -= delta / 2
             } else {
-                let delta = isToolbarHidden ? -bottomToolbarHeight : bottomToolbarHeight
+                let delta = bottomChromeHeight - oldBottom
                 frame.size.height += delta
                 frame.origin.y -= delta / 2
             }
@@ -440,6 +544,56 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         mtkView.mirror = session
         toolbarView.setAudioMuted(session.initiallyMuted)
         windowControls.toolTip = "\(deviceName) · \(serial)"
+
+        let model = TaskSwitcherModel(
+            device: session.device,
+            isReadOnly: isReadOnly,
+            session: session.owner ?? SessionManager.shared
+        )
+        model.captureCurrentFrame = { [weak self] in self?.renderer?.latestFrame() }
+        model.onFeedback = { [weak self] message, symbol in
+            self?.mtkView.showFeedback(message, symbolName: symbol)
+        }
+        model.onRequestClosePanel = { [weak self] in self?.closeTaskSwitcher() }
+        model.onSendSystemRecents = { [weak self] in self?.toolbarDidClickRecents() }
+        taskModel = model
+
+        if let drawerHost = taskDrawerView {
+            let hosting = NSHostingController(rootView: TaskSwitcherView(model: model))
+            hosting.view.translatesAutoresizingMaskIntoConstraints = false
+            drawerHost.subviews.forEach { $0.removeFromSuperview() }
+            drawerHost.addSubview(hosting.view)
+            let border = NSBox()
+            border.boxType = .custom
+            border.fillColor = MCTheme.nsDockBorder
+            border.borderWidth = 0
+            border.translatesAutoresizingMaskIntoConstraints = false
+            drawerHost.addSubview(border)
+            NSLayoutConstraint.activate([
+                border.leadingAnchor.constraint(equalTo: drawerHost.leadingAnchor),
+                border.topAnchor.constraint(equalTo: drawerHost.topAnchor),
+                border.bottomAnchor.constraint(equalTo: drawerHost.bottomAnchor),
+                border.widthAnchor.constraint(equalToConstant: 1),
+
+                hosting.view.leadingAnchor.constraint(equalTo: border.trailingAnchor),
+                hosting.view.trailingAnchor.constraint(equalTo: drawerHost.trailingAnchor),
+                hosting.view.topAnchor.constraint(equalTo: drawerHost.topAnchor),
+                hosting.view.bottomAnchor.constraint(equalTo: drawerHost.bottomAnchor)
+            ])
+            taskDrawerHosting = hosting
+        }
+
+        taskCountCancellable = model.$tasks
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak model] _ in
+                guard let self, let model else { return }
+                self.toolbarView.setRunningTaskCount(model.runningCount)
+            }
+
+        if isTaskDrawerDocked {
+            toolbarView.setTaskSwitcherActive(true)
+            model.setVisible(true)
+        }
     }
 
     func avoidOverlap(with frames: [CGRect]) {
@@ -531,8 +685,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             self.mtkView.inputController.deviceSize = CGSize(width: width, height: height)
 
             guard let window = self.window, !window.styleMask.contains(.fullScreen) else { return }
-            let extraW = (self.toolbarPosition == .right && !self.isToolbarHidden) ? self.rightToolbarWidth : 0
-            let extraH = (self.toolbarPosition == .bottom && !self.isToolbarHidden) ? self.bottomToolbarHeight : 0
+            let extraW = self.rightChromeWidth
+            let extraH = self.bottomChromeHeight
             let curWidth = self.currentVideoWidth(windowWidth: window.frame.width)
             let curHeight = self.currentVideoHeight(windowHeight: window.frame.height)
             let longEdge = max(240, max(curWidth, curHeight))
@@ -595,17 +749,11 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private func currentVideoWidth(windowWidth: CGFloat) -> CGFloat {
-        if toolbarPosition == .right && !isToolbarHidden {
-            return max(100, windowWidth - rightToolbarWidth)
-        }
-        return windowWidth
+        max(100, windowWidth - rightChromeWidth)
     }
 
     private func currentVideoHeight(windowHeight: CGFloat) -> CGFloat {
-        if toolbarPosition == .bottom && !isToolbarHidden {
-            return max(100, windowHeight - bottomToolbarHeight)
-        }
-        return windowHeight
+        max(100, windowHeight - bottomChromeHeight)
     }
 
     // MARK: - Window Delegate (Aspect Ratio Maintenance & Tiling Clamping)
@@ -613,8 +761,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private func constrainedWindowSize(for proposedSize: NSSize, in window: NSWindow, isLiveResize: Bool) -> NSSize {
         guard initialWidth > 0, initialHeight > 0 else { return proposedSize }
 
-        let extraW: CGFloat = (toolbarPosition == .right && !isToolbarHidden) ? rightToolbarWidth : 0
-        let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
+        let extraW: CGFloat = rightChromeWidth
+        let extraH: CGFloat = bottomChromeHeight
         let aspect = initialWidth / initialHeight
         let minVideoEdge: CGFloat = 120
 
@@ -685,6 +833,12 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        taskCountCancellable?.cancel()
+        taskCountCancellable = nil
+        taskPopover?.close()
+        taskPopover = nil
+        taskModel?.teardown()
+        taskModel = nil
         endAutoClickSession(); autoPanel?.close(); autoPanel = nil
         onClose = nil
         mtkView?.isReadOnly = true
@@ -779,8 +933,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         }
 
         let frame = window.frame
-        let extraW: CGFloat = (toolbarPosition == .right && !isToolbarHidden) ? rightToolbarWidth : 0
-        let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
+        let extraW: CGFloat = rightChromeWidth
+        let extraH: CGFloat = bottomChromeHeight
         let videoW = max(1, frame.width - extraW)
         let videoH = max(1, frame.height - extraH)
         let currentAspect = videoW / videoH
@@ -825,8 +979,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         let defaults = UserDefaults.standard
         defaults.set(toolbarPosition == .bottom ? "bottom" : "right", forKey: PrefKey.toolbarPosition + "." + serial)
         defaults.set(isToolbarHidden, forKey: PrefKey.toolbarHidden + "." + serial)
+        defaults.set(isTaskDrawerOpen, forKey: PrefKey.taskDrawerOpen + "." + serial)
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
-        let extraH: CGFloat = (toolbarPosition == .bottom && !isToolbarHidden) ? bottomToolbarHeight : 0
+        let extraH: CGFloat = bottomChromeHeight
         let maxVideoH: CGFloat = ((window.screen ?? NSScreen.main)?.visibleFrame.height).map { max(240, floor($0) - extraH) } ?? .greatestFiniteMagnitude
         let videoHeight = min(max(240, currentVideoHeight(windowHeight: window.frame.height)), maxVideoH)
         defaults.set(Double(window.frame.origin.x), forKey: PrefKey.originX + "." + serial)
@@ -849,7 +1004,86 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func toolbarDidClickHome() {
         guard !isReadOnly else { return }
+        taskModel?.captureForegroundThumbnailIfPossible()
         mtkView.inputController.sendHome()
+    }
+
+    public func toolbarDidToggleTaskSwitcher() {
+        guard let window, let taskModel else { return }
+        if toolbarPosition == .bottom || isToolbarHidden {
+            toggleTaskPopover()
+            return
+        }
+        if isTaskDrawerOpen {
+            closeTaskSwitcher()
+            return
+        }
+        // Fallback to popover when expanding the drawer would exceed screen width.
+        if !window.styleMask.contains(.fullScreen),
+           let visible = (window.screen ?? NSScreen.main)?.visibleFrame,
+           window.frame.width + taskDrawerWidth > visible.width + 2 {
+            toggleTaskPopover()
+            return
+        }
+        taskPopover?.performClose(nil)
+        isTaskDrawerOpen = true
+        toolbarView.setTaskSwitcherActive(true)
+        applyLayoutConstraints()
+        taskModel.setVisible(true)
+
+        if !window.styleMask.contains(.fullScreen) {
+            var frame = window.frame
+            frame.size.width += taskDrawerWidth
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame,
+               frame.maxX > visible.maxX {
+                frame.origin.x = max(visible.minX, visible.maxX - frame.width)
+            }
+            applyWindowFrame(frame, animate: true)
+        }
+        saveWindowGeometry()
+    }
+
+    private func closeTaskSwitcher() {
+        if taskPopover?.isShown == true {
+            taskPopover?.performClose(nil)
+            taskModel?.setVisible(isTaskDrawerDocked)
+            toolbarView.setTaskSwitcherActive(isTaskDrawerDocked)
+            return
+        }
+        guard isTaskDrawerOpen else { return }
+        isTaskDrawerOpen = false
+        toolbarView.setTaskSwitcherActive(false)
+        taskModel?.setVisible(false)
+        applyLayoutConstraints()
+        if let window, !window.styleMask.contains(.fullScreen) {
+            var frame = window.frame
+            frame.size.width = max(160, frame.size.width - taskDrawerWidth)
+            applyWindowFrame(frame, animate: true)
+        }
+        saveWindowGeometry()
+    }
+
+    private func toggleTaskPopover() {
+        guard let taskModel else { return }
+        if let pop = taskPopover, pop.isShown {
+            pop.performClose(nil)
+            taskModel.setVisible(isTaskDrawerDocked)
+            toolbarView.setTaskSwitcherActive(isTaskDrawerDocked)
+            return
+        }
+        let pop = taskPopover ?? {
+            let p = NSPopover()
+            p.behavior = .semitransient
+            p.contentViewController = NSHostingController(rootView: TaskSwitcherView(model: taskModel, isPopover: true))
+            p.delegate = self
+            taskPopover = p
+            return p
+        }()
+        let anchor: NSView = isToolbarHidden ? containerView : toolbarView
+        let edge: NSRectEdge = toolbarPosition == .bottom ? .maxY : .minX
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+        toolbarView.setTaskSwitcherActive(true)
+        taskModel.setVisible(true)
     }
 
     public func toolbarDidClickRecents() {
@@ -982,25 +1216,25 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func toolbarDidTogglePosition() {
         guard let window = self.window else { return }
 
+        let oldRight = rightChromeWidth
+        let oldBottom = bottomChromeHeight
+        taskPopover?.performClose(nil)
+
         let newPosition: DockToolbarPosition = (toolbarPosition == .right) ? .bottom : .right
         self.toolbarPosition = newPosition
+        if newPosition == .bottom && isTaskDrawerOpen {
+            isTaskDrawerOpen = false
+            taskModel?.setVisible(false)
+            toolbarView.setTaskSwitcherActive(false)
+        }
         // Update outer dock constraints before rebuilding toolbar internals so opposing axis limits never collide.
         applyLayoutConstraints()
         toolbarView.setPosition(newPosition)
 
         if !window.styleMask.contains(.fullScreen) {
-            // Adjust window dimensions smoothly
             var frame = window.frame
-            if newPosition == .bottom {
-                // Switched from right to bottom: remove right width, add bottom height
-                frame.size.width -= rightToolbarWidth
-                frame.size.height += bottomToolbarHeight
-            } else {
-                // Switched from bottom to right: remove bottom height, add right width
-                frame.size.height -= bottomToolbarHeight
-                frame.size.width += rightToolbarWidth
-            }
-
+            frame.size.width += (rightChromeWidth - oldRight)
+            frame.size.height += (bottomChromeHeight - oldBottom)
             applyWindowFrame(frame, animate: true)
         }
         saveWindowGeometry()
@@ -1008,5 +1242,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
 
     public func toolbarDidClickHide() {
         toggleToolbarVisibility()
+    }
+
+    // MARK: - NSPopoverDelegate
+
+    public func popoverDidClose(_ notification: Notification) {
+        guard let pop = notification.object as? NSPopover, pop === taskPopover else { return }
+        taskModel?.setVisible(isTaskDrawerDocked)
+        toolbarView.setTaskSwitcherActive(isTaskDrawerDocked)
     }
 }

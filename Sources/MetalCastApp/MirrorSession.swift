@@ -111,7 +111,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     let generation: UInt64?
     private(set) var options: MirrorLaunchOptions
     let initiallyMuted: Bool
-    private weak var owner: SessionManager?
+    private(set) weak var owner: SessionManager?
     private var liveOptions: MirrorLaunchOptions
     @Published private(set) var phase: Phase = .starting {
         didSet { owner?.sessionChanged(self) }

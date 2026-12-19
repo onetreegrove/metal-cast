@@ -453,7 +453,7 @@ struct PreferenceShortcutGroup: Identifiable {
             .init("收起或展开工具栏", "⌘T"), .init("粘贴文本", "⌘V")
         ]),
         Self(title: "投屏", entries: [
-            .init("回到桌面", "⌘H"), .init("最近任务", "⌘S"),
+            .init("回到桌面", "⌘H"), .init("多任务抽屉", "⌘S"),
             .init("旋转屏幕", "⌘R"), .init("熄灭或点亮屏幕", "⌘⇧P"),
             .init("调整音量", "⌘↑ / ⌘↓"), .init("展开通知栏", "⌘N"),
             .init("展开快捷设置", "⌘⇧N"), .init("收起系统面板", "⌘⇧C"),

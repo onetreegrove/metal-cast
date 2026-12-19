@@ -1288,7 +1288,7 @@ public struct DashboardView: View {
                         flatDivider
                         shortcutRow("主屏幕（Home）", keys: ["Cmd", "H"])
                         flatDivider
-                        shortcutRow("多任务后台（Recents）", keys: ["Cmd", "S"])
+                        shortcutRow("打开 / 收起多任务抽屉", keys: ["Cmd", "S"])
                         flatDivider
                         shortcutRow("熄灭 / 点亮手机屏幕", keys: ["Cmd", "Shift", "P"])
                         flatDivider
