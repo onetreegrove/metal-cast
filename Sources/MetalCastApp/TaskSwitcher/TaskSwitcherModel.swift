@@ -16,6 +16,7 @@ struct TaskDisplayItem: Identifiable, Equatable {
     let isPinned: Bool
     let isProtectedSystem: Bool
     let isStoppedRecent: Bool
+    let relativeActiveText: String?
 }
 
 @MainActor
@@ -40,14 +41,18 @@ final class TaskSwitcherModel: ObservableObject {
     @Published var stoppedExpanded = false
     @Published var selectedIndex = 0
     @Published private(set) var isVisible = false
+    @Published var searchFocusRequest = UUID()
 
     var captureCurrentFrame: (() -> CVPixelBuffer?)?
     var onFeedback: ((String, String?) -> Void)?
     var onRequestClosePanel: (() -> Void)?
     var onSendSystemRecents: (() -> Void)?
+    var onRevealInAppManager: ((TaskDisplayItem) -> Void)?
 
     private var pollTask: Task<Void, Never>?
     private var catalogWarmTask: Task<Void, Never>?
+    private var settledCaptureTask: Task<Void, Never>?
+    private var lastObservedForegroundID: String?
     private var lastRefreshAt: ContinuousClock.Instant?
     private var needsFollowUpRefresh = false
     private var optimisticStoppedAt: [String: ContinuousClock.Instant] = [:]
@@ -154,13 +159,22 @@ final class TaskSwitcherModel: ObservableObject {
             syncCatalogFromCache()
             warmCatalogIfNeeded()
             startPolling()
+            requestSearchFocus()
         } else {
             stopPolling()
+            settledCaptureTask?.cancel()
+            settledCaptureTask = nil
         }
+    }
+
+    func requestSearchFocus() {
+        searchFocusRequest = UUID()
     }
 
     func teardown() {
         stopPolling()
+        settledCaptureTask?.cancel()
+        settledCaptureTask = nil
         catalogWarmTask?.cancel()
         catalogWarmTask = nil
     }
@@ -238,6 +252,7 @@ final class TaskSwitcherModel: ObservableObject {
                 if !silent {
                     statusMessage = nil
                 }
+                scheduleSettledThumbnailCaptureIfNeeded()
                 clampSelection()
             } catch {
                 if !silent {
@@ -245,6 +260,22 @@ final class TaskSwitcherModel: ObservableObject {
                 }
             }
         } while needsFollowUpRefresh && isVisible
+    }
+
+    private func scheduleSettledThumbnailCaptureIfNeeded() {
+        let fgID = tasks.first(where: { $0.isForeground && !$0.isHome })?.id
+        guard fgID != lastObservedForegroundID else { return }
+        lastObservedForegroundID = fgID
+        settledCaptureTask?.cancel()
+        guard fgID != nil, isVisible else { return }
+        settledCaptureTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1500))
+            } catch { return }
+            guard let self, self.isVisible,
+                  self.tasks.first(where: { $0.isForeground && !$0.isHome })?.id == fgID else { return }
+            self.captureForegroundThumbnailIfPossible()
+        }
     }
 
     func captureForegroundThumbnailIfPossible() {
@@ -299,6 +330,43 @@ final class TaskSwitcherModel: ObservableObject {
         pinnedIDs.remove(at: idx)
         pinnedIDs.insert(id, at: target)
         persistPins()
+    }
+
+    func reorderPin(from sourceID: String, to targetID: String) {
+        guard sourceID != targetID,
+              let fromIndex = pinnedIDs.firstIndex(of: sourceID),
+              let toIndex = pinnedIDs.firstIndex(of: targetID) else { return }
+        let moved = pinnedIDs.remove(at: fromIndex)
+        pinnedIDs.insert(moved, at: toIndex)
+        persistPins()
+    }
+
+    func activatePinned(at index: Int) {
+        let items = pinnedItems
+        guard items.indices.contains(index) else { return }
+        switchOrLaunch(items[index])
+    }
+
+    func openAppDetails(_ item: TaskDisplayItem) {
+        guard !isReadOnly else {
+            statusMessage = "只读模式下无法打开应用详情"
+            return
+        }
+        guard !isBusy else { return }
+        busyAppID = item.id
+        statusMessage = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.busyAppID = nil }
+            do {
+                try await self.adb.openAppDetails(package: item.packageName, user: item.userId, on: self.device)
+                self.onFeedback?("已打开 \(item.name) 应用详情", "info.circle")
+                try? await Task.sleep(for: .milliseconds(300))
+                await self.refreshNow(silent: true, force: true)
+            } catch {
+                self.statusMessage = "打开详情失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func persistPins() {
@@ -537,7 +605,8 @@ final class TaskSwitcherModel: ObservableObject {
                 isForeground: task.isForeground,
                 isPinned: pinnedIDs.contains(task.id),
                 isProtectedSystem: task.isProtectedSystem,
-                isStoppedRecent: !task.isRunning
+                isStoppedRecent: !task.isRunning,
+                relativeActiveText: Self.formatInactive(task.inactiveSeconds)
             )
         }
         let short = Self.fallbackName(for: task.packageName)
@@ -555,7 +624,8 @@ final class TaskSwitcherModel: ObservableObject {
             isForeground: task.isForeground,
             isPinned: pinnedIDs.contains(task.id),
             isProtectedSystem: task.isProtectedSystem,
-            isStoppedRecent: !task.isRunning
+            isStoppedRecent: !task.isRunning,
+            relativeActiveText: Self.formatInactive(task.inactiveSeconds)
         )
     }
 
@@ -576,7 +646,8 @@ final class TaskSwitcherModel: ObservableObject {
             isForeground: task?.isForeground ?? false,
             isPinned: pinnedIDs.contains(app.id),
             isProtectedSystem: task?.isProtectedSystem ?? (app.packageName == "com.android.systemui"),
-            isStoppedRecent: task.map { !$0.isRunning } ?? false
+            isStoppedRecent: task.map { !$0.isRunning } ?? false,
+            relativeActiveText: Self.formatInactive(task?.inactiveSeconds)
         )
     }
 
@@ -595,8 +666,17 @@ final class TaskSwitcherModel: ObservableObject {
             isForeground: false,
             isPinned: isPinned,
             isProtectedSystem: packageName == "com.android.systemui",
-            isStoppedRecent: false
+            isStoppedRecent: false,
+            relativeActiveText: nil
         )
+    }
+
+    static func formatInactive(_ seconds: Int?) -> String? {
+        guard let seconds, seconds >= 0 else { return nil }
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(seconds / 60) 分钟前" }
+        if seconds < 86_400 { return "\(seconds / 3600) 小时前" }
+        return "\(seconds / 86_400) 天前"
     }
 
     private func matches(_ item: TaskDisplayItem, query: String) -> Bool {

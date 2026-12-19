@@ -9,6 +9,7 @@ public struct AndroidTask: Identifiable, Hashable, Sendable {
     public let isForeground: Bool
     public let isHome: Bool
     public let lastActiveTime: Int64
+    public let inactiveSeconds: Int?
 
     /// Matches `AndroidApp.id` for user 0 and secondary users.
     public var id: String { userId == 0 ? packageName : "u\(userId):\(packageName)" }
@@ -25,7 +26,8 @@ public struct AndroidTask: Identifiable, Hashable, Sendable {
         isRunning: Bool,
         isForeground: Bool,
         isHome: Bool = false,
-        lastActiveTime: Int64 = 0
+        lastActiveTime: Int64 = 0,
+        inactiveSeconds: Int? = nil
     ) {
         self.taskId = taskId
         self.userId = userId
@@ -35,6 +37,7 @@ public struct AndroidTask: Identifiable, Hashable, Sendable {
         self.isForeground = isForeground
         self.isHome = isHome
         self.lastActiveTime = lastActiveTime
+        self.inactiveSeconds = inactiveSeconds
     }
 
     public static func isValidPackage(_ value: String) -> Bool {
@@ -239,6 +242,11 @@ public enum AndroidTaskParser {
             return 0
         }()
 
+        let inactiveSeconds: Int? = {
+            if let m = joined.firstMatch(of: #/inactive for (\d+)s/#), let secs = Int(m.1) { return secs }
+            return nil
+        }()
+
         return AndroidTask(
             taskId: taskId,
             userId: userId,
@@ -247,7 +255,8 @@ public enum AndroidTaskParser {
             isRunning: isRunning,
             isForeground: isForeground,
             isHome: isHome,
-            lastActiveTime: lastActiveTime
+            lastActiveTime: lastActiveTime,
+            inactiveSeconds: inactiveSeconds
         )
     }
 }
@@ -313,5 +322,19 @@ extension ADBManager {
         try await stopApp(package: package, user: user, soft: false, on: device)
         try await Task.sleep(for: .milliseconds(180))
         try await switchOrLaunchApp(package: package, user: user, fallbackComponent: fallbackComponent, on: device)
+    }
+
+    public func openAppDetails(package: String, user: Int, on device: ADBDevice) async throws {
+        guard user >= 0, AndroidTask.isValidPackage(package) else {
+            throw ADBError.commandFailed("无效的应用包名或用户编号")
+        }
+        try await startActivity(
+            device,
+            args: [
+                "--user", String(user),
+                "-a", "android.settings.APPLICATION_DETAILS_SETTINGS",
+                "-d", "package:\(package)"
+            ]
+        )
     }
 }

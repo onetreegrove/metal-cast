@@ -26,7 +26,7 @@ struct ADBTaskManagerTests {
             activityType=1
             mRootProcess=ProcessRecord{fa56adc 26025:com.paoyou.xiuxing.dev/u0a193}
             taskId=732 rootTaskId=732
-            lastActiveTime=288055261
+            lastActiveTime=288055261 (inactive for 45s)
           * Recent #2: Task{a111111 #740 type=standard A=10200:com.tencent.mm}
             userId=10 effectiveUid=u10a200
             mActivityComponent=com.tencent.mm/.ui.LauncherUI
@@ -52,6 +52,7 @@ struct ADBTaskManagerTests {
         #expect(tasks[0].isForeground)
         #expect(tasks[0].isRunning)
         #expect(!tasks[0].isHome)
+        #expect(tasks[0].inactiveSeconds == 45)
 
         // Running home and clone follow in recents order.
         let home = tasks.first { $0.isHome }

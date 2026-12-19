@@ -10,8 +10,9 @@ enum MirrorLayoutKey {
     static let width = "MetalCast.MirrorCapsuleWidth"
     static let collapsed = "MetalCast.MirrorCapsuleCollapsed"
     static let taskDrawerOpen = "MetalCast.MirrorWindow.TaskDrawerOpen"
+    static let taskDrawerWidth = "MetalCast.MirrorWindow.TaskDrawerWidth"
     static let pinnedApps = "MetalCast.MirrorWindow.PinnedApps"
-    static let all = [originX, originY, videoHeight, toolbarPosition, toolbarHidden, width, collapsed, taskDrawerOpen, pinnedApps]
+    static let all = [originX, originY, videoHeight, toolbarPosition, toolbarHidden, width, collapsed, taskDrawerOpen, taskDrawerWidth, pinnedApps]
 
     static func keys(_ serial: String) -> [String] {
         all.map { $0 + "." + serial }

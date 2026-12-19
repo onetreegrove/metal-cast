@@ -1,10 +1,12 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TaskSwitcherView: View {
     @ObservedObject var model: TaskSwitcherModel
     var isPopover = false
     @FocusState private var searchFocused: Bool
     @State private var hoveredID: String?
+    @State private var draggingPinID: String?
 
     var body: some View {
         let isSearching = !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -125,6 +127,12 @@ struct TaskSwitcherView: View {
         .frame(height: isPopover ? 420 : nil)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MCTheme.sidebarBackground)
+        .onAppear {
+            DispatchQueue.main.async { searchFocused = true }
+        }
+        .onChange(of: model.searchFocusRequest) { _ in
+            DispatchQueue.main.async { searchFocused = true }
+        }
     }
 
     private func header(runningCount: Int) -> some View {
@@ -261,7 +269,13 @@ struct TaskSwitcherView: View {
         }
         .buttonStyle(.plain)
         .disabled(model.isReadOnly)
-        .help("\(item.name)\(item.badge.map { " · \($0)" } ?? "") · \(item.isRunning ? "点击切换" : "点击冷启动")")
+        .opacity(draggingPinID == item.id ? 0.45 : 1)
+        .onDrag {
+            draggingPinID = item.id
+            return NSItemProvider(object: item.id as NSString)
+        }
+        .onDrop(of: [.plainText], delegate: PinDropDelegate(targetID: item.id, draggingID: $draggingPinID, model: model))
+        .help("\(item.name)\(item.badge.map { " · \($0)" } ?? "") · \(item.isRunning ? "点击切换" : "点击冷启动")\(index < 9 ? " · ⌘\(index + 1)" : "")")
         .contextMenu {
             if index > 0 {
                 Button("向左移动") { model.movePin(item.id, by: -1) }
@@ -275,6 +289,9 @@ struct TaskSwitcherView: View {
                     .disabled(model.isReadOnly)
             }
             Divider()
+            Button("在应用管理中查看") { model.onRevealInAppManager?(item) }
+            Button("手机应用详情") { model.openAppDetails(item) }
+                .disabled(model.isReadOnly)
             Button("取消置顶") { model.togglePin(item.id) }
             Button("复制包名") { model.copyPackageName(item) }
         }
@@ -408,6 +425,9 @@ struct TaskSwitcherView: View {
                 }
             }
             Divider()
+            Button("在应用管理中查看") { model.onRevealInAppManager?(item) }
+            Button("手机应用详情") { model.openAppDetails(item) }
+                .disabled(model.isReadOnly)
             Button(item.isPinned ? "取消置顶" : "置顶到常用") { model.togglePin(item.id) }
             Button("复制包名") { model.copyPackageName(item) }
         }
@@ -444,8 +464,34 @@ struct TaskSwitcherView: View {
 
     private func subtitleText(for item: TaskDisplayItem, isSearchResult: Bool) -> String {
         if item.isForeground { return "前台运行 · user \(item.userId)" }
-        if item.isRunning { return "后台存活 · user \(item.userId)" }
+        if item.isRunning {
+            if let ago = item.relativeActiveText { return "后台 · \(ago)" }
+            return "后台存活 · user \(item.userId)"
+        }
         if isSearchResult { return "点击启动 · \(item.packageName)" }
+        if let ago = item.relativeActiveText { return "已停止 · \(ago)" }
         return "已停止 · 点击重开"
+    }
+}
+
+private struct PinDropDelegate: DropDelegate {
+    let targetID: String
+    @Binding var draggingID: String?
+    let model: TaskSwitcherModel
+
+    func dropEntered(info: DropInfo) {
+        guard let source = draggingID, source != targetID else { return }
+        withAnimation(.easeOut(duration: 0.14)) {
+            model.reorderPin(from: source, to: targetID)
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
     }
 }
