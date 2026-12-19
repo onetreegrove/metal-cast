@@ -45,6 +45,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     private var taskDrawerView: NSView?
     private var taskDrawerHosting: NSHostingController<TaskSwitcherView>?
     private var taskPopover: NSPopover?
+    private var controlCenterPopover: NSPopover?
     private var taskModel: TaskSwitcherModel?
     private var taskCountCancellable: AnyCancellable?
     private var autoClick: AutoClickModel?
@@ -261,6 +262,9 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
                 return
             }
             FilePanelCoordinator.shared.openOrFocus(device: device)
+        }
+        toolbarView.onShowMoreControlCenter = { [weak self] anchor in
+            self?.toggleControlCenterPopover(anchor: anchor)
         }
         toolbarView.delegate = self
         toolbarView.setAudioEnabled(self.isAudioEnabled)
@@ -520,6 +524,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         isToolbarHidden.toggle()
         if isToolbarHidden {
             taskPopover?.performClose(nil)
+            controlCenterPopover?.performClose(nil)
             taskModel?.setVisible(false)
             toolbarView.setTaskSwitcherActive(false)
         } else if isTaskDrawerDocked {
@@ -542,6 +547,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             applyWindowFrame(frame, animate: true)
         }
         saveWindowGeometry()
+    }
+
+    func updateTelemetrySummary(_ summary: String) {
+        windowControls?.updateTelemetrySummary(summary)
     }
 
     func updateDeviceName(_ name: String) {
@@ -866,6 +875,8 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         taskCountCancellable = nil
         taskPopover?.close()
         taskPopover = nil
+        controlCenterPopover?.close()
+        controlCenterPopover = nil
         taskModel?.teardown()
         taskModel = nil
         endAutoClickSession(); autoPanel?.close(); autoPanel = nil
@@ -1118,6 +1129,49 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         saveWindowGeometry()
     }
 
+    private func toggleControlCenterPopover(anchor: NSView) {
+        guard let mirror else { return }
+        if let pop = controlCenterPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        let view = ControlCenterPopoverView(
+            mirror: mirror,
+            isReadOnly: isReadOnly,
+            isAudioEnabled: isAudioEnabled,
+            toolbarPosition: toolbarPosition,
+            onToggleScreenPower: { [weak self] in self?.toolbarView.toggleScreenPower() },
+            onToggleMute: { [weak self] in
+                guard let self else { return }
+                let next = !mirror.isAudioMuted
+                self.toolbarView.setAudioMuted(next)
+                self.toolbarDidToggleAudioMute(next)
+            },
+            onRotate: { [weak self] in self?.toolbarDidClickRotate() },
+            onNotifications: { [weak self] in self?.toolbarDidClickNotificationPanel() },
+            onSystemRecents: { [weak self] in self?.toolbarDidClickRecents() },
+            onPower: { [weak self] in self?.toolbarDidClickPower() },
+            onVolumeUp: { [weak self] in self?.toolbarDidClickVolumeUp() },
+            onVolumeDown: { [weak self] in self?.toolbarDidClickVolumeDown() },
+            onTogglePosition: { [weak self] in self?.toolbarDidTogglePosition() },
+            onHideToolbar: { [weak self] in self?.toolbarDidClickHide() },
+            onSwitchProfile: { [weak self, weak mirror] profileID in
+                guard let self, let mirror, let session = mirror.owner else { return }
+                session.preferences.saveLink(.init(profileID: profileID), serial: mirror.device.serial)
+                session.refreshProjectionSettings()
+                session.reconnectSingleSession(mirror)
+                self.mtkView.showFeedback("正在切换方案并重连…", symbolName: "arrow.triangle.2.circlepath")
+            },
+            onClose: { [weak self] in self?.controlCenterPopover?.performClose(nil) }
+        )
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = NSHostingController(rootView: view)
+        controlCenterPopover = pop
+        let edge: NSRectEdge = toolbarPosition == .bottom ? .maxY : .minX
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+    }
+
     private func toggleTaskPopover() {
         guard let taskModel else { return }
         if let pop = taskPopover, pop.isShown {
@@ -1274,6 +1328,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         let oldRight = rightChromeWidth
         let oldBottom = bottomChromeHeight
         taskPopover?.performClose(nil)
+        controlCenterPopover?.performClose(nil)
 
         let newPosition: DockToolbarPosition = (toolbarPosition == .right) ? .bottom : .right
         self.toolbarPosition = newPosition

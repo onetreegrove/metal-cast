@@ -37,6 +37,7 @@ public final class DockToolbarView: NSVisualEffectView {
     private var runningTaskCount = 0
     var onTogglePin: (() -> Void)?
     var onOpenFiles: (() -> Void)?
+    var onShowMoreControlCenter: ((NSView) -> Void)?
     private var pinned = false
     private weak var pinButton: ToolBarButton?
     private weak var tasksButton: ToolBarButton?
@@ -365,6 +366,10 @@ public final class DockToolbarView: NSVisualEffectView {
 
     private func showMoreMenu() {
         guard let anchor = moreButton else { return }
+        if let onShowMoreControlCenter {
+            onShowMoreControlCenter(anchor)
+            return
+        }
         let menu = NSMenu(title: "更多控制")
         menu.autoenablesItems = false
 

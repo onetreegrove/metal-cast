@@ -55,6 +55,8 @@ final class MirrorWindowControls: NSView {
     private let dragCenterStack = NSStackView()
     private let gripDotsView = DragDotsView()
     private let titleLabel: NSTextField
+    private var baseTitle: String
+    private var telemetrySummary: String = ""
     private let rightDivider = NSView()
     private let collapseButton: CapsuleIconButton
 
@@ -83,6 +85,7 @@ final class MirrorWindowControls: NSView {
         self.isCollapsed = stored(PrefKey.collapsed) as? Bool ?? false
 
         self.trafficLightGroup = TrafficLightGroupView(window: window)
+        self.baseTitle = title
         self.titleLabel = NSTextField(labelWithString: title)
         self.collapseButton = CapsuleIconButton(
             symbolName: "chevron.up",
@@ -104,7 +107,24 @@ final class MirrorWindowControls: NSView {
     required init?(coder: NSCoder) { nil }
 
     func updateTitle(_ title: String) {
-        titleLabel.stringValue = title
+        baseTitle = title
+        applyCapsuleTitle()
+    }
+
+    func updateTelemetrySummary(_ summary: String) {
+        telemetrySummary = summary
+        applyCapsuleTitle()
+        if !summary.isEmpty {
+            toolTip = "\(baseTitle) · \(deviceKey) · \(summary)"
+        }
+    }
+
+    private func applyCapsuleTitle() {
+        if isCapsuleHovered && !telemetrySummary.isEmpty {
+            titleLabel.stringValue = telemetrySummary
+        } else {
+            titleLabel.stringValue = baseTitle
+        }
     }
 
     // MARK: - Setup
@@ -698,6 +718,7 @@ final class MirrorWindowControls: NSView {
 
     private func updateVisualStates() {
         capsuleHost.alphaValue = targetHostAlpha()
+        applyCapsuleTitle()
 
         let barAlpha: CGFloat = (isCapsuleHovered || isResizingEdge != nil) ? 0.95 : 0.72
         collapsedBar.layer?.backgroundColor = NSColor.white.withAlphaComponent(barAlpha).cgColor

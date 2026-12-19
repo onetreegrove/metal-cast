@@ -560,6 +560,10 @@ final class MirrorSession: ObservableObject, Identifiable {
                     }
                     next.elapsedSeconds += 1
                     self.liveTelemetry = next
+                    if next.fps > 0 || next.bitrateMbps > 0 {
+                        let summary = String(format: "%.0ffps · %.1fMbps · %@", next.fps, next.bitrateMbps, next.codecName)
+                        self.mirrorWindowController?.updateTelemetrySummary(summary)
+                    }
                 }
             }
 
