@@ -16,7 +16,7 @@ struct ProjectionCleanupSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 7) {
                 Text("清理投屏配置").font(.system(size: 17, weight: .bold))
-                Text("只删除这台 Mac 上选中的整机投屏设置、窗口布局和分身别名。不会卸载应用、删除手机数据或改动全局默认值。")
+                Text("只删除这台 Mac 上选中的投屏设置、窗口布局和分身别名。不会卸载应用、删除手机数据或改动全局默认值。")
                     .font(.system(size: 12)).foregroundStyle(MCTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }.padding(20)

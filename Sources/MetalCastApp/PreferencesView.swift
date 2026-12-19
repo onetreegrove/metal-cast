@@ -452,7 +452,7 @@ struct PreferenceShortcutGroup: Identifiable {
             .init("返回", "⌘B / Esc"), .init("截图", "⌘⇧S"),
             .init("收起或展开工具栏", "⌘T"), .init("粘贴文本", "⌘V")
         ]),
-        Self(title: "仅整机投屏", entries: [
+        Self(title: "投屏", entries: [
             .init("回到桌面", "⌘H"), .init("最近任务", "⌘S"),
             .init("旋转屏幕", "⌘R"), .init("熄灭或点亮屏幕", "⌘⇧P"),
             .init("调整音量", "⌘↑ / ⌘↓"), .init("展开通知栏", "⌘N"),
@@ -542,7 +542,7 @@ public struct ConfigurationScopeSheet: View {
                 VStack(spacing: 0) {
                     scope("本机偏好", "外观、菜单栏、静音偏好和截图目录由这台 Mac 上的所有设备共用。")
                     Divider()
-                    scope("投屏方案", "可创建与管理多套整机投屏方案。设备可直接指定方案，也可跟随星标默认。")
+                    scope("投屏方案", "可创建与管理多套投屏方案。设备可直接指定方案，也可跟随星标默认。")
                     Divider()
                     scope("设备设置", "在控制中心选中设备后设置。画质、声音与电源在下次投屏时生效，输入与快捷键偏好保存后立即更新。")
                     Divider()

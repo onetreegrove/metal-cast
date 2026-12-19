@@ -102,7 +102,7 @@ struct ProjectionLibraryView: View {
             let compact = proxy.size.width < 670
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    Text("整机投屏方案").font(.system(size: 19, weight: .bold))
+                    Text("投屏方案").font(.system(size: 19, weight: .bold))
                     Spacer()
                     Button { begin(nil, from: state.library) } label: { Label("新建", systemImage: "plus") }
                         .buttonStyle(MCButtonStyle(.primary, compact: true))
@@ -165,7 +165,7 @@ struct ProjectionLibraryView: View {
                 }
                 HStack {
                     Text("\(items.count) / \(state.library.profiles.count) 套").monospacedDigit()
-                    Text("★ 为整机投屏默认方案").lineLimit(1)
+                    Text("★ 为投屏默认方案").lineLimit(1)
                     Spacer()
                     Button("恢复初始方案…") { restore(state) }.buttonStyle(.plain).foregroundStyle(MCTheme.accent)
                 }.font(.caption).foregroundStyle(MCTheme.textSecondary)
@@ -219,7 +219,7 @@ struct ProjectionLibraryView: View {
             HStack(spacing: 8) {
                 Button { back() } label: { Label("方案列表", systemImage: "chevron.left") }
                     .buttonStyle(MCButtonStyle(.ghost, compact: true))
-                Text("整机投屏").font(.callout).foregroundStyle(MCTheme.textSecondary)
+                Text("投屏").font(.callout).foregroundStyle(MCTheme.textSecondary)
                 Spacer()
                 if let original {
                     Button("直接引用 \(count) 处") { references(original, state) }

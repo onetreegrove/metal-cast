@@ -61,7 +61,7 @@ extension SessionManager {
 
     func impact(from old: ProjectionSnapshot, to next: ProjectionSnapshot) -> ProjectionImpact {
         var impact = ProjectionImpact()
-        impact.compare(old.library.resolve(.init()), next.library.resolve(.init()), label: "整机投屏 · 默认")
+        impact.compare(old.library.resolve(.init()), next.library.resolve(.init()), label: "投屏 · 默认")
         for (serial, label) in old.labels {
             impact.compare(old.effective(serial), next.effective(serial), label: label)
         }

@@ -228,7 +228,7 @@ final class AppManagerModel: ObservableObject {
         case .muMu:
             alert.messageText = "打开 MuMu 应用分身"
             let selection = app.map { "选择「\($0.name)」" } ?? "选择应用"
-            alert.informativeText = "\(target)\n\n请在 MuMu 的分身工具里\(selection)，创建或删除分身。完成后回到这里按 ⌘R 刷新查看分身列表，并在整机投屏中操作。"
+            alert.informativeText = "\(target)\n\n请在 MuMu 的分身工具里\(selection)，创建或删除分身。完成后回到这里按 ⌘R 刷新查看分身列表，并在投屏中操作。"
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "在 MuMu 中打开")
             guard alert.runModal() == .alertSecondButtonReturn, canChange else { return }
@@ -276,7 +276,7 @@ final class AppManagerModel: ObservableObject {
             guard alert.runModal() == .alertSecondButtonReturn, canChange else { return }
             pendingCopy = nil
             submit(.createCopy(app, target: space), user: catalog.user, progress: "正在创建分身…",
-                   success: "已创建「\(app.name)」分身，可在整机投屏中单独登录使用。")
+                   success: "已创建「\(app.name)」分身，可在投屏中单独登录使用。")
         case .blocked(let reason), .unavailable(_, let reason):
             alert.messageText = "暂时无法创建分身"
             alert.informativeText = reason

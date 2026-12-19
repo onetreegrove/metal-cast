@@ -256,8 +256,9 @@ extension ProjectionProfileTests {
         try await isolated { store in
             let fullID = UUID()
             let appID = UUID()
+            // Real dev v2 payloads encoded `[ProjectionMode: UUID]` as an alternating array.
             let v2 = """
-            {"profiles":[{"id":"\(fullID.uuidString)","mode":"full","name":"全屏方案","detail":"","values":{"edge":0,"fps":60,"bitrate":16000000,"codec":"h264"}},{"id":"\(appID.uuidString)","mode":"app","name":"应用方案","detail":"","values":{"edge":720,"fps":30,"bitrate":8000000,"codec":"h264"}}],"defaults":{"full":"\(fullID.uuidString)","app":"\(appID.uuidString)"},"legacyProtection":false}
+            {"profiles":[{"id":"\(fullID.uuidString)","mode":"full","name":"全屏方案","detail":"","values":{"edge":0,"fps":60,"bitrate":16000000,"codec":"h264"}},{"id":"\(appID.uuidString)","mode":"app","name":"应用方案","detail":"","values":{"edge":720,"fps":30,"bitrate":8000000,"codec":"h264"}}],"defaults":["app","\(appID.uuidString)","full","\(fullID.uuidString)"],"legacyProtection":false}
             """
             let raw = Data(v2.utf8)
             store.defaults.set(raw, forKey: MirrorPreferenceStore.legacyLibraryKey)

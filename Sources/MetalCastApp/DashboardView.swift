@@ -265,7 +265,7 @@ public struct DashboardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 4) {
                         ForEach(onlineDevices) { device in
                             DeviceSidebarRow(
                                 device: device,
@@ -275,6 +275,7 @@ public struct DashboardView: View {
                             ) {
                                 selectDevice(device)
                             }
+                            .id("online:\(device.id):\(device.model ?? "")")
                         }
 
                         if !pendingDevices.isEmpty {
@@ -294,6 +295,7 @@ public struct DashboardView: View {
                                 ) {
                                     selectDevice(device)
                                 }
+                                .id("pending:\(device.id):\(device.state.rawValue):\(device.model ?? "")")
                             }
                         }
                     }
@@ -499,7 +501,7 @@ public struct DashboardView: View {
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundColor(MCTheme.textSecondary)
                     .lineLimit(1)
-                MCPillBadge("整机投屏", tone: .success)
+                MCPillBadge("投屏", tone: .success)
 
                 Spacer(minLength: 8)
 
@@ -566,7 +568,7 @@ public struct DashboardView: View {
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundColor(MCTheme.textSecondary)
                     }
-                    Text("已授权在线，尚未投屏 · 支持整机投屏、应用分身管理与文件传输")
+                    Text("已授权在线，尚未投屏 · 支持投屏、应用分身管理与文件传输")
                         .font(.system(size: 12))
                         .foregroundColor(MCTheme.textSecondary)
                 }
@@ -582,7 +584,7 @@ public struct DashboardView: View {
                 Button {
                     session.startOrFocus(device: device)
                 } label: {
-                    Label("整机投屏", systemImage: "play.fill")
+                    Label("投屏", systemImage: "play.fill")
                 }
                 .buttonStyle(MCButtonStyle(.primary, compact: true))
                 .disabled(device.state != .device || session.switchingSerial == device.serial || session.packageOperations.contains(device.id))
@@ -902,7 +904,7 @@ public struct DashboardView: View {
                     .lineLimit(1)
 
                 MCPillBadge(
-                    isMirroring ? "整机投屏" : statusTitle(for: device.state),
+                    isMirroring ? "投屏" : statusTitle(for: device.state),
                     tone: device.state == .device ? .success : .warning,
                     showDot: device.state == .device
                 )
@@ -982,7 +984,7 @@ public struct DashboardView: View {
                 Button {
                     session.startOrFocus(device: device)
                 } label: {
-                    Label("整机投屏", systemImage: "play.fill")
+                    Label("投屏", systemImage: "play.fill")
                 }
                 .buttonStyle(MCButtonStyle(.primary))
                 .disabled(!canStart)
@@ -1448,7 +1450,7 @@ private struct DeviceSidebarRow: View {
 
     private var badgeInfo: (title: String?, tone: MCPillTone, showDotOnly: Bool) {
         if !sessions.isEmpty {
-            return ("整机", hasStreaming ? .success : .accent, false)
+            return ("投屏", hasStreaming ? .success : .accent, false)
         }
         if failure != nil { return ("失败", .warning, false) }
         switch device.state {

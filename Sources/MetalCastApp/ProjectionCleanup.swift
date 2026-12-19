@@ -98,7 +98,7 @@ extension SessionManager {
             plan.items.append(.init(
                 id: serial,
                 title: serial,
-                detail: "未连接 · 整机投屏设置、窗口布局及分身别名记录",
+                detail: "未连接 · 投屏设置、窗口布局及分身别名记录",
                 snapshot: preferences.snapshot(keys: keys)
             ))
         }

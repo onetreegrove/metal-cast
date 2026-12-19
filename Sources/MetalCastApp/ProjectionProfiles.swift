@@ -202,8 +202,35 @@ struct ProjectionLibrary: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let all = try c.decodeIfPresent([ProjectionProfile].self, forKey: .profiles) ?? []
         profiles = all.filter { $0.mode == "full" }
-        let map = try c.decodeIfPresent([String: UUID].self, forKey: .defaults) ?? [:]
-        defaultProfileID = map["full"]
+        // dev encoded `[ProjectionMode: UUID]` as a flat alternating JSON array
+        // `["app", "<uuid>", "full", "<uuid>"]`, while v3 writes `{"full": "<uuid>"}`.
+        if try !c.contains(.defaults) || c.decodeNil(forKey: .defaults) {
+            defaultProfileID = nil
+        } else if let map = try? c.decode([String: UUID].self, forKey: .defaults) {
+            defaultProfileID = map["full"]
+        } else if let pairs = try? c.decode([String].self, forKey: .defaults), pairs.count.isMultiple(of: 2) {
+            var found: UUID?
+            var i = 0
+            while i + 1 < pairs.count {
+                if pairs[i] == "full" {
+                    guard let id = UUID(uuidString: pairs[i + 1]) else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: .defaults, in: c, debugDescription: "Invalid UUID for full default profile."
+                        )
+                    }
+                    found = id
+                    break
+                }
+                i += 2
+            }
+            defaultProfileID = found
+        } else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .defaults,
+                in: c,
+                debugDescription: "Expected defaults as a dictionary or alternating key/value array."
+            )
+        }
         legacyProtection = try c.decodeIfPresent(Bool.self, forKey: .legacyProtection) ?? false
         unreadable = try c.decodeIfPresent(Bool.self, forKey: .unreadable)
     }

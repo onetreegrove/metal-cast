@@ -246,7 +246,7 @@ struct AppManagerView: View {
             }
             if case .unavailable(_, let reason) = model.catalog?.profile { note(reason) }
             if session.packageOperations.contains(device.id) && !model.mutatingPackage {
-                note("整机投屏窗口正在安装应用，完成后会自动刷新。")
+                note("投屏窗口正在安装应用，完成后会自动刷新。")
             } else if let warning = model.catalog?.launchWarning {
                 note(warning)
             }

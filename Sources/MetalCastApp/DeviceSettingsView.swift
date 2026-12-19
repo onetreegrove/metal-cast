@@ -30,7 +30,7 @@ struct DeviceSettingsView: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text("整机投屏设置")
+                Text("投屏设置")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MCTheme.textPrimary)
                 Spacer()
@@ -140,7 +140,7 @@ struct ProjectionTargetEditor: View {
             HStack {
                 Toggle("设备只读保护", isOn: Binding(get: { draft.protected }, set: { enabled in edit { $0.protected = enabled } }))
                     .toggleStyle(.switch).controlSize(.small)
-                Text("强制整机投屏为只读模式，不影响文件管理。")
+                Text("强制投屏为只读模式，不影响文件管理。")
                     .font(.caption).foregroundStyle(MCTheme.textSecondary)
             }.font(.callout)
             ProjectionFieldsView(base: baseline, patch: Binding(get: { draft.link.custom }, set: { value in
@@ -230,7 +230,7 @@ struct ProjectionTargetEditor: View {
     private func saveAs() {
         let old = session.projectionSnapshot()
         let alert = NSAlert()
-        alert.messageText = "另存为整机投屏方案"
+        alert.messageText = "另存为投屏方案"
         alert.informativeText = "复制当前最终值，包含尚未保存的调整。原来的跟随关系保持不变。"
         let field = NSTextField(string: old.library.uniqueName((device.model ?? "我的") + "方案"))
         field.frame = NSRect(x: 0, y: 0, width: 270, height: 24)
@@ -288,7 +288,7 @@ struct ProjectionTargetEditor: View {
         }
         let alert = NSAlert()
         alert.messageText = "重新投屏「\(current.title)」？"
-        alert.informativeText = "将重连当前整机投屏窗口并应用新设置。取消仍保留已保存的配置。"
+        alert.informativeText = "将重连当前投屏窗口并应用新设置。取消仍保留已保存的配置。"
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "重新投屏")
         guard alert.runModal() == .alertSecondButtonReturn, current === mirror, current.isCurrent else { return }
