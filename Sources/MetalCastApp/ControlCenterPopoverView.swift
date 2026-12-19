@@ -107,6 +107,18 @@ struct ControlCenterPopoverView: View {
                         NotificationCenter.default.post(name: .metalCastQuickSwitch, object: mirror.id)
                     }
                 )
+                if let session = mirror.owner {
+                    let isLeader = session.groupControlEnabled && session.groupControlLeaderID == mirror.id
+                    tile(
+                        title: isLeader ? "群控主控中" : "群控同步",
+                        icon: "person.2.wave.2",
+                        active: isLeader,
+                        enabled: mirror.canControl,
+                        action: {
+                            session.toggleGroupControl(leader: mirror)
+                        }
+                    )
+                }
             }
 
             // Volume slider + hardware buttons

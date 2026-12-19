@@ -603,6 +603,10 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
             AppManagerWindowCoordinator.shared.openOrFocus(device)
             self?.mtkView.showFeedback("已在应用管理中打开（\(item.name)）")
         }
+        model.onDidCleanBackground = { [weak self] in
+            guard let mirror = self?.mirror else { return }
+            mirror.owner?.broadcastGroupAction(.cleanBackground, from: mirror)
+        }
         taskModel = model
 
         if let drawerHost = taskDrawerView {
@@ -1063,15 +1067,21 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         toolbarView.setGameModeActive(mtkView.gameInputController.isGameModeActive)
     }
 
+    func triggerCleanBackgroundFromGroup() {
+        taskModel?.cleanBackground(broadcast: false)
+    }
+
     public func toolbarDidClickBack() {
         guard !isReadOnly else { return }
         mtkView.inputController.sendBack()
+        if let mirror { mirror.owner?.broadcastGroupAction(.back, from: mirror) }
     }
 
     public func toolbarDidClickHome() {
         guard !isReadOnly else { return }
         taskModel?.captureForegroundThumbnailIfPossible()
         mtkView.inputController.sendHome()
+        if let mirror { mirror.owner?.broadcastGroupAction(.home, from: mirror) }
     }
 
     public func toolbarDidToggleTaskSwitcher() {
@@ -1255,6 +1265,7 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
         print("🌙 [ScreenPower] 手机屏幕物理电源: \(isOff ? "熄灭 (投屏保持)" : "点亮")")
         mtkView.inputController.setScreenPower(on: !isOff)
         mirror?.updateScreenOffState(isOff)
+        if let mirror { mirror.owner?.broadcastGroupAction(.screenPower(off: isOff), from: mirror) }
         mtkView.showFeedback(isOff ? "物理息屏已开启 · 省电降温中" : "物理屏幕已点亮", symbolName: isOff ? "moon.fill" : "sun.max.fill")
     }
 
@@ -1294,11 +1305,13 @@ public final class MirrorWindowController: NSWindowController, NSWindowDelegate,
     public func toolbarDidClickVolumeUp() {
         guard !isReadOnly else { return }
         mtkView.inputController.sendVolumeUp()
+        if let mirror { mirror.owner?.broadcastGroupAction(.volumeUp, from: mirror) }
     }
 
     public func toolbarDidClickVolumeDown() {
         guard !isReadOnly else { return }
         mtkView.inputController.sendVolumeDown()
+        if let mirror { mirror.owner?.broadcastGroupAction(.volumeDown, from: mirror) }
     }
 
     public func toolbarDidClickPower() {

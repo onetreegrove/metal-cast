@@ -49,6 +49,7 @@ final class TaskSwitcherModel: ObservableObject {
     var onRequestClosePanel: (() -> Void)?
     var onSendSystemRecents: (() -> Void)?
     var onRevealInAppManager: ((TaskDisplayItem) -> Void)?
+    var onDidCleanBackground: (() -> Void)?
 
     private var pollTask: Task<Void, Never>?
     private var catalogWarmTask: Task<Void, Never>?
@@ -467,7 +468,7 @@ final class TaskSwitcherModel: ObservableObject {
         }
     }
 
-    func cleanBackground() {
+    func cleanBackground(broadcast: Bool = true) {
         guard !isReadOnly, !isBusy else { return }
         let targets = cleanableTasks
         guard !targets.isEmpty else {
@@ -482,6 +483,7 @@ final class TaskSwitcherModel: ObservableObject {
             markStoppedOptimistically(task.id)
         }
         stoppedExpanded = true
+        if broadcast { onDidCleanBackground?() }
 
         Task { @MainActor [weak self] in
             guard let self else { return }

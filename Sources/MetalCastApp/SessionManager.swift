@@ -56,6 +56,8 @@ public final class SessionManager: ObservableObject {
     @Published public var autoMuteAdditionalWindows: Bool {
         didSet { preferences.autoMuteAdditionalWindows = autoMuteAdditionalWindows }
     }
+    @Published public var groupControlEnabled = false
+    @Published public var groupControlLeaderID: UUID?
     @Published private(set) var clipboardOwnerID: UUID?
     private var loadingOptions = false
     let preferences: MirrorPreferenceStore
@@ -289,6 +291,50 @@ public final class SessionManager: ObservableObject {
         objectWillChange.send()
     }
 
+    enum GroupControlAction {
+        case back
+        case home
+        case screenPower(off: Bool)
+        case volumeUp
+        case volumeDown
+        case cleanBackground
+    }
+
+    func toggleGroupControl(leader: MirrorSession) {
+        if groupControlEnabled && groupControlLeaderID == leader.id {
+            groupControlEnabled = false
+            groupControlLeaderID = nil
+            leader.mirrorWindowController?.mtkView.showFeedback("已关闭群控同步")
+            return
+        }
+        guard leader.canControl else {
+            leader.mirrorWindowController?.mtkView.showFeedback("当前窗口只读或未就绪，无法作为群控主控")
+            return
+        }
+        let followers = orderedSessions.filter { $0.id != leader.id && $0.canControl }
+        groupControlEnabled = true
+        groupControlLeaderID = leader.id
+        leader.mirrorWindowController?.mtkView.showFeedback("已开启群控同步（\(followers.count) 个跟随窗口）", symbolName: "person.2.wave.2")
+    }
+
+    func broadcastGroupAction(_ action: GroupControlAction, from leader: MirrorSession) {
+        guard groupControlEnabled, groupControlLeaderID == leader.id else { return }
+        let followers = orderedSessions.filter { $0.id != leader.id && $0.canControl }
+        for target in followers {
+            guard let wc = target.mirrorWindowController else { continue }
+            switch action {
+            case .back: wc.mtkView.inputController.sendBack()
+            case .home: wc.mtkView.inputController.sendHome()
+            case .screenPower(let off):
+                wc.mtkView.inputController.setScreenPower(on: !off)
+                wc.setScreenPowerVisual(isOff: off)
+            case .volumeUp: wc.mtkView.inputController.sendVolumeUp()
+            case .volumeDown: wc.mtkView.inputController.sendVolumeDown()
+            case .cleanBackground: wc.triggerCleanBackgroundFromGroup()
+            }
+        }
+    }
+
     func stopSessions(for device: ADBDevice) {
         for mirror in sessions(for: device) { mirror.stop() }
     }
@@ -495,6 +541,10 @@ public final class SessionManager: ObservableObject {
     func didFinish(_ mirror: MirrorSession, failure: String?) {
         let restart = pendingRestarts.removeValue(forKey: mirror.id)
         guard sessions[mirror.key] === mirror else { return }
+        if groupControlLeaderID == mirror.id {
+            groupControlEnabled = false
+            groupControlLeaderID = nil
+        }
         if focusedID == mirror.id { focusedID = nil }
         sessions.removeValue(forKey: mirror.key)
         if let failure {
