@@ -56,6 +56,9 @@ public final class SessionManager: ObservableObject {
     @Published public var autoMuteAdditionalWindows: Bool {
         didSet { preferences.autoMuteAdditionalWindows = autoMuteAdditionalWindows }
     }
+    @Published public var returnToLauncherOnLastClose: Bool {
+        didSet { preferences.returnToLauncherOnLastClose = returnToLauncherOnLastClose }
+    }
     @Published public var groupControlEnabled = false
     @Published public var groupControlLeaderID: UUID?
     @Published private(set) var clipboardOwnerID: UUID?
@@ -140,6 +143,7 @@ public final class SessionManager: ObservableObject {
         self.globalDefaultFullOptions = defaultFull
         self.keepMenuBarResident = preferences.keepMenuBarResident
         self.autoMuteAdditionalWindows = preferences.autoMuteAdditionalWindows
+        self.returnToLauncherOnLastClose = preferences.returnToLauncherOnLastClose
         self.clipboard = clipboard ?? ClipboardManager()
         self.launcher = launcher
         screenshotCopyOnly = defaults.bool(forKey: "MetalCast.Pref.screenshotCopyOnly")
@@ -304,33 +308,33 @@ public final class SessionManager: ObservableObject {
         if groupControlEnabled && groupControlLeaderID == leader.id {
             groupControlEnabled = false
             groupControlLeaderID = nil
-            leader.mirrorWindowController?.mtkView.showFeedback("已关闭群控同步")
+            leader.activeMTKView?.showFeedback("已关闭群控同步")
             return
         }
         guard leader.canControl else {
-            leader.mirrorWindowController?.mtkView.showFeedback("当前窗口只读或未就绪，无法作为群控主控")
+            leader.activeMTKView?.showFeedback("当前窗口只读或未就绪，无法作为群控主控")
             return
         }
         let followers = orderedSessions.filter { $0.id != leader.id && $0.canControl }
         groupControlEnabled = true
         groupControlLeaderID = leader.id
-        leader.mirrorWindowController?.mtkView.showFeedback("已开启群控同步（\(followers.count) 个跟随窗口）", symbolName: "person.2.wave.2")
+        leader.activeMTKView?.showFeedback("已开启群控同步（\(followers.count) 个跟随窗口）", symbolName: "person.2.wave.2")
     }
 
     func broadcastGroupAction(_ action: GroupControlAction, from leader: MirrorSession) {
         guard groupControlEnabled, groupControlLeaderID == leader.id else { return }
         let followers = orderedSessions.filter { $0.id != leader.id && $0.canControl }
         for target in followers {
-            guard let wc = target.mirrorWindowController else { continue }
+            guard let ws = target.workspace else { continue }
             switch action {
-            case .back: wc.mtkView.inputController.sendBack()
-            case .home: wc.mtkView.inputController.sendHome()
+            case .back: ws.mtkView.inputController.sendBack()
+            case .home: ws.mtkView.inputController.sendHome()
             case .screenPower(let off):
-                wc.mtkView.inputController.setScreenPower(on: !off)
-                wc.setScreenPowerVisual(isOff: off)
-            case .volumeUp: wc.mtkView.inputController.sendVolumeUp()
-            case .volumeDown: wc.mtkView.inputController.sendVolumeDown()
-            case .cleanBackground: wc.triggerCleanBackgroundFromGroup()
+                ws.mtkView.inputController.setScreenPower(on: !off)
+                ws.setScreenPowerVisual(isOff: off)
+            case .volumeUp: ws.mtkView.inputController.sendVolumeUp()
+            case .volumeDown: ws.mtkView.inputController.sendVolumeDown()
+            case .cleanBackground: ws.triggerCleanBackgroundFromGroup()
             }
         }
     }
@@ -640,6 +644,7 @@ public final class SessionManager: ObservableObject {
         appLists = appLists.filter { online.contains($0.key) }
         self.generation = generation
         self.devices = list
+        DeviceWorkspaceCoordinator.shared.syncConnectedDevices(list)
         if statusMessage.hasPrefix("扫描完成: 发现 ") {
             let onlineCount = list.filter { $0.state == .device }.count
             statusMessage = onlineCount > 0 ? "就绪 · 已连接 \(onlineCount) 台设备" : "扫描完成: 发现 \(list.count) 台设备"

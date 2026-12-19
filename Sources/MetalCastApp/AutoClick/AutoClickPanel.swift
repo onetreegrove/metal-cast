@@ -3,49 +3,7 @@ import MetalCastCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-@MainActor
-final class AutoClickPanelController: NSWindowController, NSWindowDelegate {
-    let model: AutoClickModel
-    init(model: AutoClickModel) {
-        self.model = model
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 630),
-            styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
-        panel.title = "连点器"
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.minSize = NSSize(width: 400, height: 470)
-        panel.contentViewController = NSHostingController(rootView: AutoClickPanelView(model: model))
-        super.init(window: panel)
-        panel.delegate = self
-    }
-    required init?(coder: NSCoder) { nil }
-    func present(nextTo mirror: NSWindow) {
-        guard let panel = window else { return }
-        panel.title = "连点器 · \(mirror.title)"
-        panel.appearance = AppAppearanceManager.shared.mode.nsAppearance
-        model.loadLibraryIfNeeded()
-        if panel.parent !== mirror { mirror.addChildWindow(panel, ordered: .above) }
-        align(to: mirror)
-        panel.makeKeyAndOrderFront(nil)
-    }
-    func align(to mirror: NSWindow) {
-        guard let panel = window, let screen = mirror.screen?.visibleFrame else { return }
-        let right = mirror.frame.maxX + 6
-        let left = mirror.frame.minX - panel.frame.width - 6
-        let x = right + panel.frame.width <= screen.maxX ? right : left
-        panel.setFrameTopLeftPoint(
-            NSPoint(
-                x: max(screen.minX, min(x, screen.maxX - panel.frame.width)),
-                y: min(screen.maxY, max(screen.minY + panel.frame.height, mirror.frame.maxY))))
-    }
-    func windowWillClose(_ notification: Notification) {
-        model.endPicking(commit: false)
-        if let window { window.parent?.removeChildWindow(window) }
-    }
-}
-
-private struct AutoClickPanelView: View {
+struct AutoClickPanelView: View {
     @ObservedObject var model: AutoClickModel
     @State private var search = ""
     @State private var selectedStep: Int?

@@ -196,6 +196,7 @@ struct MirrorPreferenceStore {
 
     static let keepMenuBarResidentKey = "MetalCast.Pref.keepMenuBarResident"
     static let autoMuteAdditionalWindowsKey = "MetalCast.Pref.autoMuteAdditionalWindows"
+    static let returnToLauncherOnLastCloseKey = "MetalCast.Pref.returnToLauncherOnLastClose"
 
     static let fullPrefix = "MetalCast.MirrorOptions.v1."
 
@@ -211,6 +212,11 @@ struct MirrorPreferenceStore {
     var autoMuteAdditionalWindows: Bool {
         get { defaults.object(forKey: Self.autoMuteAdditionalWindowsKey) as? Bool ?? true }
         nonmutating set { defaults.set(newValue, forKey: Self.autoMuteAdditionalWindowsKey) }
+    }
+
+    var returnToLauncherOnLastClose: Bool {
+        get { defaults.object(forKey: Self.returnToLauncherOnLastCloseKey) as? Bool ?? true }
+        nonmutating set { defaults.set(newValue, forKey: Self.returnToLauncherOnLastCloseKey) }
     }
 
     func legacyGlobalFull() -> MirrorLaunchOptions {

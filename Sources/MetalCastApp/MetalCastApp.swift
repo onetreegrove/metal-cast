@@ -22,8 +22,8 @@ struct MetalCastApp: App {
     }
 
     var body: some Scene {
-        Window("MetalCast 控制中心", id: AppDelegate.dashboardWindowID) {
-            DashboardView()
+        Window("MetalCast 设备", id: AppDelegate.dashboardWindowID) {
+            DeviceLauncherView(isPopover: false)
                 .environmentObject(preferences)
                 .onAppear {
                     appDelegate.registerDashboardOpener { [openWindow] in
@@ -33,7 +33,8 @@ struct MetalCastApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1180, height: 740)
+        .defaultSize(width: 382, height: 556)
+        .windowResizability(.contentMinSize)
 
         Settings {
             PreferencesView(navigation: preferences, session: .shared, appearance: .shared)
@@ -45,67 +46,40 @@ struct MetalCastApp: App {
         .defaultSize(width: 974, height: 626)
         .windowResizability(.contentSize)
 
-        MenuBarExtra("MetalCast", systemImage: "rectangle.on.rectangle") {
-            MenuBarMenuView {
-                appDelegate.registerDashboardOpener { [openWindow] in
-                    openWindow(id: AppDelegate.dashboardWindowID)
+        MenuBarExtra {
+            DeviceLauncherView(
+                isPopover: true,
+                onOpenMainWindow: {
+                    appDelegate.registerDashboardOpener { [openWindow] in
+                        openWindow(id: AppDelegate.dashboardWindowID)
+                    }
+                    appDelegate.openDashboard()
+                },
+                onDismissPopover: {
+                    appDelegate.dismissMenuBarPopover()
                 }
-                appDelegate.openDashboard()
-            }
+            )
+            .environmentObject(preferences)
+        } label: {
+            MenuBarStatusLabel()
         }
+        .menuBarExtraStyle(.window)
     }
 }
 
-private struct MenuBarMenuView: View {
+private struct MenuBarStatusLabel: View {
     @ObservedObject private var session = SessionManager.shared
-    @ObservedObject private var appCoordinator = AppManagerWindowCoordinator.shared
-    @ObservedObject private var fileCoordinator = FilePanelCoordinator.shared
-    let onOpenDashboard: () -> Void
+    @ObservedObject private var coordinator = DeviceWorkspaceCoordinator.shared
 
     var body: some View {
-        ForEach(session.orderedSessions) { mirror in
-            MirrorMenu(mirror: mirror)
-        }
-        if !session.sessions.isEmpty { Divider() }
-
-        Button("打开控制中心") {
-            onOpenDashboard()
-        }
-        PreferencesLink { Text("偏好设置…") }
-
-        if !appCoordinator.openDevices.isEmpty {
-            Divider()
-            ForEach(appCoordinator.openDevices) { device in
-                Button("应用管理 · \(device.mirrorTitle)") { appCoordinator.focus(device) }
+        let streamingCount = session.orderedSessions.filter(\.isStreaming).count
+        let isRecording = session.orderedSessions.contains(where: \.isRecordingVideo)
+        HStack(spacing: 3) {
+            Image(systemName: isRecording ? "record.circle.fill" : (streamingCount > 0 ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle"))
+            if !coordinator.openDeviceIDs.isEmpty {
+                Text("\(coordinator.openDeviceIDs.count)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
             }
-        }
-
-        let fileDevices = session.devices.filter { $0.state == .device && $0.transportId?.isEmpty == false }
-        if !fileDevices.isEmpty {
-            Divider()
-            ForEach(fileDevices) { device in
-                Button("文件管理 · \(device.mirrorTitle)") { fileCoordinator.openOrFocus(device: device) }
-            }
-        }
-
-        Divider()
-        Button("退出 MetalCast") {
-            NSApp.terminate(nil)
-        }
-    }
-}
-
-private struct MirrorMenu: View {
-    @ObservedObject var mirror: MirrorSession
-
-    var body: some View {
-        Menu("\(mirror.title) · \(mirror.phase.rawValue)") {
-            Button("显示投屏窗口") { mirror.focus() }.disabled(!mirror.isStreaming)
-            if mirror.autoClickActive {
-                Button("停止连点或录制") { mirror.stopAutoClick() }
-            }
-            Button(mirror.userStopTitle) { mirror.requestUserStop() }
-                .disabled(!mirror.canStop)
         }
     }
 }
@@ -168,7 +142,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func registerDashboardOpener(_ handler: @escaping @MainActor () -> Void) {
         openDashboardHandler = handler
-        FilePanelCoordinator.shared.showDashboard = { [weak self] in self?.openDashboard() }
+        FilePanelCoordinator.shared.openWorkspaceFiles = { device in
+            guard device.state == .device, device.transportId?.isEmpty == false else { return false }
+            DeviceWorkspaceCoordinator.shared.openOrFocus(device: device, tab: .files, autoStart: false)
+            return true
+        }
+        DeviceWorkspaceCoordinator.shared.hideLauncher = { [weak self] in
+            self?.hideDashboard()
+        }
+        DeviceWorkspaceCoordinator.shared.showLauncher = { [weak self] in
+            self?.openDashboard()
+        }
+    }
+
+    @MainActor
+    func hideDashboard() {
+        findDashboardWindow()?.orderOut(nil)
+    }
+
+    @MainActor
+    func dismissMenuBarPopover() {
+        for window in NSApp.windows where window.isVisible {
+            let className = NSStringFromClass(type(of: window))
+            if className.contains("MenuBarExtra") || className.contains("StatusBarWindow") {
+                window.performClose(nil)
+            }
+        }
     }
 
     @MainActor
@@ -228,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     private func isUserWindow(_ window: NSWindow) -> Bool {
-        if window is MirrorWindow || window.windowController is AppManagerWindowController {
+        if window.windowController is DeviceWorkspaceWindowController {
             return true
         }
         if window is NSPanel || window.sheetParent != nil || !window.canBecomeMain || window.level != .normal {
@@ -255,8 +254,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return NSApp.windows.first { window in
             isUserWindow(window)
-                && !(window is MirrorWindow)
-                && window.title == "MetalCast 控制中心"
+                && !(window.windowController is DeviceWorkspaceWindowController)
+                && window.title == "MetalCast 设备"
         }
     }
 

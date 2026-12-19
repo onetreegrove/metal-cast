@@ -214,8 +214,12 @@ public struct PreferencesView: View {
                               isOn: $session.keepMenuBarResident)
                     Divider().padding(.leading, 16)
                     toggleRow("新增投屏窗口默认静音",
-                              detail: "从第二个窗口开始在 Mac 上静音，可在窗口工具栏开启声音。",
+                              detail: "从第二个窗口开始在 Mac 上静音，可在窗口控制页开启声音。",
                               isOn: $session.autoMuteAdditionalWindows)
+                    Divider().padding(.leading, 16)
+                    toggleRow("关闭最后一个设备窗口后回到控制台",
+                              detail: "关闭则仅保留在菜单栏图标中，点击菜单栏可随时打开。",
+                              isOn: $session.returnToLauncherOnLastClose)
                 }
             }
         }

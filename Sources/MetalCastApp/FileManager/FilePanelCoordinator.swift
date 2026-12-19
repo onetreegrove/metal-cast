@@ -5,13 +5,7 @@ import MetalCastCore
 public final class FilePanelCoordinator: ObservableObject {
     public static let shared = FilePanelCoordinator()
 
-    struct Request: Identifiable {
-        let id = UUID()
-        let device: ADBDevice
-    }
-
-    @Published private(set) var request: Request?
-    var showDashboard: (() -> Void)?
+    var openWorkspaceFiles: ((ADBDevice) -> Bool)?
     private var activeServiceTaskIds: Set<UUID> = []
 
     // Keep transfers, selections and pending confirmations alive across tab and device changes.
@@ -56,14 +50,7 @@ public final class FilePanelCoordinator: ObservableObject {
 
     func openOrFocus(device: ADBDevice) {
         guard device.state == .device, device.transportId?.isEmpty == false else { return }
-        request = Request(device: device)
-        showDashboard?()
-    }
-
-    func takeRequest() -> ADBDevice? {
-        guard let request else { return nil }
-        self.request = nil
-        return request.device
+        _ = openWorkspaceFiles?(device)
     }
 
     func uploadDroppedFiles(_ urls: [URL], to device: ADBDevice, canContinue: @escaping () -> Bool) async {

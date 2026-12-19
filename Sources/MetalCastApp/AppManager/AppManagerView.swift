@@ -39,10 +39,8 @@ struct EmbeddedAppManager: View {
     }
 
     var body: some View {
-        AppManagerView(model: model, session: model.session, embedded: true, savedList: $list) {
-            AppManagerWindowCoordinator.shared.openOrFocus(model.device)
-        }
-        .onAppear { model.refresh(force: false) }
+        AppManagerView(model: model, session: model.session, embedded: true, savedList: $list)
+            .onAppear { model.refresh(force: false) }
     }
 }
 
@@ -51,7 +49,6 @@ struct AppManagerView: View {
     @ObservedObject var session: SessionManager
     var embedded: Bool = false
     var savedList: Binding<AppList>?
-    var onOpenStandalone: (() -> Void)? = nil
 
     @State private var localList = AppList()
     private var list: Binding<AppList> { savedList ?? $localList }
@@ -69,20 +66,11 @@ struct AppManagerView: View {
     var body: some View {
         let rows = AppList.rows(apps, type: list.wrappedValue.type, query: list.wrappedValue.query)
         VStack(spacing: 0) {
-            toolbar
+            toolbar(count: rows.count)
             notices
             contents(rows)
-            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-            if embedded {
-                Text("拖入 .apk 安装 · 显示 \(rows.count) 项")
-                    .font(.system(size: 11))
-                    .foregroundStyle(MCTheme.textTertiary)
-                    .monospacedDigit()
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(MCTheme.cardSubtle)
-            } else {
+            if !embedded {
+                Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
                 HStack(spacing: 8) {
                     Circle().fill(model.isConnected ? MCTheme.success : MCTheme.warning).frame(width: 7, height: 7)
                     Text(model.isConnected ? device.serial : "设备已断开或连接已变化")
@@ -99,7 +87,8 @@ struct AppManagerView: View {
         }
         .foregroundStyle(MCTheme.textPrimary)
         .background(embedded ? MCTheme.windowBackground : MCTheme.cardSurface)
-        .frame(minWidth: embedded ? nil : 760, minHeight: embedded ? nil : 470)
+        .frame(minWidth: embedded ? 0 : 760, maxWidth: .infinity, minHeight: embedded ? 0 : 470, maxHeight: .infinity)
+        .clipped()
         .overlay {
             if dropping {
                 RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
@@ -158,67 +147,70 @@ struct AppManagerView: View {
         .disabled(!model.canChange)
     }
 
-    private var toolbar: some View {
-        toolbarActions
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(embedded ? MCTheme.windowBackground : MCTheme.cardSurface)
-    }
-
-    private var toolbarActions: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12))
-                    .foregroundStyle(MCTheme.textTertiary)
-                TextField("搜索应用、包名或分身别名…", text: list.query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                if !list.wrappedValue.query.isEmpty {
-                    Button { list.wrappedValue.query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(MCTheme.textSecondary)
+    private func toolbar(count: Int) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MCTheme.textTertiary)
+                    TextField("搜索应用、包名或分身别名…", text: list.query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                    if !list.wrappedValue.query.isEmpty {
+                        Button { list.wrappedValue.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(MCTheme.textSecondary)
+                    }
                 }
-            }
-            .padding(.horizontal, 10)
-            .frame(minWidth: embedded ? 202 : nil)
-            .frame(height: 31)
-            .background(MCTheme.cardSurface, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                    .strokeBorder(MCTheme.border, lineWidth: 1)
-            )
+                .padding(.horizontal, 10)
+                .frame(minWidth: 0, maxWidth: .infinity)
+                .frame(height: 30)
+                .background(MCTheme.cardSurface, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .strokeBorder(MCTheme.border, lineWidth: 1)
+                )
 
-            Picker("应用类型", selection: list.type) {
-                ForEach(AppTypeFilter.allCases, id: \.self) { type in
-                    Text(type.rawValue).tag(type)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-            .help("筛选应用类型")
-
-            cloneProfileButton
-
-            Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                .help("刷新列表 (⌘R)")
-                .keyboardShortcut("r")
-                .disabled(model.busy || !model.isConnected)
-
-            if embedded, let onOpenStandalone {
-                Button(action: onOpenStandalone) {
-                    Image(systemName: "arrow.up.forward.square")
-                }
-                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                .help("在独立窗口中打开应用管理")
+                Button(action: model.chooseAPK) { Label("安装 APK", systemImage: "plus") }
+                    .buttonStyle(MCButtonStyle(.primary, compact: true))
+                    .fixedSize()
+                    .disabled(!model.canChange)
             }
 
-            Button(action: model.chooseAPK) { Label("安装 APK", systemImage: "plus") }
-                .buttonStyle(MCButtonStyle(.primary, compact: embedded))
+            HStack(spacing: 8) {
+                Picker("应用类型", selection: list.type) {
+                    ForEach(AppTypeFilter.allCases, id: \.self) { type in
+                        Text(type.rawValue).tag(type)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
                 .fixedSize()
-                .disabled(!model.canChange)
+                .help("筛选应用类型")
+
+                cloneProfileButton
+
+                Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
+                    .help("刷新列表 (⌘R)")
+                    .keyboardShortcut("r")
+                    .disabled(model.busy || !model.isConnected)
+
+                Spacer(minLength: 4)
+
+                Text("显示 \(count) 项 · 支持拖入 .apk")
+                    .font(.system(size: 11))
+                    .foregroundStyle(MCTheme.textTertiary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(embedded ? MCTheme.windowBackground : MCTheme.cardSurface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
         }
     }
 

@@ -132,7 +132,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var latestFormatDesc: CMVideoFormatDescription?
     private let telemetryAccumulator = StreamTelemetryAccumulator()
     var frameProgress: FrameProgress {
-        telemetryAccumulator.progress(presented: mirrorWindowController?.lastPresentation)
+        telemetryAccumulator.progress(presented: workspace?.lastPresentation)
     }
     private var startupLog = ServerStartupLog()
     let retryReason: VideoEncoderFailure?
@@ -150,7 +150,14 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var currentDecoder: VTDecoder?
     private var audioPlayer: AudioPlayer?
     private(set) var connection: ScrcpyConnection?
-    private(set) var mirrorWindowController: MirrorWindowController?
+    weak var workspace: DeviceWorkspaceWindowController?
+
+    var activeMTKView: MirrorMTKView? { workspace?.mtkView }
+    var activeHostWindow: NSWindow? { workspace?.window }
+    func setAutoClickActive(_ active: Bool) {
+        guard isCurrent, autoClickActive != active else { return }
+        autoClickActive = active
+    }
 
     var isStreaming: Bool { phase == .streaming }
     var restartPending: Bool { phase == .stopping && owner?.hasPendingRestart(self) == true }
@@ -158,7 +165,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     var isCurrent: Bool { phase != .stopping && owner?.isBound(self) == true }
     var canControl: Bool { isStreaming && isCurrent && !options.readOnlyMode }
     var isAudioAvailable: Bool { options.isAudioEnabled && audioPlayer != nil }
-    var isAlwaysOnTopActive: Bool { mirrorWindowController?.isAlwaysOnTop ?? liveOptions.alwaysOnTop }
+    var isAlwaysOnTopActive: Bool { workspace?.state.isAlwaysOnTop ?? liveOptions.alwaysOnTop }
     var activeKeyMapName: String? {
         guard liveOptions.keyMapEnabled, !options.readOnlyMode else { return nil }
         return KeyMapManager.shared.preset(for: liveOptions.presetID)?.shortTitle
@@ -188,7 +195,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
-    func stopAutoClick() { mirrorWindowController?.stopAutoClick() }
+    func stopAutoClick() { workspace?.stopAutoClick() }
 
     func applyLiveOptions(_ settings: MirrorLaunchOptions) {
         let previous = liveOptions
@@ -197,18 +204,18 @@ final class MirrorSession: ObservableObject, Identifiable {
         liveOptions.invertScroll = settings.invertScroll
         liveOptions.keyMapEnabled = settings.keyMapEnabled
         liveOptions.presetID = settings.presetID
-        mirrorWindowController?.applyLiveInputPreferences(rightClickAction: settings.rightClickAction, invertScroll: settings.invertScroll)
+        workspace?.applyLiveInputPreferences(rightClickAction: settings.rightClickAction, invertScroll: settings.invertScroll)
         if previous.presetID != settings.presetID || previous.keyMapEnabled != settings.keyMapEnabled {
             updateKeyMapProfile()
         }
     }
 
     func updateKeyMapProfile() {
-        guard !options.readOnlyMode, let window = mirrorWindowController else { return }
+        guard !options.readOnlyMode else { return }
         let library = KeyMapManager.shared
         let preset = liveOptions.keyMapEnabled ? library.preset(for: liveOptions.presetID) : nil
         let profile = preset.flatMap { library.loadProfile(from: $0.filePath) }
-        window.setKeyMapProfile(profile, name: preset?.displayName ?? "")
+        workspace?.setKeyMapProfile(profile, name: preset?.displayName ?? "")
     }
 
     func focusChanged(isKey: Bool) { owner?.focusChanged(self, isKey: isKey) }
@@ -237,7 +244,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard let audioPlayer else { return }
         audioPlayer.isMuted = isMuted
         audioStatus = isMuted ? "静音" : "开启"
-        mirrorWindowController?.syncAudioMutedUI(isMuted)
+        workspace?.syncAudioMutedUI(isMuted)
         updateStreamingStatus()
         owner?.objectWillChange.send()
     }
@@ -255,9 +262,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                     guard let self else { return }
                     switch result {
                     case .success(let url):
-                        self.mirrorWindowController?.mtkView.showFeedback("录屏已保存：\(url.lastPathComponent)", symbolName: "record.circle")
+                        self.activeMTKView?.showFeedback("录屏已保存：\(url.lastPathComponent)", symbolName: "record.circle")
                     case .failure(let error):
-                        self.mirrorWindowController?.mtkView.showFeedback("录屏结束：\(error.localizedDescription)")
+                        self.activeMTKView?.showFeedback("录屏结束：\(error.localizedDescription)")
                     }
                     self.owner?.objectWillChange.send()
                 }
@@ -265,7 +272,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             return
         }
         guard isStreaming, let formatDesc = latestFormatDesc else {
-            mirrorWindowController?.mtkView.showFeedback("视频流尚未就绪，暂无法录屏")
+            activeMTKView?.showFeedback("视频流尚未就绪，暂无法录屏")
             return
         }
         let dir = owner?.resolvedScreenshotDirectoryURL
@@ -278,10 +285,10 @@ final class MirrorSession: ObservableObject, Identifiable {
         do {
             try videoRecorder.start(outputURL: fileURL, formatDescription: formatDesc)
             isRecordingVideo = true
-            mirrorWindowController?.mtkView.showFeedback("开始录屏（等待关键帧…）", symbolName: "record.circle.fill")
+            activeMTKView?.showFeedback("开始录屏（等待关键帧…）", symbolName: "record.circle.fill")
             owner?.objectWillChange.send()
         } catch {
-            mirrorWindowController?.mtkView.showFeedback("录屏启动失败：\(error.localizedDescription)")
+            activeMTKView?.showFeedback("录屏启动失败：\(error.localizedDescription)")
         }
     }
 
@@ -294,22 +301,23 @@ final class MirrorSession: ObservableObject, Identifiable {
     func toggleLiveScreenPower() {
         guard canControl else { return }
         let nextOff = !isScreenOffState
-        mirrorWindowController?.setScreenPowerVisual(isOff: nextOff)
-        mirrorWindowController?.toolbarDidToggleScreenPower(nextOff)
+        workspace?.setScreenPower(isOff: nextOff)
     }
 
     func toggleLiveAlwaysOnTop() {
-        guard isStreaming, let controller = mirrorWindowController else { return }
-        let nextPin = !controller.isAlwaysOnTop
-        controller.setAlwaysOnTop(nextPin)
-        controller.mtkView.showFeedback(nextPin ? "窗口已置顶" : "已取消窗口置顶", symbolName: "pin.fill")
+        guard isStreaming, let workspace else { return }
+        workspace.toggleAlwaysOnTop()
         objectWillChange.send()
         owner?.objectWillChange.send()
     }
 
     func openLiveAutoClickPanel() {
-        guard isStreaming else { return }
-        mirrorWindowController?.toolbarDidToggleAutoClicker()
+        guard isStreaming, let workspace else { return }
+        if workspace.state.isInspectorCollapsed {
+            workspace.setInspectorCollapsed(false)
+        }
+        workspace.state.activeTab = .control
+        workspace.state.showingAutoClickEditor = true
     }
 
     /// Resolve the codec before constructing the parser, decoder or scrcpy arguments.
@@ -447,64 +455,46 @@ final class MirrorSession: ObservableObject, Identifiable {
             self.audioPlayer = localAudioPlayer
             self.connection = connection
 
-            let winController = MirrorWindowController(
-                serial: device.serial,
-                deviceName: title,
-                isReadOnly: options.readOnlyMode,
-                isAudioEnabled: options.isAudioEnabled,
-                layout: options.layout ?? .init()
-            )
-            self.mirrorWindowController = winController
-            winController.bind(to: self)
-            winController.setAlwaysOnTop(options.alwaysOnTop)
+            guard let ws = DeviceWorkspaceCoordinator.shared.ensureWorkspace(for: device) else {
+                stop(failure: "设备未处于可投屏状态")
+                return
+            }
+            self.workspace = ws
+            ws.bind(session: self)
+            ws.setAlwaysOnTop(options.alwaysOnTop)
             applyLiveOptions(liveOptions)
             updateKeyMapProfile()
-            guard winController.rendererReady else {
+            guard ws.rendererReady else {
                 stop(failure: "无法初始化 Metal 渲染器")
                 return
             }
-            winController.onAutoClickActivity = { [weak self] active in
-                guard let self, self.isCurrent, self.autoClickActive != active else { return }
-                self.autoClickActive = active
+            decoder.onPixelBuffer = { [weak ws] pixelBuffer in
+                ws?.renderFrame(pixelBuffer)
             }
-
-            winController.onClose = { [weak self] in
-                Task { @MainActor in
-                    guard let self, self.isCurrent else { return }
-                    self.stop()
-                }
-            }
-
-            decoder.onPixelBuffer = { [weak winController] pixelBuffer in
-                winController?.renderFrame(pixelBuffer)
-            }
-
             decoder.onFrameDecoded = { [weak self] latencyMs in
                 guard telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs) else { return }
                 Task { @MainActor [weak self] in
                     self?.receiveFirstFrame()
                 }
             }
-
-            parser.onFormatDescription = { [weak self, weak winController, weak decoder] formatDesc in
+            parser.onFormatDescription = { [weak self, weak ws, weak decoder] formatDesc in
                 let dim = CMVideoFormatDescriptionGetDimensions(formatDesc)
                 print("📐 [Session] 提取到视频格式描述: \(dim.width)x\(dim.height)")
                 telemetryAccumulator.recordResolution(width: Int(dim.width), height: Int(dim.height))
                 decoder?.updateFormatDescription(formatDesc)
                 DispatchQueue.main.async {
                     self?.latestFormatDesc = formatDesc
-                    winController?.updateResolution(width: Int(dim.width), height: Int(dim.height))
+                    ws?.updateResolution(width: Int(dim.width), height: Int(dim.height))
                 }
             }
-
-            winController.attachConnection(connection)
+            ws.attachConnection(connection)
 
             connection.onDeviceName = { [weak self] name, codec, w, h in
                 print("🎉 [Session] 成功握手设备: \(name) (\(codec), \(w)x\(h))")
                 telemetryAccumulator.recordResolution(width: w, height: h)
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent, w > 0, h > 0 else { return }
-                    self.mirrorWindowController?.updateResolution(width: w, height: h)
+                    self.workspace?.updateResolution(width: w, height: h)
                     self.finishStartupIfReady()
                 }
             }
@@ -522,7 +512,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                     self.audioStatus = "不可用"
                     self.audioPlayer?.stopAsync()
                     self.audioPlayer = nil
-                    self.mirrorWindowController?.setAudioUnavailable()
+                    self.workspace?.setAudioUnavailable()
                     if self.isStreaming { self.updateStreamingStatus() }
                 }
             }
@@ -603,10 +593,6 @@ final class MirrorSession: ObservableObject, Identifiable {
                     }
                     next.elapsedSeconds += 1
                     self.liveTelemetry = next
-                    if next.fps > 0 || next.bitrateMbps > 0 {
-                        let summary = String(format: "%.0ffps · %.1fMbps · %@", next.fps, next.bitrateMbps, next.codecName)
-                        self.mirrorWindowController?.updateTelemetrySummary(summary)
-                    }
                 }
             }
 
@@ -624,14 +610,10 @@ final class MirrorSession: ObservableObject, Identifiable {
         phase = .streaming
         updateStreamingStatus()
         if presentWindow, let owner {
-            let frames = owner.sessions.values.compactMap { other in
-                other !== self && other.isStreaming ? other.mirrorWindowController?.window?.frame : nil
-            }
-            mirrorWindowController?.avoidOverlap(with: frames)
             if owner.mayTakeFocus(self) {
                 focus()
             } else {
-                mirrorWindowController?.window?.orderFront(nil)
+                activeHostWindow?.orderFront(nil)
             }
         }
         guard canControl, let connection else { return }
@@ -639,7 +621,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             connection.sendControlMessage(.setScreenPower(on: false)) { [weak self] sent in
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent else { return }
-                    if sent { self.mirrorWindowController?.setScreenPowerVisual(isOff: true) }
+                    if sent { self.workspace?.setScreenPowerVisual(isOff: true) }
                     else { self.statusMessage = "发送熄屏指令失败" }
                 }
             }
@@ -651,16 +633,11 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
 
     func focus() {
-        guard isStreaming, let window = mirrorWindowController?.window else { return }
+        guard let workspace else { return }
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
-        mirrorWindowController?.showWindow(nil)
-        if window.isMiniaturized {
-            window.deminiaturize(nil)
-        }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        workspace.showAndFocus()
     }
 
     var userStopTitle: String {
@@ -692,12 +669,9 @@ final class MirrorSession: ObservableObject, Identifiable {
 
         audioPlayer?.stopAsync()
         audioPlayer = nil
-        let controller = mirrorWindowController
-        mirrorWindowController = nil
-        controller?.teardown()
-        if let window = controller?.window, window.isVisible || window.isMiniaturized {
-            controller?.close()
-        }
+        let ws = workspace
+        workspace = nil
+        ws?.unbind(session: self, failure: failure)
         closeStream()
         let process = activeProcess
         if let process, process.isRunning { process.terminate() }

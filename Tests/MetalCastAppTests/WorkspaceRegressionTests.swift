@@ -156,20 +156,22 @@ struct WorkspaceRegressionTests {
     @Test("File shortcuts target one device and preserve each panel's state without sharing reused transports")
     func filePanelRouting() {
         let coordinator = FilePanelCoordinator()
-        var opened = 0
-        coordinator.showDashboard = { opened += 1 }
+        var opened: [ADBDevice.ID] = []
+        coordinator.openWorkspaceFiles = { device in
+            opened.append(device.id)
+            return true
+        }
         let first = coordinator.model(for: a)
         first.currentComponents = [Data("Documents".utf8)]
         first.filterQuery = "invoice"
         first.isDrawerOpen = true
         coordinator.openOrFocus(device: b)
-        #expect(opened == 1 && coordinator.takeRequest()?.id == b.id)
-        #expect(coordinator.takeRequest() == nil)
+        #expect(opened == [b.id])
         #expect(coordinator.model(for: b).currentComponents.isEmpty)
         coordinator.openOrFocus(device: a)
         let restored = coordinator.model(for: a)
         #expect(restored === first && restored.filterQuery == "invoice" && restored.isDrawerOpen)
-        #expect(coordinator.takeRequest()?.id == a.id)
+        #expect(opened == [b.id, a.id])
 
         let reusedTransport = ADBDevice(serial: "A", state: .device, transportId: "99")
         let next = coordinator.model(for: reusedTransport)
