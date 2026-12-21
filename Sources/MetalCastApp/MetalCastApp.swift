@@ -295,7 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
         if !FilePanelCoordinator.shared.hasActiveWork {
-            if !SessionManager.shared.sessions.isEmpty {
+            if !SessionManager.shared.sessions.isEmpty || SessionManager.shared.hasPendingRecordings {
                 isCompletingTermination = true
                 Task { @MainActor in
                     await SessionManager.shared.stopAllAndAwaitCleanup(timeout: 2.0)

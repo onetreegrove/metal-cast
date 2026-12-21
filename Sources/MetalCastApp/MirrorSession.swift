@@ -151,6 +151,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var audioPlayer: AudioPlayer?
     private(set) var connection: ScrcpyConnection?
     weak var workspace: DeviceWorkspaceWindowController?
+    private var offscreenWorkspace: DeviceWorkspaceWindowController?
 
     var activeMTKView: MirrorMTKView? { workspace?.mtkView }
     var activeHostWindow: NSWindow? { workspace?.window }
@@ -254,21 +255,37 @@ final class MirrorSession: ObservableObject, Identifiable {
         setAudioMuted(!isAudioMuted)
     }
 
+    private var recordingFinish: Task<Void, Never>?
+
+    private func finishRecording() {
+        guard isRecordingVideo else { return }
+        isRecordingVideo = false
+        let recorder = videoRecorder
+        let finish = Task { @MainActor [weak self, weak owner] in
+            let result: Result<URL, Error> = await withCheckedContinuation { continuation in
+                recorder.stop { continuation.resume(returning: $0) }
+            }
+            let message: String
+            switch result {
+            case .success(let url): message = "录屏已保存：\(url.lastPathComponent)"
+            case .failure(let error): message = "录屏结束：\(error.localizedDescription)"
+            }
+            self?.recordingFinish = nil
+            self?.activeMTKView?.showFeedback(message, symbolName: "record.circle")
+            owner?.statusMessage = message
+            owner?.objectWillChange.send()
+        }
+        recordingFinish = finish
+        owner?.trackRecording(finish)
+    }
+
     func toggleVideoRecording() {
         if isRecordingVideo {
-            isRecordingVideo = false
-            videoRecorder.stop { [weak self] result in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    switch result {
-                    case .success(let url):
-                        self.activeMTKView?.showFeedback("录屏已保存：\(url.lastPathComponent)", symbolName: "record.circle")
-                    case .failure(let error):
-                        self.activeMTKView?.showFeedback("录屏结束：\(error.localizedDescription)")
-                    }
-                    self.owner?.objectWillChange.send()
-                }
-            }
+            finishRecording()
+            return
+        }
+        guard recordingFinish == nil else {
+            activeMTKView?.showFeedback("正在保存上一段录屏，请稍后再试")
             return
         }
         guard isStreaming, let formatDesc = latestFormatDesc else {
@@ -366,12 +383,17 @@ final class MirrorSession: ObservableObject, Identifiable {
         stop(failure: prefix + (failure?.message(codec: options.selectedCodec) ?? detail))
     }
 
-    func launch(presentWindow: Bool = true, powerOn: Bool = true) async {
+    func launch(presentWindow: Bool = true, powerOn: Bool = true, pushTimeout: TimeInterval = 15) async {
         self.presentWindow = presentWindow
         guard isCurrent, let clipboard = owner?.clipboard else { return }
         let launchControl = !options.readOnlyMode
         let launchClipboard = options.clipboardAllowed
         audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
+        startupTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(40))
+            guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
+            self.stop(failure: "准备投屏超时，请检查设备连接后重试")
+        }
         guard await prepareVideoCodec() else { return }
         let telemetryAccumulator = self.telemetryAccumulator
 
@@ -385,7 +407,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             let serverRemotePath = ADBManager.mirrorServerPath(id: id)
             didAttemptPush = true
             try await adb.pushServer(serial: device.serial, transportId: device.transportId,
-                                     localPath: serverLocalPath, remotePath: serverRemotePath)
+                                     localPath: serverLocalPath, remotePath: serverRemotePath, timeout: pushTimeout)
             guard isCurrent else { return }
 
             let scid = UInt32.random(in: 0x10000000...0x7FFFFFFF)
@@ -409,9 +431,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                 audioEnabled: options.isAudioEnabled,
                 controlEnabled: launchControl
             )
-            connection.onVideoData = { chunk in
+            connection.onVideoPacket = { chunk, pts in
                 telemetryAccumulator.recordVideoBytes(chunk.count)
-                parser.parsePacket(chunk)
+                parser.parsePacket(chunk, presentationTimeUs: pts)
             }
 
             if let audioP = localAudioPlayer {
@@ -452,12 +474,13 @@ final class MirrorSession: ObservableObject, Identifiable {
             self.audioPlayer = localAudioPlayer
             self.connection = connection
 
-            guard let ws = DeviceWorkspaceCoordinator.shared.ensureWorkspace(for: device) else {
+            guard let owner, isCurrent,
+                  let ws = owner.workspaces.ensureWorkspace(for: device, session: owner, presentWindow: presentWindow) else {
                 stop(failure: "设备未处于可投屏状态")
                 return
             }
-            self.workspace = ws
-            ws.bind(session: self)
+            if !presentWindow { offscreenWorkspace = ws }
+            if workspace !== ws { ws.bind(session: self) }
             ws.setAlwaysOnTop(options.alwaysOnTop)
             applyLiveOptions(liveOptions)
             updateKeyMapProfile()
@@ -465,8 +488,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 stop(failure: "无法初始化 Metal 渲染器")
                 return
             }
-            decoder.onPixelBuffer = { [weak ws] pixelBuffer in
-                ws?.renderFrame(pixelBuffer)
+            decoder.onPixelBuffer = { [weak ws, id] pixelBuffer in
+                ws?.renderFrame(pixelBuffer, sessionID: id)
             }
             decoder.onFrameDecoded = { [weak self] latencyMs in
                 guard telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs) else { return }
@@ -480,7 +503,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                 telemetryAccumulator.recordResolution(width: Int(dim.width), height: Int(dim.height))
                 decoder?.updateFormatDescription(formatDesc)
                 DispatchQueue.main.async {
-                    self?.latestFormatDesc = formatDesc
+                    guard let self, self.isCurrent, self.workspace === ws else { return }
+                    self.latestFormatDesc = formatDesc
                     ws?.updateResolution(width: Int(dim.width), height: Int(dim.height))
                 }
             }
@@ -524,6 +548,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             guard isCurrent else { return }
             connection.armChannelTimeout()
             statusMessage = "正在等待视频首帧和设备连接…"
+            startupTimeout?.cancel()
             startupTimeout = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(12))
                 guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
@@ -654,25 +679,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         guard phase != .stopping else { return }
         phase = .stopping
         let ws = workspace
-        if isRecordingVideo {
-            isRecordingVideo = false
-            let owner = self.owner
-            videoRecorder.stop { result in
-                Task { @MainActor in
-                    switch result {
-                    case .success(let url):
-                        let message = "录屏已保存：\(url.lastPathComponent)"
-                        ws?.mtkView.showFeedback(message, symbolName: "record.circle")
-                        owner?.statusMessage = message
-                    case .failure(let error):
-                        let message = "录屏结束：\(error.localizedDescription)"
-                        ws?.mtkView.showFeedback(message)
-                        owner?.statusMessage = message
-                    }
-                    owner?.objectWillChange.send()
-                }
-            }
-        }
+        finishRecording()
         hasControlChannel = false
         let launch = launchTask
         launchTask = nil
@@ -683,6 +690,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         audioPlayer?.stopAsync()
         audioPlayer = nil
         workspace = nil
+        offscreenWorkspace = nil
         ws?.unbind(session: self, failure: failure)
         closeStream()
         let process = activeProcess
@@ -708,6 +716,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 do { try await adb.removeMirrorServer(from: device, id: id) }
                 catch { print("[Mirror] 清理服务文件失败: \(error.localizedDescription)") }
             }
+            await recordingFinish?.value
             owner?.didFinish(self, failure: failure)
             cleanupTask = nil
         }

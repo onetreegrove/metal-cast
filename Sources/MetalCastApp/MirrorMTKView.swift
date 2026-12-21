@@ -10,6 +10,17 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
 
     weak var mirror: MirrorSession?
 
+    func releaseInputFocus() {
+        gameInputController.deactivateGameMode()
+        endManualInput()
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        releaseInputFocus()
+        return true
+    }
+
     func endManualInput() {
         inputController.releaseManualTouch()
         markedTextStorage = ""

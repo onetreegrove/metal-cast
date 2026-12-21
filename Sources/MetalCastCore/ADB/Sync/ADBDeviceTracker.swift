@@ -14,7 +14,14 @@ public actor ADBDeviceTracker {
     private let reconnectDelayNanoseconds: UInt64
 
     private var serverGeneration: UInt64 = 0
-    private var latestDevices: [ADBDevice] = []
+    private var revision: UInt64 = 0
+    private var latestDevices: [ADBDevice] = [] {
+        didSet { revision &+= 1 }
+    }
+
+    public var snapshot: (generation: UInt64, revision: UInt64, devices: [ADBDevice]) {
+        (serverGeneration, revision, latestDevices)
+    }
     private var hasConnectedSnapshot = false
     private var trackTask: Task<Void, Never>?
     private var loopToken = UUID()
@@ -88,6 +95,7 @@ public actor ADBDeviceTracker {
 
     public func stop() {
         loopToken = UUID()
+        latestDevices = []
         trackTask?.cancel()
         trackTask = nil
         activeConnection?.close()
@@ -173,16 +181,27 @@ public actor ADBDeviceTracker {
 
     /// Performs a one-shot `host:devices-l` refresh using an independent Host Socket.
     public func refreshOnce() async throws -> (generation: UInt64, devices: [ADBDevice]) {
+        let baseline = snapshot
         let (conn, didStart) = try await ADBSocketConnection.connectWithAutoStart(
             endpoint: endpoint,
             starter: starter,
             timeout: handshakeTimeout
         )
         defer { conn.close() }
+        guard baseline.generation == serverGeneration, baseline.revision == revision else {
+            return (serverGeneration, latestDevices)
+        }
         if didStart || (serverGeneration == 0 && trackTask == nil) {
             serverGeneration += 1
+            latestDevices = []
         }
+        let expectedGeneration = serverGeneration
+        let expectedRevision = revision
         let devices = try await conn.listDevicesLong(timeout: handshakeTimeout)
+        try Task.checkCancellation()
+        guard expectedGeneration == serverGeneration, expectedRevision == revision else {
+            return (serverGeneration, latestDevices)
+        }
         latestDevices = devices
         return (serverGeneration, devices)
     }
@@ -277,6 +296,8 @@ public actor ADBDeviceTracker {
                 throw ADBFileError.protocolError(stage: "track-devices-l", detail: "设备清单非有效 UTF-8")
             }
             let devices = ADBSocketConnection.parseDeviceListPayload(text)
+            try Task.checkCancellation()
+            guard generation == serverGeneration else { return }
             latestDevices = devices
             resolveInitialWaiters(generation: generation, devices: devices)
             broadcast(.snapshot(generation: generation, devices: devices, usedFallbackTrack: false))
@@ -311,6 +332,8 @@ public actor ADBDeviceTracker {
             defer { detailConn.close() }
             try await detailConn.connect(timeout: handshakeTimeout)
             let devices = try await detailConn.listDevicesLong(timeout: handshakeTimeout)
+            try Task.checkCancellation()
+            guard generation == serverGeneration else { return }
             latestDevices = devices
             resolveInitialWaiters(generation: generation, devices: devices)
             broadcast(.snapshot(generation: generation, devices: devices, usedFallbackTrack: true))

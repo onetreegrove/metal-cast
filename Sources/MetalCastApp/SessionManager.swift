@@ -3,7 +3,9 @@ import MetalCastCore
 
 @MainActor
 public final class SessionManager: ObservableObject {
-    public static let shared = SessionManager()
+    public static let shared = SessionManager(workspaces: .shared)
+    let workspaces: DeviceWorkspaceCoordinator
+    lazy var filePanels: FilePanelCoordinator = workspaces === DeviceWorkspaceCoordinator.shared ? .shared : FilePanelCoordinator()
 
     @Published public var devices: [ADBDevice] = []
     @Published public var selectedDevice: ADBDevice? {
@@ -65,6 +67,15 @@ public final class SessionManager: ObservableObject {
     private var loadingOptions = false
     let preferences: MirrorPreferenceStore
     let appService: ADBManager
+    private let taskPanels = NSHashTable<TaskSwitcherModel>.weakObjects()
+
+    func registerTaskPanel(_ model: TaskSwitcherModel) {
+        taskPanels.add(model)
+    }
+
+    private func syncTaskPanels() {
+        for model in taskPanels.allObjects { model.syncBinding() }
+    }
     private let launcher: @MainActor (MirrorSession) async -> Void
     let clipboard: ClipboardManager
     private(set) var generation: UInt64?
@@ -135,9 +146,11 @@ public final class SessionManager: ObservableObject {
     private var isStartingTracking = false
 
     init(defaults: UserDefaults = .standard, clipboard: ClipboardManager? = nil, appService: ADBManager = .shared,
+         workspaces: DeviceWorkspaceCoordinator? = nil,
          launcher: @escaping @MainActor (MirrorSession) async -> Void = { await $0.launch() }) {
         self.preferences = MirrorPreferenceStore(defaults: defaults)
         self.appService = appService
+        self.workspaces = workspaces ?? DeviceWorkspaceCoordinator()
         let defaultFull = preferences.load(for: nil)
         self.options = defaultFull
         self.globalDefaultFullOptions = defaultFull
@@ -161,6 +174,7 @@ public final class SessionManager: ObservableObject {
     }
 
     private func reconcileRunningSessions(on device: ADBDevice, with target: MirrorLaunchOptions) {
+        syncTaskPanels()
         for mirror in sessions(for: device) {
             if needsStop(mirror, for: target) {
                 mirror.stop()
@@ -203,6 +217,7 @@ public final class SessionManager: ObservableObject {
         globalDefaultFullOptions = preferences.load(for: nil)
         options = preferences.load(for: selectedDevice)
         loadingOptions = false
+        syncTaskPanels()
         for mirror in orderedSessions where mirror.isCurrent {
             mirror.applyLiveOptions(preferences.load(for: mirror.device))
         }
@@ -488,6 +503,7 @@ public final class SessionManager: ObservableObject {
         failures[device.id] = nil
         if retry == nil || latestFocusRequest == retry?.previous.id { latestFocusRequest = mirror.id }
         sessions[device.id] = mirror
+        workspaces.controller(for: device)?.bind(session: mirror)
         updateClipboardOwner()
         mirror.start(using: launcher)
     }
@@ -551,6 +567,7 @@ public final class SessionManager: ObservableObject {
         }
         if focusedID == mirror.id { focusedID = nil }
         sessions.removeValue(forKey: mirror.key)
+        syncTaskPanels()
         if let failure {
             failures[mirror.device.id] = failure
         }
@@ -567,12 +584,26 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    private var pendingRecordings: [UUID: Task<Void, Never>] = [:]
+    var hasPendingRecordings: Bool { !pendingRecordings.isEmpty }
+
+    func trackRecording(_ finish: Task<Void, Never>) {
+        let id = UUID()
+        pendingRecordings[id] = finish
+        Task { [weak self] in
+            await finish.value
+            self?.pendingRecordings[id] = nil
+        }
+    }
+
     func stopAllAndAwaitCleanup(timeout: TimeInterval = 2) async {
         terminating = true
         discardEncoderProbes(except: [])
         clipboard.setOwner(nil)
         let deadline = ContinuousClock.now + .seconds(timeout)
         for mirror in Array(sessions.values) { mirror.stop() }
+        // The ADB deadline must never cut short a writer that is sealing an MP4.
+        for finish in Array(pendingRecordings.values) { await finish.value }
         // All cleanup tasks run concurrently. Never multiply the quit budget by device count.
         while !sessions.isEmpty && ContinuousClock.now < deadline && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 20_000_000)
@@ -593,11 +624,10 @@ public final class SessionManager: ObservableObject {
             trackingTask = Task { [weak self] in
                 for await event in stream {
                     guard let self else { break }
-                    switch event {
-                    case .snapshot(let generation, let list, _):
-                        self.applyDeviceList(list, generation: generation)
-                    case .disconnected(let generation, let reason):
-                        self.applyDeviceList([], generation: generation)
+                    let latest = await tracker.snapshot
+                    guard self.applySnapshot(latest) else { continue }
+                    if case .disconnected(let generation, let reason) = event,
+                       generation == latest.generation, latest.devices.isEmpty {
                         self.statusMessage = "ADB 设备跟踪已断开: \(reason)"
                     }
                 }
@@ -611,16 +641,16 @@ public final class SessionManager: ObservableObject {
         await startDeviceTrackingIfNeeded()
         do {
             let list: [ADBDevice]
-            var currentGeneration: UInt64?
             if let tracker = deviceTracker {
                 _ = try await tracker.waitForInitialSnapshot()
-                let snapshot = try await tracker.refreshOnce()
-                currentGeneration = snapshot.generation
-                list = snapshot.devices
+                _ = try await tracker.refreshOnce()
+                let latest = await tracker.snapshot
+                guard applySnapshot(latest) else { return }
+                list = latest.devices
             } else {
-                list = try await ADBManager.shared.getDevices()
+                list = try await appService.getDevices()
+                applyDeviceList(list, generation: nil)
             }
-            applyDeviceList(list, generation: currentGeneration)
             if updateStatusMessage {
                 self.statusMessage = "扫描完成: 发现 \(list.count) 台设备"
             }
@@ -634,6 +664,19 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    private var appliedRevision: UInt64 = 0
+
+    @discardableResult
+    func applySnapshot(_ snapshot: (generation: UInt64, revision: UInt64, devices: [ADBDevice])) -> Bool {
+        if let generation {
+            guard snapshot.generation > generation ||
+                (snapshot.generation == generation && snapshot.revision >= appliedRevision) else { return false }
+        }
+        appliedRevision = snapshot.revision
+        applyDeviceList(snapshot.devices, generation: snapshot.generation)
+        return true
+    }
+
     func applyDeviceList(_ list: [ADBDevice], generation: UInt64?) {
         if let previous = self.generation {
             guard let generation, generation >= previous else { return }
@@ -644,7 +687,9 @@ public final class SessionManager: ObservableObject {
         appLists = appLists.filter { online.contains($0.key) }
         self.generation = generation
         self.devices = list
-        DeviceWorkspaceCoordinator.shared.syncConnectedDevices(list)
+        syncTaskPanels()
+        workspaces.syncConnectedDevices(list)
+        filePanels.discardDisconnectedDevices(list)
         if statusMessage.hasPrefix("扫描完成: 发现 ") {
             let onlineCount = list.filter { $0.state == .device }.count
             statusMessage = onlineCount > 0 ? "就绪 · 已连接 \(onlineCount) 台设备" : "扫描完成: 发现 \(list.count) 台设备"

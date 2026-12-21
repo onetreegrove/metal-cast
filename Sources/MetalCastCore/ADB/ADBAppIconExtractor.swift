@@ -311,25 +311,25 @@ extension ADBManager {
               !apkPath.contains("'"),
               !apkPath.contains("\n") else { return nil }
 
-        guard let manifest = await runBinaryUnzip(tid: tid, apkPath: apkPath, entry: "AndroidManifest.xml", maxBytes: 4 * 1024 * 1024),
+        guard let manifest = await runBinaryUnzip(device: device, tid: tid, apkPath: apkPath, entry: "AndroidManifest.xml", maxBytes: 4 * 1024 * 1024),
               let iconResID = APKIconParser.parseApplicationIconResID(manifestData: manifest),
-              let arsc = await runBinaryUnzip(tid: tid, apkPath: apkPath, entry: "resources.arsc", maxBytes: 16 * 1024 * 1024) else {
+              let arsc = await runBinaryUnzip(device: device, tid: tid, apkPath: apkPath, entry: "resources.arsc", maxBytes: 16 * 1024 * 1024) else {
             return nil
         }
 
         let candidates = APKIconParser.resolveResourcePaths(arscData: arsc, resID: iconResID)
         for path in candidates where !path.lowercased().hasSuffix(".xml") {
-            if let img = await runBinaryUnzip(tid: tid, apkPath: apkPath, entry: path, maxBytes: 2 * 1024 * 1024),
+            if let img = await runBinaryUnzip(device: device, tid: tid, apkPath: apkPath, entry: path, maxBytes: 2 * 1024 * 1024),
                !img.isEmpty {
                 return img
             }
         }
         for path in candidates where path.lowercased().hasSuffix(".xml") {
-            guard let xml = await runBinaryUnzip(tid: tid, apkPath: apkPath, entry: path, maxBytes: 128 * 1024),
+            guard let xml = await runBinaryUnzip(device: device, tid: tid, apkPath: apkPath, entry: path, maxBytes: 128 * 1024),
                   let fgResID = APKIconParser.parseAdaptiveIconForegroundResID(xmlData: xml) else { continue }
             let fgCandidates = APKIconParser.resolveResourcePaths(arscData: arsc, resID: fgResID)
             for fgPath in fgCandidates where !fgPath.lowercased().hasSuffix(".xml") {
-                if let img = await runBinaryUnzip(tid: tid, apkPath: apkPath, entry: fgPath, maxBytes: 2 * 1024 * 1024),
+                if let img = await runBinaryUnzip(device: device, tid: tid, apkPath: apkPath, entry: fgPath, maxBytes: 2 * 1024 * 1024),
                    !img.isEmpty {
                     return img
                 }
@@ -338,47 +338,18 @@ extension ADBManager {
         return nil
     }
 
-    private func runBinaryUnzip(tid: String, apkPath: String, entry: String, maxBytes: Int) async -> Data? {
-        guard !entry.contains("'"), !entry.contains("\n"),
-              let adbURL = try? ADBProcessRunner.shared.resolveExecutableAdbURL() else { return nil }
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let proc = Process()
-                proc.executableURL = adbURL
-                proc.arguments = ["-t", tid, "exec-out", "unzip", "-p", apkPath, entry]
-                let pipe = Pipe()
-                proc.standardOutput = pipe
-                proc.standardError = FileHandle.nullDevice
-                let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-                timer.schedule(deadline: .now() + 8)
-                timer.setEventHandler { if proc.isRunning { proc.terminate() } }
-                timer.resume()
-                defer { timer.cancel() }
-                do {
-                    try proc.run()
-                } catch {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let handle = pipe.fileHandleForReading
-                var collected = Data()
-                while true {
-                    let chunk = handle.readData(ofLength: 65_536)
-                    if chunk.isEmpty { break }
-                    collected.append(chunk)
-                    if collected.count > maxBytes {
-                        if proc.isRunning { proc.terminate() }
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                }
-                proc.waitUntilExit()
-                guard proc.terminationStatus == 0, !collected.isEmpty else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                continuation.resume(returning: collected)
-            }
+    private func runBinaryUnzip(device: ADBDevice, tid: String, apkPath: String, entry: String, maxBytes: Int) async -> Data? {
+        guard !entry.contains("'"), !entry.contains("\n"), !Task.isCancelled else { return nil }
+        do {
+            try await validateAppBinding(device, transport: tid)
+            let result = try await runner.runBinary(
+                args: ["-t", tid, "exec-out", "unzip", "-p", apkPath, entry],
+                timeout: 8, maxOutputBytes: maxBytes + 1
+            )
+            guard result.exitCode == 0, !result.stdout.isEmpty, result.stdout.count <= maxBytes else { return nil }
+            return result.stdout
+        } catch {
+            return nil
         }
     }
 }

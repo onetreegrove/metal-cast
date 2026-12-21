@@ -372,9 +372,10 @@ private struct AppManagerRow: View {
         .frame(height: 52)
         .background(hovering ? MCTheme.hoverFill : Color.clear)
         .contentShape(Rectangle())
-        .onAppear {
-            if app.canLaunch {
-                iconCache.loadIfNeeded(packageName: app.packageName, versionCode: app.versionCode, user: app.space.user, device: model.device)
+        .task(id: "\(app.id)-\(app.versionCode ?? "")") {
+            if app.canLaunch && model.isConnected {
+                await iconCache.loadIfNeeded(packageName: app.packageName, versionCode: app.versionCode, user: app.space.user,
+                                             device: model.device, adb: model.iconService)
             }
         }
         .onHover { hovering = $0 }

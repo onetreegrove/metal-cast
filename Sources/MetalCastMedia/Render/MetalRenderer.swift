@@ -155,6 +155,7 @@ public final class MetalRenderer: NSObject, MTKViewDelegate, @unchecked Sendable
     public func clear() {
         lock.lock()
         latestPixelBuffer = nil
+        lastPresented = nil
         needsDisplayPending = false
         lock.unlock()
 

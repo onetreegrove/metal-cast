@@ -64,7 +64,8 @@ struct VideoEncoderTests {
             ;;
           *video_codec=h265*) echo '[server] ERROR: Capture/encoding error: java.lang.IllegalArgumentException: null' >&2; exit 1 ;;
           *video_codec=h264*) echo '[server] ERROR: MediaCodec$CodecException: ERROR_INSUFFICIENT_RESOURCE' >&2; exit 1 ;;
-          *" push "*|*" shell rm "*|*" reverse "*) exit 0 ;;
+          *" push "*) if [ -f stalled ]; then exec /bin/sleep 4; fi; exit 0 ;;
+          *" shell rm "*|*" reverse "*) exit 0 ;;
           *) exit 1 ;;
         esac
         """
@@ -260,6 +261,25 @@ struct VideoEncoderTests {
             manager.stopSessions(for: phone)
             await stopped.cleanupTask?.value
             #expect(manager.sessions.isEmpty)
+        }
+    }
+
+    @Test func stalledPushReleasesSessionAndCleansUp() async throws {
+        try await withManager { manager, dir in
+            _ = await manager.detectVideoEncoders(for: phone)
+            try Data().write(to: dir.appendingPathComponent("stalled"))
+            manager.startOrFocus(device: phone)
+            let mirror = try #require(manager.session(for: phone))
+            let start = ContinuousClock.now
+            await mirror.launch(presentWindow: false, powerOn: false, pushTimeout: 0.1)
+            await mirror.cleanupTask?.value
+            #expect(ContinuousClock.now - start < .seconds(3))
+            #expect(manager.session(for: phone) == nil)
+            #expect(manager.failures[phone.id]?.contains("超时") == true)
+            let calls = try String(contentsOf: dir.appendingPathComponent("commands"))
+            #expect(calls.contains("shell rm -f \(ADBManager.mirrorServerPath(id: mirror.id))"))
+            manager.startOrFocus(device: phone)
+            #expect(manager.session(for: phone)?.isCurrent == true)
         }
     }
 

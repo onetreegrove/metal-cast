@@ -10,10 +10,33 @@ public actor ADBManager {
     public static let wifiPairTimeout: TimeInterval = 15.0
     public static let scrcpyVersion = "4.1"
 
-    private let runner: ADBProcessRunner
+    let runner: ADBProcessRunner
+    private let validateTarget: (@MainActor @Sendable (ADBDevice) -> Bool)?
 
-    public init(runner: ADBProcessRunner = .shared) {
+    public init(runner: ADBProcessRunner = .shared,
+                validateTarget: (@MainActor @Sendable (ADBDevice) -> Bool)? = nil) {
         self.runner = runner
+        self.validateTarget = validateTarget
+    }
+
+    /// A panel may outlive its transport. Recheck at each command boundary, including
+    /// the second half of restart and any command issued after a launcher lookup.
+    public nonisolated func scoped(to validate: @escaping @MainActor @Sendable (ADBDevice) -> Bool) -> ADBManager {
+        ADBManager(runner: runner, validateTarget: validate)
+    }
+
+    func validateAppBinding(_ device: ADBDevice, transport: String) async throws {
+        try Task.checkCancellation()
+        guard let validateTarget else { return }
+        guard await validateTarget(device) else { throw CancellationError() }
+        let identity = try await runCommand(args: ["-t", transport, "get-serialno"], timeout: 3,
+                                            timeoutMessage: "校验设备身份超时")
+        try Task.checkCancellation()
+        guard identity.exitCode == 0,
+              identity.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == device.serial,
+              await validateTarget(device) else {
+            throw ADBError.commandFailed("设备连接或操作权限已变化")
+        }
     }
 
     nonisolated func runCommand(

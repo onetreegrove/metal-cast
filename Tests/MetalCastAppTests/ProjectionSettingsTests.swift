@@ -94,3 +94,19 @@ struct ProjectionSettingsTests {
         }
     }
 }
+
+extension ProjectionSettingsTests {
+    @Test func aliasOwnershipUsesWholeSerial() async throws {
+        try await withDevice { manager, _ in
+            let store = manager.preferences
+            let prefix = ADBDevice(serial: "10.0", state: .offline)
+            manager.setCopyAlias("offline", for: clone, on: prefix)
+            manager.setCopyAlias("online", for: clone, on: phone)
+            let plan = try await manager.scanProjectionSettings(only: [prefix.serial])
+            #expect(try await manager.cleanProjectionSettings(plan.items) == 1)
+            #expect(manager.copyAlias(for: clone, on: phone) == "online")
+            #expect(manager.copyAlias(for: clone, on: prefix) == nil)
+            #expect(store.projectionIndex().contains(phone.serial))
+        }
+    }
+}

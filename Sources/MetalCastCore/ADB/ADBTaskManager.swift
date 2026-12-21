@@ -83,7 +83,7 @@ public enum AndroidTaskParser {
                 let existing = result[index]
                 let better = (task.isForeground && !existing.isForeground) ||
                     (task.isRunning && !existing.isRunning && !existing.isForeground) ||
-                    (task.isRunning == existing.isRunning && task.lastActiveTime > existing.lastActiveTime)
+                    (task.isForeground == existing.isForeground && task.isRunning == existing.isRunning && task.lastActiveTime > existing.lastActiveTime)
                 if better { result[index] = task }
             } else {
                 byKey[task.id] = result.count

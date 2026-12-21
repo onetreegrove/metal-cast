@@ -4,7 +4,7 @@ import MetalCastCore
 
 @MainActor
 public final class FileManagerViewModel: ObservableObject {
-    public enum SortColumn: String, CaseIterable {
+    public enum SortColumn: String, CaseIterable, Sendable {
         case name, kind, size, mtime
 
         var title: String {
@@ -111,10 +111,7 @@ public final class FileManagerViewModel: ObservableObject {
     }
     @Published private(set) var visibleEntries: [ADBRemoteEntry] = []
     @Published public var rawEntries: [ADBRemoteEntry] = [] {
-        didSet {
-            rebuildSortedEntries()
-            rebuildSelectionFlags()
-        }
+        didSet { rebuildSortedEntries() }
     }
     @Published public private(set) var sortedEntries: [ADBRemoteEntry] = [] {
         didSet { rebuildVisibleEntries() }
@@ -137,7 +134,16 @@ public final class FileManagerViewModel: ObservableObject {
     @Published public var viewState: ViewState = .loading
     @Published public private(set) var isOpeningSession: Bool = false
 
-    @Published public var tasks: [ADBFileTaskSnapshot] = []
+    var onIdle: (() -> Void)?
+    private func checkIdle() {
+        guard let onIdle, !hasActiveOrCommittingWork else { return }
+        self.onIdle = nil
+        onIdle()
+    }
+
+    @Published public var tasks: [ADBFileTaskSnapshot] = [] {
+        didSet { checkIdle() }
+    }
     @Published public var ledgerEntries: [ADBLedgerEntry] = []
     @Published public var globalActiveTransferSlots: Int = 0
     @Published public var isDrawerOpen: Bool = false
@@ -145,11 +151,13 @@ public final class FileManagerViewModel: ObservableObject {
     @Published public var bannerMessage: String?
 
     @Published public var activeSheet: ActiveSheet?
-    @Published private(set) var editingName = false
+    @Published private(set) var editingName = false { didSet { checkIdle() } }
 
     private let fileService: ADBFileService
     private var eventStreamTask: Task<Void, Never>?
     private var browseTask: Task<Void, Never>?
+    private var sortTask: Task<Void, Never>?
+    private var sortRevision: UInt64 = 0
     private var sessionOpenTask: Task<Void, Never>?
     private var silentReloadDebounceTask: Task<Void, Never>?
     private var currentRequestId: UUID = UUID()
@@ -166,6 +174,7 @@ public final class FileManagerViewModel: ObservableObject {
 
     deinit {
         eventStreamTask?.cancel()
+        sortTask?.cancel()
         browseTask?.cancel()
         sessionOpenTask?.cancel()
         silentReloadDebounceTask?.cancel()
@@ -177,7 +186,43 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     private func rebuildSortedEntries() {
-        sortedEntries = rawEntries.sorted { lhs, rhs in
+        sortTask?.cancel()
+        sortTask = nil
+        sortRevision &+= 1
+        let revision = sortRevision
+        let entries = rawEntries, column = sortColumn, ascending = sortAscending
+        if entries.count <= 200 {
+            sortedEntries = Self.sorted(entries, column, ascending)
+            return
+        }
+        let request = currentRequestId
+        let session = sessionSnapshot?.sessionId
+        sortTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = await Self.sortOffMain(entries, column, ascending)
+            guard let self, !Task.isCancelled, revision == self.sortRevision,
+                  request == self.currentRequestId, session == self.sessionSnapshot?.sessionId else { return }
+            self.sortedEntries = result
+            self.sortTask = nil
+        }
+    }
+
+    func waitForSorting() async {
+        while let pending = sortTask, !Task.isCancelled {
+            let revision = sortRevision
+            await pending.value
+            if revision == sortRevision { break }
+        }
+    }
+
+    private nonisolated static func sortOffMain(_ entries: [ADBRemoteEntry], _ column: SortColumn,
+                                                _ ascending: Bool) async -> [ADBRemoteEntry] {
+        sorted(entries, column, ascending)
+    }
+
+    private nonisolated static func sorted(_ entries: [ADBRemoteEntry], _ sortColumn: SortColumn,
+                                           _ sortAscending: Bool) -> [ADBRemoteEntry] {
+        entries.sorted { lhs, rhs in
             let lhsDir = lhs.kind == .directory ? 0 : 1
             let rhsDir = rhs.kind == .directory ? 0 : 1
             if lhsDir != rhsDir {
@@ -226,13 +271,18 @@ public final class FileManagerViewModel: ObservableObject {
         visibleEntries = term.isEmpty ? sortedEntries : sortedEntries.filter {
             $0.displayName.localizedCaseInsensitiveContains(term)
         }
+        // Filtering always uses the current query, even if it changed during the sort.
+        guard !selectedEntryIds.isEmpty || selectionAnchorId != nil else {
+            hasOperableSelection = false
+            return
+        }
         let ids = Set(visibleEntries.map(\.id))
         selectedEntryIds.formIntersection(ids)
         if let anchor = selectionAnchorId, !ids.contains(anchor) { selectionAnchorId = nil }
     }
 
     private func rebuildSelectionFlags() {
-        hasOperableSelection = visibleEntries.contains {
+        hasOperableSelection = !selectedEntryIds.isEmpty && visibleEntries.contains {
             selectedEntryIds.contains($0.id) &&
             $0.kind == .regular &&
             !$0.isRestricted &&
@@ -555,6 +605,24 @@ public final class FileManagerViewModel: ObservableObject {
         selectedEntryIds = operableIDs
     }
 
+    /// Show the first page immediately. Coalesce large local bursts but keep
+    /// providing progress for slow transports. The final empty marker is not data.
+    struct ListingBuffer {
+        private var entries: [ADBRemoteEntry] = []
+        private var lastCount: Int?
+        private var nextUpdate: ContinuousClock.Instant?
+
+        mutating func append(_ batch: [ADBRemoteEntry], final: Bool, silent: Bool,
+                             now: ContinuousClock.Instant = .now) -> [ADBRemoteEntry]? {
+            entries.append(contentsOf: batch)
+            guard final || (!silent && !entries.isEmpty && now >= (nextUpdate ?? now)),
+                  lastCount != entries.count else { return nil }
+            lastCount = entries.count
+            nextUpdate = now + .milliseconds(250)
+            return entries
+        }
+    }
+
     public func loadCurrentDirectory(silent: Bool = false) async {
         guard let snap = sessionSnapshot else { return }
         browseTask?.cancel()
@@ -582,7 +650,7 @@ public final class FileManagerViewModel: ObservableObject {
         }
 
         browseTask = Task { [weak self] in
-            var buffer: [ADBRemoteEntry] = []
+            var buffer = ListingBuffer()
             do {
                 for try await batch in stream {
                     guard let self,
@@ -591,19 +659,16 @@ public final class FileManagerViewModel: ObservableObject {
                           self.sessionSnapshot?.sessionId == batch.sessionId else {
                         return
                     }
-                    if !batch.entries.isEmpty {
-                        buffer.append(contentsOf: batch.entries)
-                        if !silent {
-                            self.rawEntries = buffer
-                            self.viewState = .normal
-                        }
+                    if let snapshot = buffer.append(batch.entries, final: batch.isFinal, silent: silent) {
+                        self.rawEntries = snapshot
+                        if !batch.isFinal { self.viewState = .normal }
                     }
                     if batch.isFinal {
+                        await self.waitForSorting()
+                        guard !Task.isCancelled, self.currentRequestId == requestId,
+                              self.sessionSnapshot?.sessionId == snap.sessionId else { return }
                         self.lastListingFinishedFinal = true
-                        self.rawEntries = buffer
-                        let validIds = Set(buffer.map(\.id))
-                        self.selectedEntryIds.formIntersection(validIds)
-                        self.viewState = buffer.isEmpty ? .empty : .normal
+                        self.viewState = self.rawEntries.isEmpty ? .empty : .normal
                     }
                 }
             } catch is CancellationError {
@@ -1088,7 +1153,9 @@ public final class FileManagerViewModel: ObservableObject {
 
     // MARK: - Display Helpers
 
-    public func entryKindLabel(_ entry: ADBRemoteEntry) -> String {
+    public func entryKindLabel(_ entry: ADBRemoteEntry) -> String { Self.entryKindLabel(entry) }
+
+    private nonisolated static func entryKindLabel(_ entry: ADBRemoteEntry) -> String {
         if entry.isRestricted { return "受限目录" }
         switch entry.kind {
         case .directory: return "文件夹"

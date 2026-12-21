@@ -51,6 +51,9 @@ public final class ADBProcessRunner: @unchecked Sendable {
             }
             return URL(fileURLWithPath: custom)
         }
+        guard ProcessInfo.processInfo.environment["METALCAST_OFFLINE_TESTS"] != "1" else {
+            throw ADBFileError.adbServerStartFailed("离线测试只允许显式注入模拟 ADB")
+        }
         if let cached, FileManager.default.isExecutableFile(atPath: cached.path) {
             return cached
         }
@@ -154,7 +157,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
 
     private final class RunState: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: CheckedContinuation<(exitCode: Int32, stdout: String, stderr: String), Error>?
+        private var continuation: CheckedContinuation<(exitCode: Int32, stdout: Data, stderr: Data), Error>?
         private var didFinish = false
         private var isCancelled = false
         private var hasLaunched = false
@@ -170,7 +173,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
         }
 
         func attach(
-            continuation: CheckedContinuation<(exitCode: Int32, stdout: String, stderr: String), Error>
+            continuation: CheckedContinuation<(exitCode: Int32, stdout: Data, stderr: Data), Error>
         ) -> Bool {
             lock.lock()
             defer { lock.unlock() }
@@ -224,7 +227,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
             }
         }
 
-        func complete() -> CheckedContinuation<(exitCode: Int32, stdout: String, stderr: String), Error>? {
+        func complete() -> CheckedContinuation<(exitCode: Int32, stdout: Data, stderr: Data), Error>? {
             lock.lock()
             defer { lock.unlock() }
             guard !didFinish else { return nil }
@@ -236,7 +239,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
             return cont
         }
 
-        func markCancelled() -> CheckedContinuation<(exitCode: Int32, stdout: String, stderr: String), Error>? {
+        func markCancelled() -> CheckedContinuation<(exitCode: Int32, stdout: Data, stderr: Data), Error>? {
             lock.lock()
             defer { lock.unlock() }
             isCancelled = true
@@ -278,6 +281,12 @@ public final class ADBProcessRunner: @unchecked Sendable {
         timeout: TimeInterval? = nil,
         maxOutputBytes: Int? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        let result = try await runBinary(args: args, endpoint: endpoint, timeout: timeout, maxOutputBytes: maxOutputBytes)
+        return (result.exitCode, String(decoding: result.stdout, as: UTF8.self), String(decoding: result.stderr, as: UTF8.self))
+    }
+
+    func runBinary(args: [String], endpoint: ADBServerEndpoint? = nil, timeout: TimeInterval?,
+                   maxOutputBytes: Int?) async throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
         try Task.checkCancellation()
 
         let config = try prepareProcessConfiguration(args: args, endpoint: endpoint)
@@ -349,9 +358,7 @@ public final class ADBProcessRunner: @unchecked Sendable {
                         state.cancelReadSources()
 
                         guard let cont = state.complete() else { return }
-                        let outStr = String(decoding: outBox.extract(), as: UTF8.self)
-                        let errStr = String(decoding: errBox.extract(), as: UTF8.self)
-                        cont.resume(returning: (terminatedProcess.terminationStatus, outStr, errStr))
+                        cont.resume(returning: (terminatedProcess.terminationStatus, outBox.extract(), errBox.extract()))
                     }
                 }
 

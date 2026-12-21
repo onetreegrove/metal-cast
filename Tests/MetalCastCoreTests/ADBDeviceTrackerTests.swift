@@ -167,3 +167,42 @@ struct ADBDeviceTrackerTests {
         #expect(captured?.1.first?.model == "Pixel_7")
     }
 }
+
+extension ADBDeviceTrackerTests {
+    @Test func staleRefreshCannotReplaceTrackedSnapshot() async throws {
+        let (requests, request) = AsyncStream<Void>.makeStream()
+        let (replies, reply) = AsyncStream<Void>.makeStream()
+        defer { request.finish(); reply.finish() }
+        let server = try await MockADBTCPServer { conn in
+            Task {
+                defer { conn.close() }
+                let req = try await conn.readHostRequest()
+                try await conn.send(Data("OKAY".utf8))
+                if req == "host:track-devices-l" {
+                    try await conn.send(MockADBTCPServer.MockConnection.hostFrame("A device transport_id:1\n"))
+                    for await _ in requests { break }
+                    try await conn.send(MockADBTCPServer.MockConnection.hostFrame("B device transport_id:2\n"))
+                    try await Task.sleep(for: .seconds(3))
+                } else if req == "host:devices-l" {
+                    request.yield()
+                    for await _ in replies { break }
+                    try await conn.send(MockADBTCPServer.MockConnection.hostFrame("A device transport_id:1\n"))
+                }
+            }
+        }
+        defer { server.stop() }
+        let tracker = ADBDeviceTracker(endpoint: try ADBServerEndpoint(port: server.port))
+        let initial = try await tracker.waitForInitialSnapshot()
+        #expect(initial.devices.first?.serial == "A")
+        let refresh = Task { try await tracker.refreshOnce() }
+        for _ in 0..<200 {
+            if await tracker.currentDevices.first?.serial == "B" { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await tracker.currentDevices.first?.serial == "B")
+        reply.yield()
+        #expect(try await refresh.value.devices.first?.serial == "B")
+        #expect(await tracker.currentDevices.first?.serial == "B")
+        await tracker.stop()
+    }
+}

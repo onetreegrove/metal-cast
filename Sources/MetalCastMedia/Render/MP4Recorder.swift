@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import Darwin
 
 /// Zero-reencode MP4 passthrough recorder fed directly from the scrcpy H.264/H.265 `CMSampleBuffer` stream.
 public final class MP4Recorder: @unchecked Sendable {
@@ -26,11 +27,10 @@ public final class MP4Recorder: @unchecked Sendable {
         var setupError: Error?
         queue.sync {
             if self.active { return }
+            let temporary = outputURL.deletingLastPathComponent()
+                .appendingPathComponent(".MetalCast-\(UUID().uuidString).mp4")
             do {
-                if FileManager.default.fileExists(atPath: outputURL.path) {
-                    try FileManager.default.removeItem(at: outputURL)
-                }
-                let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+                let writer = try AVAssetWriter(outputURL: temporary, fileType: .mp4)
                 let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formatDescription)
                 input.expectsMediaDataInRealTime = true
                 guard writer.canAdd(input) else {
@@ -52,6 +52,7 @@ public final class MP4Recorder: @unchecked Sendable {
                 self.active = true
                 self.lock.unlock()
             } catch {
+                try? FileManager.default.removeItem(at: temporary)
                 setupError = error
             }
         }
@@ -101,12 +102,7 @@ public final class MP4Recorder: @unchecked Sendable {
     }
 
     public func stop(completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
-        queue.async { [weak self] in
-            guard let self else {
-                completion(.failure(NSError(domain: "MetalCast.MP4Recorder", code: -3,
-                                            userInfo: [NSLocalizedDescriptionKey: "录制器已释放"])))
-                return
-            }
+        queue.async { [self] in
             guard let writer = self.writer, let input = self.videoInput, let url = self.outputURL else {
                 self.lock.lock()
                 self.active = false
@@ -128,22 +124,44 @@ public final class MP4Recorder: @unchecked Sendable {
 
             guard wroteFrames else {
                 writer.cancelWriting()
-                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: writer.outputURL)
                 completion(.failure(NSError(domain: "MetalCast.MP4Recorder", code: -5,
                                             userInfo: [NSLocalizedDescriptionKey: "尚未捕获关键帧，录屏未保存（请稍等画面变化后重试）"])))
                 return
             }
             input.markAsFinished()
             writer.finishWriting {
+                let temporary = writer.outputURL
                 if writer.status == .completed {
-                    completion(.success(url))
+                    do {
+                        completion(.success(try Self.publish(temporary, to: url)))
+                    } catch {
+                        try? FileManager.default.removeItem(at: temporary)
+                        completion(.failure(error))
+                    }
                 } else {
+                    try? FileManager.default.removeItem(at: temporary)
                     let err = writer.error ?? NSError(domain: "MetalCast.MP4Recorder", code: -6,
                                                       userInfo: [NSLocalizedDescriptionKey: "保存 MP4 失败"])
                     completion(.failure(err))
                 }
             }
         }
+    }
+
+    /// The temporary file is in the destination directory. RENAME_EXCL prevents
+    /// two writers from publishing over one another even if they finish together.
+    static func publish(_ temporary: URL, to requested: URL) throws -> URL {
+        let stem = requested.deletingPathExtension()
+        for index in 1...999 {
+            let target = index == 1 ? requested : stem.deletingLastPathComponent()
+                .appendingPathComponent("\(stem.lastPathComponent) (\(index))")
+                .appendingPathExtension(requested.pathExtension)
+            if renamex_np(temporary.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+            let code = errno
+            if code != EEXIST { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        }
+        throw CocoaError(.fileWriteFileExists)
     }
 
     private static func isSyncSample(_ sample: CMSampleBuffer) -> Bool {

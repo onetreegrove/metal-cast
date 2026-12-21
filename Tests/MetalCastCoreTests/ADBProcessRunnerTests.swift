@@ -227,3 +227,15 @@ struct ADBProcessRunnerTests {
         }
     }
 }
+
+extension ADBProcessRunnerTests {
+    @Test func binaryOutputPreservesNonUTF8AndLimit() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let exe = try makeMockExecutable(in: dir, scriptBody: #"printf '\211\120\116\107\000\377\123'"#)
+        let runner = ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] })
+        let result = try await runner.runBinary(args: ["exec-out"], timeout: 2, maxOutputBytes: 6)
+        #expect(result.exitCode == 0)
+        #expect(result.stdout == Data([137, 80, 78, 71, 0, 255]))
+    }
+}

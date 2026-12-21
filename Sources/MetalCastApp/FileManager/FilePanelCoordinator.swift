@@ -37,15 +37,35 @@ public final class FilePanelCoordinator: ObservableObject {
     }
 
     func model(for device: ADBDevice) -> FileManagerViewModel {
-        if let existing = models[device.id] { return existing }
+        if let existing = models[device.id] {
+            existing.onIdle = nil
+            return existing
+        }
         let model = FileManagerViewModel(device: device)
         models[device.id] = model
         return model
     }
 
+    func existingModel(for device: ADBDevice) -> FileManagerViewModel? { models[device.id] }
+
+    func releaseModel(for device: ADBDevice) {
+        let id = device.id
+        guard let model = models[id] else { return }
+        if model.hasActiveOrCommittingWork {
+            model.onIdle = { [weak self, weak model] in
+                guard let self, let model, self.models[id] === model else { return }
+                self.models[id] = nil
+            }
+        } else {
+            models[id] = nil
+        }
+    }
+
     func discardDisconnectedDevices(_ devices: [ADBDevice]) {
         let online = Set(devices.filter { $0.state == .device }.map(\.id))
-        models = models.filter { online.contains($0.key) || $0.value.hasActiveOrCommittingWork }
+        for device in models.values.map(\.boundDevice) where !online.contains(device.id) {
+            releaseModel(for: device)
+        }
     }
 
     func openOrFocus(device: ADBDevice) {

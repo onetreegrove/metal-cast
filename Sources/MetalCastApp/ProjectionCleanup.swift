@@ -12,7 +12,9 @@ enum MirrorLayoutKey {
     static let taskDrawerOpen = "MetalCast.MirrorWindow.TaskDrawerOpen"
     static let taskDrawerWidth = "MetalCast.MirrorWindow.TaskDrawerWidth"
     static let pinnedApps = "MetalCast.MirrorWindow.PinnedApps"
-    static let all = [originX, originY, videoHeight, toolbarPosition, toolbarHidden, width, collapsed, taskDrawerOpen, taskDrawerWidth, pinnedApps]
+    static let all = [originX, originY, videoHeight, toolbarPosition, toolbarHidden, width, collapsed, taskDrawerOpen, taskDrawerWidth, pinnedApps,
+                      "MetalCast.Workspace.inspectorWidth", "MetalCast.Workspace.inspectorCollapsed",
+                      "MetalCast.Workspace.originX", "MetalCast.Workspace.originY", "MetalCast.Workspace.phoneWidth"]
 
     static func keys(_ serial: String) -> [String] {
         all.map { $0 + "." + serial }
@@ -36,17 +38,20 @@ extension MirrorPreferenceStore {
     static let aliasPrefix = "MetalCast.CopyAlias."
     private static let devicePrefixes = [fullPrefix + "device.", protectionPrefix]
 
+    private static func aliasSerial(_ key: String) -> String? {
+        guard key.hasPrefix(aliasPrefix),
+              let match = key.dropFirst(aliasPrefix.count).wholeMatch(of: #/(.+)\.u\d+:.+/#) else { return nil }
+        return String(match.1)
+    }
+
     func projectionIndex() -> Set<String> {
         var result: Set<String> = []
         for key in defaults.dictionaryRepresentation().keys {
             if let prefix = Self.devicePrefixes.first(where: { key.hasPrefix($0) }) {
                 let serial = String(key.dropFirst(prefix.count))
                 if !serial.isEmpty { result.insert(serial) }
-            } else if key.hasPrefix(Self.aliasPrefix) {
-                let suffix = key.dropFirst(Self.aliasPrefix.count)
-                if let match = suffix.wholeMatch(of: #/(.+)\.u\d+:.+/#) {
-                    result.insert(String(match.1))
-                }
+            } else if let serial = Self.aliasSerial(key) {
+                result.insert(serial)
             } else if let prefix = MirrorLayoutKey.all.first(where: { key.hasPrefix($0 + ".") }) {
                 let suffix = String(key.dropFirst(prefix.count + 1))
                 if !suffix.isEmpty, !suffix.contains(".app.") {
@@ -63,8 +68,7 @@ extension MirrorPreferenceStore {
 
     func deviceKeys(serial: String) -> [String] {
         var keys = Self.devicePrefixes.map { $0 + serial } + MirrorLayoutKey.keys(serial)
-        let aliasHead = Self.aliasPrefix + serial + "."
-        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(aliasHead) {
+        for key in defaults.dictionaryRepresentation().keys where Self.aliasSerial(key) == serial {
             keys.append(key)
         }
         return keys

@@ -156,7 +156,7 @@ struct ProjectionFieldsView: View {
             Divider()
             choices("工具栏显示", \.toolbar, InitialToolbar.allCases, name: { $0.rawValue })
         }
-        note("下次开窗生效。投屏工具栏中的临时调整仅影响当前窗口。")
+        note("下次开窗生效。窄窗口自动进入纯净模式。工具栏设置用于纯净模式，⌘T 可临时切换显示。")
     }
 
     private var windowLabel: String {

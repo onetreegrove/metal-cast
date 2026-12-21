@@ -1,17 +1,24 @@
 import Foundation
 import Testing
 import MetalCastCore
-@testable import MetalCastCLI
+import MetalCastDiagnostics
 
 @Suite("CLI diagnostics")
 struct CLITests {
+    @Test func requiresExplicitTarget() {
+        for args in [[], ["--serial"], ["--serial", ""], ["--serial", "-a"], ["--serial", "a", "b"]] {
+            #expect(VideoDiagnostics.target(arguments: args) == nil)
+        }
+        #expect(VideoDiagnostics.target(arguments: ["--serial", "A"]) == "A")
+    }
+
     @Test("An explicit missing executable never falls back to a real adb")
     func noFallback() {
         let runner = ADBProcessRunner(customAdbPath: "/missing/\(UUID().uuidString)/adb")
         #expect(throws: ADBFileError.self) { try runner.resolveExecutableAdbURL() }
     }
 
-    @Test("No devices, empty payload and early server exit return failure", arguments: ["none", "empty", "exit"])
+    @Test("No devices, empty payload and early server exit return failure", arguments: ["none", "wrong", "empty", "exit"])
     func failureStatus(_ scenario: String) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -39,7 +46,7 @@ struct CLITests {
         }
         let runner = ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] })
         try #require(try runner.resolveExecutableAdbURL().path == exe.path)
-        let status = await MetalCastCLI.run(runner: runner, server: server)
+        let status = await VideoDiagnostics.run(runner: runner, server: server, serial: scenario == "wrong" ? "other" : "fake-serial")
         #expect(status == EXIT_FAILURE)
         let calls = try String(contentsOf: log, encoding: .utf8)
         if scenario == "exit" {

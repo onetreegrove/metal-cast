@@ -17,6 +17,17 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     private let callbackLock = NSLock()
     private var _onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)?
+    private var _onVideoPacket: (@Sendable (Data, Int64?) -> Void)?
+    public var onVideoPacket: (@Sendable (Data, Int64?) -> Void)? {
+        get { callbackLock.withLock { _onVideoPacket } }
+        set { callbackLock.withLock { _onVideoPacket = newValue } }
+    }
+    // scrcpy 4.x reserves bits 63, 62 and 61 for session, config and key frames.
+    static func presentationTimeUs(_ flags: UInt64) -> Int64? {
+        guard flags >> 62 == 0 else { return nil }
+        return Int64(flags & ((1 << 61) - 1))
+    }
+
     private var _onVideoData: (@Sendable (Data) -> Void)?
     private var _onAudioData: (@Sendable (Data) -> Void)?
     private var _onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
@@ -289,6 +300,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             let payloadEnd = payloadStart + packetLen
             let payload = Data(videoBuffer[payloadStart..<payloadEnd])
             videoReadOffset += 12 + packetLen
+            onVideoPacket?(payload, Self.presentationTimeUs(ptsFlags))
             onVideoData?(payload)
         }
 
@@ -462,6 +474,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             hasDisconnected = true
             onControlReady = nil
             onAudioUnavailable = nil
+            onVideoPacket = nil
             onVideoData = nil
             onAudioData = nil
             onDeviceName = nil

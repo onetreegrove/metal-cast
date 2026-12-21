@@ -1,4 +1,5 @@
 import AppKit
+import CoreVideo
 import MetalCastCore
 import SwiftUI
 
@@ -31,7 +32,13 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
 
     @Published private(set) var openDeviceIDs: [ADBDevice.ID] = []
     private var controllers: [ADBDevice.ID: DeviceWorkspaceWindowController] = [:]
-    private var snapshotsBySerial: [String: NSImage] = [:]
+    private let snapshots: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 12
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+    private var snapshotRequests: [String: UUID] = [:]
 
     var hideLauncher: (() -> Void)?
     var showLauncher: (() -> Void)?
@@ -51,11 +58,27 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
     }
 
     func lastFrameSnapshot(for serial: String) -> NSImage? {
-        snapshotsBySerial[serial]
+        snapshots.object(forKey: serial as NSString)
     }
 
-    func storeLastFrameSnapshot(_ image: NSImage, for serial: String) {
-        snapshotsBySerial[serial] = image
+    func storePreview(_ frame: CVPixelBuffer, for serial: String, state: DeviceWorkspaceState) {
+        let token = UUID()
+        snapshotRequests[serial] = token
+        nonisolated(unsafe) let buffer = frame
+        WorkspaceImages.queue.async { [weak self, weak state] in
+            let cg = WorkspaceImages.image(buffer, maxDimension: 640)
+            DispatchQueue.main.async {
+                guard let self, self.snapshotRequests[serial] == token else { return }
+                self.snapshotRequests[serial] = nil
+                guard let cg else { return }
+                let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                self.snapshots.setObject(image, forKey: serial as NSString, cost: cg.bytesPerRow * cg.height)
+                state?.lastFrameSnapshot = image
+                for controller in self.controllers.values where controller.state.device.serial == serial {
+                    controller.state.lastFrameSnapshot = image
+                }
+            }
+        }
     }
 
     func openOrFocus(
@@ -103,18 +126,20 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
 
         if autoStart, session.session(for: device) == nil {
             session.startOrFocus(device: device)
-        } else if let active = session.session(for: device) {
+        } else if let active = session.session(for: device), active.isCurrent {
             controller.bind(session: active)
         }
     }
 
     /// Ensures a workspace exists for a session initiated directly from `SessionManager`.
-    func ensureWorkspace(for device: ADBDevice) -> DeviceWorkspaceWindowController? {
+    func ensureWorkspace(for device: ADBDevice, session: SessionManager,
+                         presentWindow: Bool) -> DeviceWorkspaceWindowController? {
         guard device.state == .device else { return nil }
-        if let existing = controllers[device.id] {
-            return existing
+        if !presentWindow {
+            // Headless diagnostics own their controller. Never register or present it.
+            return DeviceWorkspaceWindowController(device: device, session: session, coordinator: self)
         }
-        let session = SessionManager.shared
+        if let existing = controllers[device.id] { return existing }
         let existingFrames = openControllers.compactMap { $0.window?.frame }
         let created = DeviceWorkspaceWindowController(
             device: device,

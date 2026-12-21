@@ -10,6 +10,8 @@ final class DeviceWorkspaceState: ObservableObject {
     @Published var isConnected = true
     @Published var activeTab: DeviceInspectorTab = .control
     @Published var isInspectorCollapsed = false
+    @Published var toolbarAtBottom = false
+    @Published var toolbarHidden = false
     @Published var isAlwaysOnTop = false
     @Published var isLandscape = false
     @Published var activeSession: MirrorSession?
@@ -151,7 +153,22 @@ struct WorkspacePureSideToolbarView: View {
     let actions: WorkspaceControlActions
 
     var body: some View {
-        VStack(spacing: 6) {
+        if state.toolbarAtBottom {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) { buttons }.padding(.horizontal, 8)
+            }
+            .frame(height: 46)
+            .background(MCTheme.cardSurface)
+        } else {
+            VStack(spacing: 6) { buttons }
+                .padding(.vertical, 10)
+                .frame(width: 46).frame(maxHeight: .infinity)
+                .background(MCTheme.cardSurface)
+        }
+    }
+
+    @ViewBuilder private var buttons: some View {
+        Group {
             PureModeIconButton(icon: "chevron.backward", help: "返回 (⌘B / Esc)", enabled: state.activeSession?.canControl == true, action: actions.back)
             PureModeIconButton(icon: "circle", help: "主屏幕 (⌘H)", enabled: state.activeSession?.canControl == true, action: actions.home)
             PureModeIconButton(icon: "rectangle.stack", help: "多任务 / 快启 (⌘S / ⌘K)", enabled: true, action: actions.openTasks)
@@ -159,7 +176,7 @@ struct WorkspacePureSideToolbarView: View {
             Divider().padding(.horizontal, 8)
 
             if let mirror = state.activeSession {
-                PureModeLiveToolsGroup(mirror: mirror, actions: actions)
+                PureModeLiveToolsGroup(mirror: mirror, actions: actions, horizontal: state.toolbarAtBottom)
             } else {
                 PureModeIconButton(icon: "moon.fill", help: "物理息屏", enabled: false, action: {})
                 PureModeIconButton(icon: "camera.fill", help: "原画截图", enabled: false, action: {})
@@ -189,10 +206,6 @@ struct WorkspacePureSideToolbarView: View {
                 .help("开始投屏")
             }
         }
-        .padding(.vertical, 10)
-        .frame(width: 46)
-        .frame(maxHeight: .infinity)
-        .background(MCTheme.cardSurface)
     }
 }
 
@@ -200,10 +213,12 @@ private struct PureModeLiveToolsGroup: View {
     @ObservedObject var mirror: MirrorSession
     let actions: WorkspaceControlActions
 
+    let horizontal: Bool
     var body: some View {
         let controllable = mirror.canControl
         let streaming = mirror.isStreaming
-        VStack(spacing: 6) {
+        let layout = horizontal ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(spacing: 6))
+        layout {
             PureModeIconButton(
                 icon: mirror.isScreenOffState ? "sun.max.fill" : "moon.fill",
                 help: mirror.isScreenOffState ? "点亮手机物理屏 (⌘⇧P)" : "熄灭手机物理屏 (⌘⇧P)",
@@ -381,7 +396,12 @@ struct DeviceInspectorView: View {
                         .padding(14)
                     }
                 case .tasks:
-                    TaskSwitcherView(model: taskModel, isPopover: false)
+                    if state.isConnected && taskModel.canQuery {
+                        TaskSwitcherView(model: taskModel, isPopover: false)
+                            .onAppear { taskModel.setVisible(!state.isInspectorCollapsed) }
+                    } else {
+                        unavailableCard("当前设备不可用", subtitle: "重新连接设备后可查看任务。")
+                    }
                 case .apps:
                     if session.canManageApps(on: state.device) {
                         EmbeddedAppManager(
@@ -394,7 +414,7 @@ struct DeviceInspectorView: View {
                         unavailableCard("当前设备暂不可管理应用", subtitle: "请确认设备已授权并具备有效的 ADB transport_id。")
                     }
                 case .files:
-                    if state.device.state == .device, state.device.transportId?.isEmpty == false {
+                    if state.isConnected, state.device.state == .device, state.device.transportId?.isEmpty == false {
                         FileManagerView(viewModel: fileCoordinator.model(for: state.device))
                             .id("\(state.device.id)-\(session.generation ?? 0)")
                     } else {

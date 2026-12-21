@@ -81,7 +81,7 @@ public final class AnnexBParser: @unchecked Sendable {
 
     /// Consumes a complete framed Annex-B packet (one video frame / config unit from ScrcpyConnection),
     /// All VCL units in a framed packet belong to one access unit.
-    public func parsePacket(_ packet: Data) {
+    public func parsePacket(_ packet: Data, presentationTimeUs: Int64? = nil) {
         guard !packet.isEmpty else { return }
 
         var pendingFormatDescs: [CMVideoFormatDescription] = []
@@ -112,7 +112,7 @@ public final class AnnexBParser: @unchecked Sendable {
         }
         flushPendingFormatDescriptionLocked(into: &pendingFormatDescs)
 
-        let sample = currentFormatDesc.flatMap { createSampleBuffer(from: slices, formatDesc: $0) }
+        let sample = currentFormatDesc.flatMap { createSampleBuffer(from: slices, formatDesc: $0, presentationTimeUs: presentationTimeUs) }
         let formatCallback = _onFormatDescription
         let sampleCallback = _onSampleBuffer
         lock.unlock()
@@ -401,7 +401,7 @@ public final class AnnexBParser: @unchecked Sendable {
         }
     }
 
-    private func createSampleBuffer(from slices: [Data], formatDesc: CMVideoFormatDescription) -> CMSampleBuffer? {
+    private func createSampleBuffer(from slices: [Data], formatDesc: CMVideoFormatDescription, presentationTimeUs: Int64? = nil) -> CMSampleBuffer? {
         guard !slices.isEmpty else { return nil }
         let totalLength = slices.reduce(0) { $0 + 4 + $1.count }
         var blockBuffer: CMBlockBuffer?
@@ -435,9 +435,9 @@ public final class AnnexBParser: @unchecked Sendable {
         }
 
         var sampleBuffer: CMSampleBuffer?
-        // Use Apple CoreMedia Host Time Clock for accurate timing across Apple Silicon and Intel
-        let hostClock = CMClockGetHostTimeClock()
-        let currentTime = CMClockGetTime(hostClock)
+        // Raw Annex-B streams have no packet clock. Framed streams carry device microseconds.
+        let currentTime = presentationTimeUs.map { CMTime(value: $0, timescale: 1_000_000) }
+            ?? CMClockGetTime(CMClockGetHostTimeClock())
         var sampleTiming = CMSampleTimingInfo(
             duration: .invalid,
             presentationTimeStamp: currentTime,

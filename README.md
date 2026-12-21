@@ -51,7 +51,7 @@
 ### 控制台与一体化工作台
 
 - **设备控制台（Launcher）**：轻量设备列表入口，聚合在线与待处理设备，提供无线连接、投屏方案与偏好设置快捷入口；支持从主窗口或菜单栏 Popover 打开。
-- **单设备一体化工作台（Workspace）**：每台设备对应一个独立工作台窗口，左侧为纯净投屏视窗（未投屏时显示息屏待机占位与一键开始），右侧支持在「**控制 / 多任务 / 应用 / 文件 / 设置**」5 个管理标签页与 46pt **纯净模式右侧工具栏**之间切换（`⌘]`）。
+- **单设备一体化工作台（Workspace）**：每台设备对应一个独立工作台窗口，左侧为纯净投屏视窗（未投屏时显示息屏待机占位与一键开始），右侧支持在「**控制 / 多任务 / 应用 / 文件 / 设置**」5 个管理标签页与 **纯净模式工具栏**（右侧或底部）之间切换（`⌘]`）。
 - 切换标签页或收起/展开管理区不会中断已有投屏或文件传输；若「投屏设置」存在未保存草稿，切换前会提示保存、放弃或继续编辑。
 
 ### 偏好设置（`⌘,`）
@@ -143,7 +143,8 @@ metal-cast/
 │   │   ├── Render/                  # Metal 零拷贝渲染器、MP4Recorder、ScreenshotStore
 │   │   ├── Audio/                   # AudioPlayer 音频播放
 │   │   └── Shaders.metal            # NV12 → sRGB BT.709 着色器
-│   ├── MetalCastCLI/                # 命令行视频流烟测与诊断工具
+│   ├── MetalCastCLI/                # 命令行入口，必须通过 --serial 指定设备
+│   ├── MetalCastDiagnostics/        # 可独立测试的视频诊断逻辑
 │   └── MetalCastApp/                # macOS 桌面应用与交互层
 │       ├── DesignSystem/            # 自适应主题令牌与通用组件 (MCTheme)
 │       ├── AppManager/              # 应用与分身管理界面及独立窗口
@@ -194,11 +195,15 @@ open output/MetalCast.app
 swift run MetalCast
 ```
 
-### 3. 命令行烟测与渲染自检
+### 3. 离线回归
+
+`bash scripts/test-offline.sh` 依次运行 Debug 和 Release 测试，关闭真机测试开关并禁止使用默认 ADB。脚本会核对 Swift Testing 的执行摘要，防止测试入口异常时误报成功。可传入 `--filter` 或 `--no-parallel`。设置 `METALCAST_MOCK_RENDERER=1` 还可运行本地模拟渲染和窗口用例。
+
+### 4. 命令行烟测与渲染自检
 
 ```bash
-# 向第一台可用 Android 设备采集视频流并验证首帧与采样（无音频/控制/剪贴板）
-swift run metalcast-cli
+# 向显式指定的 Android 设备采集视频流并验证首帧与采样（无音频/控制/剪贴板）
+swift run metalcast-cli --serial "$DEVICE_SERIAL"
 
 # 仅验证已打包应用的 Metal 渲染器初始化（不启动 ADB）
 output/MetalCast.app/Contents/MacOS/MetalCast --check-renderer

@@ -134,3 +134,19 @@ struct RegressionTests {
         #expect(data == message.serialize())
     }
 }
+
+extension RegressionTests {
+    @Test func videoPacketClock() {
+        #expect(ScrcpyConnection.presentationTimeUs(0) == 0)
+        #expect(ScrcpyConnection.presentationTimeUs((1 << 61) | 123456) == 123456)
+        #expect(ScrcpyConnection.presentationTimeUs(1 << 62) == nil)
+        #expect(ScrcpyConnection.presentationTimeUs(1 << 63) == nil)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["METALCAST_OFFLINE_TESTS"] == "1"))
+    func offlineModeFailsClosed() async throws {
+        #expect(throws: ADBFileError.self) { try ADBProcessRunner().resolveExecutableAdbURL() }
+        let connection = ADBSocketConnection(endpoint: try ADBServerEndpoint(port: 1))
+        await #expect(throws: ADBFileError.self) { try await connection.connect() }
+    }
+}

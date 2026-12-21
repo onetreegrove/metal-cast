@@ -192,6 +192,10 @@ public final class ADBSocketConnection: @unchecked Sendable {
     public func connect(timeout: TimeInterval = defaultHandshakeTimeout) async throws {
         try Task.checkCancellation()
 
+        if ProcessInfo.processInfo.environment["METALCAST_OFFLINE_TESTS"] == "1",
+           endpoint.port == 5037 || endpoint.port == 1 {
+            throw ADBFileError.incompatibleEndpoint("离线测试禁止访问系统 ADB")
+        }
         guard let nwPort = NWEndpoint.Port(rawValue: endpoint.port) else {
             throw ADBFileError.incompatibleEndpoint("无效端口号: \(endpoint.port)")
         }

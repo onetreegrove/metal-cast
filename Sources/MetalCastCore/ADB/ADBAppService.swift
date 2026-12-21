@@ -100,6 +100,7 @@ extension ADBManager {
         guard let id = device.transportId, !id.isEmpty else {
             throw ADBError.commandFailed("缺少设备连接编号，请重新连接设备")
         }
+        try await validateAppBinding(device, transport: id)
         let result = try await runCommand(args: ["-t", id] + args, timeout: timeout,
                                           timeoutMessage: "应用操作超时，请在手机上确认结果后刷新")
         let output = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)

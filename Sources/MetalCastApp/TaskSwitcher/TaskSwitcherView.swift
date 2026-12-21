@@ -15,7 +15,7 @@ struct TaskSwitcherView: View {
         let stopped = model.stoppedItems
         let pinned = model.pinnedItems
         let results = model.searchResults
-        let nav = model.navigableItems
+        let nav = isSearching ? results : running + (model.stoppedExpanded ? stopped : [])
         let selectedID = nav.indices.contains(model.selectedIndex) ? nav[model.selectedIndex].id : nil
 
         VStack(spacing: 0) {
@@ -53,7 +53,7 @@ struct TaskSwitcherView: View {
                         if results.isEmpty {
                             emptyHint("未匹配到已安装应用")
                         } else {
-                            VStack(spacing: 4) {
+                            LazyVStack(spacing: 4) {
                                 ForEach(results) { item in
                                     taskCard(item, selected: item.id == selectedID, isSearchResult: true)
                                 }
@@ -76,7 +76,7 @@ struct TaskSwitcherView: View {
                             if running.isEmpty {
                                 emptyHint("当前没有后台运行的应用")
                             } else {
-                                VStack(spacing: 4) {
+                                LazyVStack(spacing: 4) {
                                     ForEach(running) { item in
                                         taskCard(item, selected: item.id == selectedID, isSearchResult: false)
                                     }
@@ -107,7 +107,7 @@ struct TaskSwitcherView: View {
                                 .buttonStyle(.plain)
 
                                 if model.stoppedExpanded {
-                                    VStack(spacing: 4) {
+                                    LazyVStack(spacing: 4) {
                                         ForEach(stopped) { item in
                                             taskCard(item, selected: item.id == selectedID, isSearchResult: false)
                                         }
@@ -259,8 +259,9 @@ struct TaskSwitcherView: View {
                             .offset(x: 2, y: 2)
                     }
                 }
-                .onAppear {
-                    iconCache.loadIfNeeded(packageName: item.packageName, versionCode: item.versionCode, user: item.userId, device: model.device)
+                .task(id: "\(item.id)-\(item.versionCode ?? "")-\(model.isVisible)") {
+                    guard model.isVisible, model.canQuery else { return }
+                    await iconCache.loadIfNeeded(packageName: item.packageName, versionCode: item.versionCode, user: item.userId, device: model.device, adb: model.iconService)
                 }
                 Text(item.name)
                     .font(.system(size: 10))
@@ -424,8 +425,9 @@ struct TaskSwitcherView: View {
         .onTapGesture {
             model.switchOrLaunch(item)
         }
-        .onAppear {
-            iconCache.loadIfNeeded(packageName: item.packageName, versionCode: item.versionCode, user: item.userId, device: model.device)
+        .task(id: "\(item.id)-\(item.versionCode ?? "")-\(model.isVisible)") {
+            guard model.isVisible, model.canQuery else { return }
+            await iconCache.loadIfNeeded(packageName: item.packageName, versionCode: item.versionCode, user: item.userId, device: model.device, adb: model.iconService)
         }
         .help("\(item.name) · \(item.packageName) · user \(item.userId)")
         .contextMenu {

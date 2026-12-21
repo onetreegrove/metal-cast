@@ -27,9 +27,13 @@ let package = Package(
                 .process("Shaders.metal")
             ]
         ),
+        .target(
+            name: "MetalCastDiagnostics",
+            dependencies: ["MetalCastCore", "MetalCastMedia"]
+        ),
         .executableTarget(
             name: "MetalCastCLI",
-            dependencies: ["MetalCastCore", "MetalCastMedia"],
+            dependencies: ["MetalCastDiagnostics", "MetalCastCore", "MetalCastMedia"],
             path: "Sources/MetalCastCLI"
         ),
         .executableTarget(
@@ -39,7 +43,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MetalCastCLITests",
-            dependencies: ["MetalCastCLI", "MetalCastCore"]
+            dependencies: ["MetalCastDiagnostics", "MetalCastCore"]
         ),
         .testTarget(
             name: "MetalCastAppTests",

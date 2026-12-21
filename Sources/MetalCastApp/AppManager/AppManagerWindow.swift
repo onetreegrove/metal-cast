@@ -42,6 +42,13 @@ final class AppManagerModel: ObservableObject {
         self.generation = session.generation
     }
 
+    var iconService: ADBManager {
+        session.appService.scoped { [weak self] target in
+            guard let self else { return false }
+            return self.isConnected && self.device.id == target.id
+        }
+    }
+
     var isConnected: Bool { !invalidated && session.generation == generation && session.canManageApps(on: device) }
     var busy: Bool { loading || mutatingPackage }
     var canChange: Bool { isConnected && !busy && !session.packageOperations.contains(device.id) && catalog != nil }
