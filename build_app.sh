@@ -112,6 +112,12 @@ cat <<EOF > "$APP_DIR/Contents/Info.plist"
 </plist>
 EOF
 
+# 4. 本地 ad-hoc 签名，避免通用二进制在 Apple Silicon / macOS 上因未签名触发拦截
+if command -v codesign >/dev/null 2>&1; then
+    echo "🔏 [Sign] 正在执行 ad-hoc 代码签名..."
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
 touch "$APP_DIR"
 
 echo "✅ [Success] 构建完成！原生应用已打包至: $APP_DIR"

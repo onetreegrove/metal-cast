@@ -313,10 +313,7 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func openLiveAutoClickPanel() {
         guard isStreaming, let workspace else { return }
-        if workspace.state.isInspectorCollapsed {
-            workspace.setInspectorCollapsed(false)
-        }
-        workspace.state.activeTab = .control
+        guard workspace.switchTab(.control, expandIfCollapsed: true) else { return }
         workspace.state.showingAutoClickEditor = true
     }
 
@@ -656,9 +653,25 @@ final class MirrorSession: ObservableObject, Identifiable {
         owner?.cancelRestart(self)
         guard phase != .stopping else { return }
         phase = .stopping
+        let ws = workspace
         if isRecordingVideo {
             isRecordingVideo = false
-            videoRecorder.stop { _ in }
+            let owner = self.owner
+            videoRecorder.stop { result in
+                Task { @MainActor in
+                    switch result {
+                    case .success(let url):
+                        let message = "录屏已保存：\(url.lastPathComponent)"
+                        ws?.mtkView.showFeedback(message, symbolName: "record.circle")
+                        owner?.statusMessage = message
+                    case .failure(let error):
+                        let message = "录屏结束：\(error.localizedDescription)"
+                        ws?.mtkView.showFeedback(message)
+                        owner?.statusMessage = message
+                    }
+                    owner?.objectWillChange.send()
+                }
+            }
         }
         hasControlChannel = false
         let launch = launchTask
@@ -669,7 +682,6 @@ final class MirrorSession: ObservableObject, Identifiable {
 
         audioPlayer?.stopAsync()
         audioPlayer = nil
-        let ws = workspace
         workspace = nil
         ws?.unbind(session: self, failure: failure)
         closeStream()

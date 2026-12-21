@@ -21,7 +21,6 @@ final class DeviceWorkspaceState: ObservableObject {
     @Published var showingDiagnosticsSheet = false
     @Published var showingQuickSwitcher = false
     @Published var appList = AppList()
-    @Published var settingsDirty = false
 
     let projectionGuard = ProjectionEditGuard()
 
@@ -83,16 +82,10 @@ struct WorkspaceTitlebarView: View {
             .help(state.isAlwaysOnTop ? "取消窗口置顶" : "窗口置顶")
 
             Button(action: onToggleCollapse) {
-                HStack(spacing: 4) {
-                    if state.isInspectorCollapsed {
-                        Text("展开管理")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 12.5, weight: .medium))
-                }
+                Image(systemName: "sidebar.right")
+                    .font(.system(size: 12.5, weight: .medium))
             }
-            .buttonStyle(MCButtonStyle(state.isInspectorCollapsed ? .secondary : .ghost, compact: true, isActive: state.isInspectorCollapsed))
+            .buttonStyle(MCButtonStyle(state.isInspectorCollapsed ? .secondary : .ghost, compact: true, iconOnly: true, isActive: state.isInspectorCollapsed))
             .help(state.isInspectorCollapsed ? "展开设备管理区 (⌘])" : "收起设备管理区进入纯净投屏 (⌘])")
         }
         .padding(.horizontal, 12)
@@ -151,95 +144,146 @@ private struct TitlebarStatusBadges: View {
     }
 }
 
-// MARK: - Bottom Compact Action Bar under Phone Pane
+// MARK: - Pure Mirror Mode Right Docked Toolbar (46pt)
 
-struct WorkspaceBottomBarView: View {
+struct WorkspacePureSideToolbarView: View {
     @ObservedObject var state: DeviceWorkspaceState
-    let onBack: () -> Void
-    let onHome: () -> Void
-    let onTasks: () -> Void
-    let onToggleScreenPower: () -> Void
-    let onScreenshot: () -> Void
-    let onToggleRecording: () -> Void
-    let onStartOrStop: () -> Void
+    let actions: WorkspaceControlActions
 
     var body: some View {
-        let mirror = state.activeSession
-        let streaming = mirror?.isStreaming == true
-        let controllable = mirror?.canControl == true
-        let screenOff = mirror?.isScreenOffState == true
-        let recording = mirror?.isRecordingVideo == true
-        let starting = mirror?.phase == .starting
-        let stopping = mirror?.phase == .stopping
+        VStack(spacing: 6) {
+            PureModeIconButton(icon: "chevron.backward", help: "返回 (⌘B / Esc)", enabled: state.activeSession?.canControl == true, action: actions.back)
+            PureModeIconButton(icon: "circle", help: "主屏幕 (⌘H)", enabled: state.activeSession?.canControl == true, action: actions.home)
+            PureModeIconButton(icon: "rectangle.stack", help: "多任务 / 快启 (⌘S / ⌘K)", enabled: true, action: actions.openTasks)
 
-        HStack(spacing: 2) {
-            Button(action: onBack) {
-                Image(systemName: "chevron.backward").font(.system(size: 13.5, weight: .semibold))
+            Divider().padding(.horizontal, 8)
+
+            if let mirror = state.activeSession {
+                PureModeLiveToolsGroup(mirror: mirror, actions: actions)
+            } else {
+                PureModeIconButton(icon: "moon.fill", help: "物理息屏", enabled: false, action: {})
+                PureModeIconButton(icon: "camera.fill", help: "原画截图", enabled: false, action: {})
+                PureModeIconButton(icon: "record.circle", help: "MP4 录屏", enabled: false, action: {})
+                PureModeIconButton(icon: "speaker.wave.2.fill", help: "本地声音", enabled: false, action: {})
+                PureModeIconButton(icon: "rotate.right", help: "旋转屏幕", enabled: false, action: {})
             }
-            .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-            .disabled(!controllable)
-            .help("返回 (⌘B / Esc)")
 
-            Button(action: onHome) {
-                Image(systemName: "circle").font(.system(size: 13.5, weight: .semibold))
-            }
-            .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-            .disabled(!controllable)
-            .help("主屏幕 (⌘H)")
-
-            Button(action: onTasks) {
-                Image(systemName: "rectangle.stack").font(.system(size: 13, weight: .medium))
-            }
-            .buttonStyle(MCButtonStyle(.ghost, iconOnly: true, isActive: state.activeTab == .tasks && !state.isInspectorCollapsed))
-            .help("多任务 (⌘S)")
-
-            Rectangle().fill(MCTheme.border).frame(width: 1, height: 18).padding(.horizontal, 4)
-
-            Button(action: onToggleScreenPower) {
-                Image(systemName: screenOff ? "sun.max.fill" : "moon.fill")
-                    .font(.system(size: 13, weight: .medium))
-            }
-            .buttonStyle(MCButtonStyle(.ghost, iconOnly: true, isActive: screenOff))
-            .disabled(!controllable)
-            .help(screenOff ? "点亮手机物理屏 (⌘⇧P)" : "熄灭手机物理屏 (⌘⇧P)")
-
-            Button(action: onScreenshot) {
-                Image(systemName: "camera.fill").font(.system(size: 12.5, weight: .medium))
-            }
-            .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-            .disabled(!streaming)
-            .help("原画截图 (⌘⇧S)")
-
-            Button(action: onToggleRecording) {
-                Image(systemName: recording ? "stop.circle.fill" : "record.circle")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(recording ? MCTheme.danger : MCTheme.textSecondary)
-            }
-            .buttonStyle(MCButtonStyle(.ghost, iconOnly: true, isActive: recording))
-            .disabled(!streaming && !recording)
-            .help(recording ? "停止 MP4 录屏 (⌘⇧E)" : "开始零重编码 MP4 录屏 (⌘⇧E)")
+            PureModeIconButton(icon: "hand.tap.fill", help: "连点器与宏", enabled: state.activeSession?.canControl == true, action: actions.openAutoClick)
 
             Spacer(minLength: 4)
 
-            if mirror != nil {
-                Button(stopping ? "停止中" : starting ? "取消" : "停止", action: onStartOrStop)
-                    .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
-                    .disabled(stopping)
+            Divider().padding(.horizontal, 8)
+
+            if let mirror = state.activeSession {
+                PureModeSessionStopButton(mirror: mirror, action: actions.startOrStop)
             } else {
-                Button(action: onStartOrStop) {
-                    Label("投屏", systemImage: "play.fill")
+                Button(action: actions.startOrStop) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(state.isConnected ? MCTheme.accent : MCTheme.textTertiary)
+                        .frame(width: 32, height: 32)
+                        .background(RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous).fill(MCTheme.accentSoft))
                 }
-                .buttonStyle(MCButtonStyle(.primary, compact: true))
+                .buttonStyle(.plain)
                 .disabled(!state.isConnected)
+                .help("开始投屏")
             }
         }
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity)
-        .frame(height: 44)
+        .padding(.vertical, 10)
+        .frame(width: 46)
+        .frame(maxHeight: .infinity)
         .background(MCTheme.cardSurface)
-        .overlay(alignment: .top) {
-            Rectangle().fill(MCTheme.border).frame(height: 1)
+    }
+}
+
+private struct PureModeLiveToolsGroup: View {
+    @ObservedObject var mirror: MirrorSession
+    let actions: WorkspaceControlActions
+
+    var body: some View {
+        let controllable = mirror.canControl
+        let streaming = mirror.isStreaming
+        VStack(spacing: 6) {
+            PureModeIconButton(
+                icon: mirror.isScreenOffState ? "sun.max.fill" : "moon.fill",
+                help: mirror.isScreenOffState ? "点亮手机物理屏 (⌘⇧P)" : "熄灭手机物理屏 (⌘⇧P)",
+                enabled: controllable,
+                active: mirror.isScreenOffState,
+                action: actions.toggleScreenPower
+            )
+            PureModeIconButton(
+                icon: "camera.fill",
+                help: "原画截图 (⌘⇧S)",
+                enabled: streaming,
+                action: actions.takeScreenshot
+            )
+            PureModeIconButton(
+                icon: mirror.isRecordingVideo ? "stop.circle.fill" : "record.circle",
+                help: mirror.isRecordingVideo ? "停止 MP4 录屏 (⌘⇧E)" : "开始零重编码 MP4 录屏 (⌘⇧E)",
+                enabled: streaming || mirror.isRecordingVideo,
+                active: mirror.isRecordingVideo,
+                danger: mirror.isRecordingVideo,
+                action: actions.toggleRecording
+            )
+            PureModeIconButton(
+                icon: mirror.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                help: mirror.isAudioMuted ? "取消静音" : "本地静音",
+                enabled: mirror.isAudioAvailable,
+                active: mirror.isAudioMuted,
+                danger: mirror.isAudioMuted,
+                action: actions.toggleMute
+            )
+            PureModeIconButton(
+                icon: "rotate.right",
+                help: "旋转屏幕 (⌘R)",
+                enabled: controllable,
+                action: actions.rotate
+            )
         }
+    }
+}
+
+private struct PureModeIconButton: View {
+    let icon: String
+    let help: String
+    let enabled: Bool
+    var active: Bool = false
+    var danger: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(active ? (danger ? MCTheme.danger : MCTheme.accent) : MCTheme.textPrimary)
+                .frame(width: 32, height: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                        .fill(active ? (danger ? MCTheme.dangerSoft : MCTheme.accentSoft) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.36)
+        .help(help)
+    }
+}
+
+private struct PureModeSessionStopButton: View {
+    @ObservedObject var mirror: MirrorSession
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "stop.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(MCTheme.danger)
+                .frame(width: 32, height: 32)
+                .background(RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous).fill(MCTheme.dangerSoft))
+        }
+        .buttonStyle(.plain)
+        .disabled(mirror.phase == .stopping)
+        .help(mirror.userStopTitle)
     }
 }
 
@@ -465,8 +509,8 @@ struct DeviceInspectorView: View {
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity)
-        .frame(height: 44)
-        .background(MCTheme.cardSurface)
+        .frame(height: 32)
+        .background(MCTheme.sidebarBackground)
         .overlay(alignment: .top) {
             Rectangle().fill(MCTheme.border).frame(height: 1)
         }
@@ -493,6 +537,11 @@ struct DeviceInspectorView: View {
 // MARK: - Tab 1: Control Tab
 
 struct WorkspaceControlActions {
+    let back: () -> Void
+    let home: () -> Void
+    let openTasks: () -> Void
+    let startOrStop: () -> Void
+    let openAutoClick: () -> Void
     let toggleScreenPower: () -> Void
     let toggleMute: () -> Void
     let rotate: () -> Void
@@ -516,13 +565,47 @@ private struct WorkspaceControlTabView: View {
 
     var body: some View {
         let mirror = state.activeSession
-        let streaming = mirror?.isStreaming == true
-        let controllable = mirror?.canControl == true
         let readOnly = session.preferences.load(for: state.device).readOnlyMode
-        let isLeader = mirror.map { session.groupControlEnabled && session.groupControlLeaderID == $0.id } ?? false
-        let isFollower = session.groupControlEnabled && !isLeader && controllable
 
         VStack(alignment: .leading, spacing: 12) {
+            // Navigation & Session bar (replaces removed bottom bar)
+            MCCard(padding: 8) {
+                HStack(spacing: 6) {
+                    if let mirror {
+                        ControlLiveNavButtons(mirror: mirror, actions: actions)
+                    } else {
+                        Button(action: actions.back) {
+                            Label("返回", systemImage: "chevron.backward")
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                        .disabled(true)
+
+                        Button(action: actions.home) {
+                            Label("主屏", systemImage: "circle")
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                        .disabled(true)
+
+                        Button(action: actions.openTasks) {
+                            Label("多任务", systemImage: "rectangle.stack")
+                        }
+                        .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let mirror {
+                        ControlLiveSessionButton(mirror: mirror, action: actions.startOrStop)
+                    } else {
+                        Button(action: actions.startOrStop) {
+                            Label("开始投屏", systemImage: "play.fill")
+                        }
+                        .buttonStyle(MCButtonStyle(.primary, compact: true))
+                        .disabled(!state.isConnected)
+                    }
+                }
+            }
+
             HStack {
                 Text("高频设备控制")
                     .font(.system(size: 11.5, weight: .semibold))
@@ -533,86 +616,33 @@ private struct WorkspaceControlTabView: View {
                 }
             }
 
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                controlTile(
-                    title: (mirror?.isScreenOffState == true) ? "点亮屏幕" : "物理息屏",
-                    subtitle: (mirror?.isScreenOffState == true) ? "已熄灭省电" : "⌘⇧P",
-                    icon: (mirror?.isScreenOffState == true) ? "sun.max.fill" : "moon.fill",
-                    active: mirror?.isScreenOffState == true,
-                    enabled: controllable,
-                    action: actions.toggleScreenPower
-                )
-                controlTile(
-                    title: (mirror?.isAudioMuted == true) ? "已静音" : "本地声音",
-                    subtitle: (mirror?.isAudioMuted == true) ? "点击恢复" : "Mac 播放",
-                    icon: (mirror?.isAudioMuted == true) ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    active: mirror?.isAudioMuted == true,
-                    danger: mirror?.isAudioMuted == true,
-                    enabled: mirror?.isAudioAvailable == true,
-                    action: actions.toggleMute
-                )
-                controlTile(
-                    title: "旋转屏幕",
-                    subtitle: "⌘R",
-                    icon: "rotate.right",
-                    enabled: controllable,
-                    action: actions.rotate
-                )
-                controlTile(
-                    title: "通知栏",
-                    subtitle: "⌘N",
-                    icon: "bell.badge",
-                    enabled: controllable,
-                    action: actions.openNotifications
-                )
-                controlTile(
-                    title: (mirror?.isRecordingVideo == true) ? "停止录屏" : "MP4 录屏",
-                    subtitle: "零重编码 · ⌘⇧E",
-                    icon: (mirror?.isRecordingVideo == true) ? "stop.circle.fill" : "record.circle",
-                    active: mirror?.isRecordingVideo == true,
-                    danger: mirror?.isRecordingVideo == true,
-                    enabled: streaming || mirror?.isRecordingVideo == true,
-                    action: actions.toggleRecording
-                )
-                controlTile(
-                    title: "原画截图",
-                    subtitle: "⌘⇧S",
-                    icon: "camera.fill",
-                    enabled: streaming,
-                    action: actions.takeScreenshot
-                )
-                controlTile(
-                    title: "电源键",
-                    subtitle: "锁屏 / 唤醒",
-                    icon: "power",
-                    enabled: controllable,
-                    action: actions.pressPower
-                )
-                controlTile(
-                    title: "只读保护",
-                    subtitle: readOnly ? "已锁定输入" : "允许键鼠控制",
-                    icon: readOnly ? "lock.fill" : "lock.open",
-                    active: readOnly,
-                    enabled: true,
-                    action: actions.toggleReadOnlyQuick
-                )
-                controlTile(
-                    title: isLeader ? "群控主控中" : "群控同步",
-                    subtitle: isLeader ? "点击关闭" : isFollower ? "当前为跟随" : "广播导航/音量",
-                    icon: "person.2.wave.2",
-                    active: isLeader,
-                    enabled: controllable,
-                    action: actions.toggleGroupControl
-                )
-            }
-
             if let mirror {
-                volumeSliderCard(mirror: mirror, controllable: controllable)
+                ControlLiveTilesGrid(mirror: mirror, session: session, readOnly: readOnly, actions: actions)
+                volumeSliderCard(mirror: mirror, controllable: mirror.canControl)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                    controlTile(title: "物理息屏", subtitle: "⌘⇧P", icon: "moon.fill", enabled: false, action: {})
+                    controlTile(title: "本地声音", subtitle: "Mac 播放", icon: "speaker.wave.2.fill", enabled: false, action: {})
+                    controlTile(title: "旋转屏幕", subtitle: "⌘R", icon: "rotate.right", enabled: false, action: {})
+                    controlTile(title: "通知栏", subtitle: "⌘N", icon: "bell.badge", enabled: false, action: {})
+                    controlTile(title: "MP4 录屏", subtitle: "零重编码 · ⌘⇧E", icon: "record.circle", enabled: false, action: {})
+                    controlTile(title: "原画截图", subtitle: "⌘⇧S", icon: "camera.fill", enabled: false, action: {})
+                    controlTile(title: "电源键", subtitle: "锁屏 / 唤醒", icon: "power", enabled: false, action: {})
+                    controlTile(
+                        title: "只读保护",
+                        subtitle: readOnly ? "已锁定输入" : "允许键鼠控制",
+                        icon: readOnly ? "lock.fill" : "lock.open",
+                        active: readOnly,
+                        enabled: true,
+                        action: actions.toggleReadOnlyQuick
+                    )
+                    controlTile(title: "群控同步", subtitle: "广播导航/音量", icon: "person.2.wave.2", enabled: false, action: {})
+                }
             }
 
-            keyMapCard(readOnly: readOnly, controllable: controllable)
+            keyMapCard(readOnly: readOnly, controllable: mirror?.canControl == true)
 
-            autoClickCard(controllable: controllable)
+            autoClickCard(controllable: mirror?.canControl == true)
 
             diagnosticsCard(mirror: mirror)
         }
@@ -737,6 +767,158 @@ private struct WorkspaceControlTabView: View {
     }
 
     private func controlTile(
+        title: String,
+        subtitle: String,
+        icon: String,
+        active: Bool = false,
+        danger: Bool = false,
+        enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: icon)
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(active ? (danger ? MCTheme.danger : MCTheme.accent).opacity(0.85) : MCTheme.textTertiary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .foregroundStyle(active ? (danger ? MCTheme.danger : MCTheme.accent) : MCTheme.textPrimary)
+            .background(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .fill(active ? (danger ? MCTheme.dangerSoft : MCTheme.accentSoft) : MCTheme.cardSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .strokeBorder(active ? (danger ? MCTheme.danger.opacity(0.4) : MCTheme.accentBorder) : MCTheme.border, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.42)
+    }
+}
+
+private struct ControlLiveNavButtons: View {
+    @ObservedObject var mirror: MirrorSession
+    let actions: WorkspaceControlActions
+
+    var body: some View {
+        let controllable = mirror.canControl
+        HStack(spacing: 6) {
+            Button(action: actions.back) {
+                Label("返回", systemImage: "chevron.backward")
+            }
+            .buttonStyle(MCButtonStyle(.secondary, compact: true))
+            .disabled(!controllable)
+            .help("返回 (⌘B / Esc)")
+
+            Button(action: actions.home) {
+                Label("主屏", systemImage: "circle")
+            }
+            .buttonStyle(MCButtonStyle(.secondary, compact: true))
+            .disabled(!controllable)
+            .help("主屏幕 (⌘H)")
+
+            Button(action: actions.openTasks) {
+                Label("多任务", systemImage: "rectangle.stack")
+            }
+            .buttonStyle(MCButtonStyle(.secondary, compact: true))
+            .help("切换到多任务 (⌘S)")
+        }
+    }
+}
+
+private struct ControlLiveSessionButton: View {
+    @ObservedObject var mirror: MirrorSession
+    let action: () -> Void
+
+    var body: some View {
+        let title: String = {
+            if mirror.phase == .stopping { return "停止中" }
+            if mirror.phase == .starting { return "取消连接" }
+            return "停止投屏"
+        }()
+        Button(action: action) {
+            Label(title, systemImage: "stop.fill")
+        }
+        .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
+        .disabled(mirror.phase == .stopping)
+    }
+}
+
+private struct ControlLiveTilesGrid: View {
+    @ObservedObject var mirror: MirrorSession
+    @ObservedObject var session: SessionManager
+    let readOnly: Bool
+    let actions: WorkspaceControlActions
+
+    var body: some View {
+        let streaming = mirror.isStreaming
+        let controllable = mirror.canControl
+        let isLeader = session.groupControlEnabled && session.groupControlLeaderID == mirror.id
+        let isFollower = session.groupControlEnabled && !isLeader && controllable
+
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+            tile(
+                title: mirror.isScreenOffState ? "点亮屏幕" : "物理息屏",
+                subtitle: mirror.isScreenOffState ? "已熄灭省电" : "⌘⇧P",
+                icon: mirror.isScreenOffState ? "sun.max.fill" : "moon.fill",
+                active: mirror.isScreenOffState,
+                enabled: controllable,
+                action: actions.toggleScreenPower
+            )
+            tile(
+                title: mirror.isAudioMuted ? "已静音" : "本地声音",
+                subtitle: mirror.isAudioMuted ? "点击恢复" : "Mac 播放",
+                icon: mirror.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                active: mirror.isAudioMuted,
+                danger: mirror.isAudioMuted,
+                enabled: mirror.isAudioAvailable,
+                action: actions.toggleMute
+            )
+            tile(title: "旋转屏幕", subtitle: "⌘R", icon: "rotate.right", enabled: controllable, action: actions.rotate)
+            tile(title: "通知栏", subtitle: "⌘N", icon: "bell.badge", enabled: controllable, action: actions.openNotifications)
+            tile(
+                title: mirror.isRecordingVideo ? "停止录屏" : "MP4 录屏",
+                subtitle: "零重编码 · ⌘⇧E",
+                icon: mirror.isRecordingVideo ? "stop.circle.fill" : "record.circle",
+                active: mirror.isRecordingVideo,
+                danger: mirror.isRecordingVideo,
+                enabled: streaming || mirror.isRecordingVideo,
+                action: actions.toggleRecording
+            )
+            tile(title: "原画截图", subtitle: "⌘⇧S", icon: "camera.fill", enabled: streaming, action: actions.takeScreenshot)
+            tile(title: "电源键", subtitle: "锁屏 / 唤醒", icon: "power", enabled: controllable, action: actions.pressPower)
+            tile(
+                title: "只读保护",
+                subtitle: readOnly ? "已锁定输入" : "允许键鼠控制",
+                icon: readOnly ? "lock.fill" : "lock.open",
+                active: readOnly,
+                enabled: true,
+                action: actions.toggleReadOnlyQuick
+            )
+            tile(
+                title: isLeader ? "群控主控中" : "群控同步",
+                subtitle: isLeader ? "点击关闭" : isFollower ? "当前为跟随" : "广播导航/音量",
+                icon: "person.2.wave.2",
+                active: isLeader,
+                enabled: controllable,
+                action: actions.toggleGroupControl
+            )
+        }
+    }
+
+    private func tile(
         title: String,
         subtitle: String,
         icon: String,

@@ -28,12 +28,13 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     private var phonePaneView: NSView!
     private var phoneStageView: NSView!
     private var placeholderHosting: NSHostingView<IdlePhonePlaceholderView>!
-    private var bottomBarHosting: NSHostingView<WorkspaceBottomBarView>!
     private var resizerView: WorkspaceResizeHandleView!
+    private var rightContainerView: NSView!
     private var inspectorHosting: NSHostingView<DeviceInspectorView>!
+    private var pureSideToolbarHosting: NSHostingView<WorkspacePureSideToolbarView>!
 
     private var phonePaneWidthConstraint: NSLayoutConstraint!
-    private var inspectorWidthConstraint: NSLayoutConstraint!
+    private var rightWidthConstraint: NSLayoutConstraint!
     private var mtkWidthConstraint: NSLayoutConstraint!
     private var mtkHeightConstraint: NSLayoutConstraint!
     private var quickPopover: NSPopover?
@@ -42,14 +43,14 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     private var autoOverlay: AutoClickOverlay?
     private var keyMonitor: Any?
     private var appResignObserver: Any?
+    private var stageFrameObserver: NSObjectProtocol?
     private var videoWidth: CGFloat = 1080
     private var videoHeight: CGFloat = 2400
     private var inspectorWidth: CGFloat = 560
+    private let pureToolbarWidth: CGFloat = 46
     private let minInspectorWidth: CGFloat = 460
     private let maxInspectorWidth: CGFloat = 760
     private var isForceClosing = false
-    private var isTornDown = false
-    private var lastRequestedRotation: Int?
     private var isRotatingDevice = false
     private static let sharedCIContext = CIContext()
 
@@ -82,7 +83,8 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let windowHeight = min(740, max(600, floor(visible.height * 0.86)))
         let phonePaneWidth: CGFloat = 328
-        let totalWidth = savedCollapsed ? phonePaneWidth : (phonePaneWidth + self.inspectorWidth + 1)
+        let initialRightW: CGFloat = savedCollapsed ? 46 : self.inspectorWidth
+        let totalWidth = phonePaneWidth + 1 + initialRightW
 
         var origin = NSPoint(
             x: visible.midX - totalWidth / 2,
@@ -130,6 +132,11 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let appResignObserver { NotificationCenter.default.removeObserver(appResignObserver) }
+        if let stageFrameObserver { NotificationCenter.default.removeObserver(stageFrameObserver) }
+        let mtk = mtkView
+        DispatchQueue.main.async {
+            mtk?.gameInputController.deactivateGameMode()
+        }
     }
 
     // MARK: - View Hierarchy
@@ -191,23 +198,34 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         placeholderHosting.translatesAutoresizingMaskIntoConstraints = false
         phoneStageView.addSubview(placeholderHosting)
 
-        let bottomBar = WorkspaceBottomBarView(
-            state: state,
-            onBack: { [weak self] in self?.sendBack() },
-            onHome: { [weak self] in self?.sendHome() },
-            onTasks: { [weak self] in
+        let actions = WorkspaceControlActions(
+            back: { [weak self] in self?.sendBack() },
+            home: { [weak self] in self?.sendHome() },
+            openTasks: { [weak self] in
                 guard let self else { return }
-                if self.state.isInspectorCollapsed { self.setInspectorCollapsed(false) }
-                self.state.activeTab = .tasks
+                if self.state.isInspectorCollapsed { self.toggleQuickSwitcher() }
+                else { _ = self.switchTab(.tasks, expandIfCollapsed: false) }
             },
-            onToggleScreenPower: { [weak self] in self?.toggleScreenPower() },
-            onScreenshot: { [weak self] in self?.takeScreenshot() },
-            onToggleRecording: { [weak self] in self?.toggleVideoRecording() },
-            onStartOrStop: { [weak self] in self?.toggleStreaming() }
+            startOrStop: { [weak self] in self?.toggleStreaming() },
+            openAutoClick: { [weak self] in
+                guard let self else { return }
+                guard self.switchTab(.control, expandIfCollapsed: true) else { return }
+                self.state.showingAutoClickEditor = true
+            },
+            toggleScreenPower: { [weak self] in self?.toggleScreenPower() },
+            toggleMute: { [weak self] in self?.toggleMute() },
+            rotate: { [weak self] in self?.rotateDevice() },
+            openNotifications: { [weak self] in self?.openNotifications() },
+            toggleRecording: { [weak self] in self?.toggleVideoRecording() },
+            takeScreenshot: { [weak self] in self?.takeScreenshot() },
+            pressPower: { [weak self] in self?.pressPower() },
+            volumeUp: { [weak self] in self?.volumeUp() },
+            volumeDown: { [weak self] in self?.volumeDown() },
+            toggleGameMode: { [weak self] in self?.toggleGameMode() },
+            applyKeyMapPreset: { [weak self] id in self?.applyKeyMapPreset(id) },
+            toggleGroupControl: { [weak self] in self?.toggleGroupControl() },
+            toggleReadOnlyQuick: { [weak self] in self?.toggleReadOnlyQuick() }
         )
-        bottomBarHosting = NSHostingView(rootView: bottomBar)
-        bottomBarHosting.translatesAutoresizingMaskIntoConstraints = false
-        phonePaneView.addSubview(bottomBarHosting)
 
         // 3. Resizable Divider
         resizerView = WorkspaceResizeHandleView(
@@ -217,27 +235,17 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         resizerView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(resizerView)
 
-        // 4. Right Inspector Pane
+        // 4. Right Container (holds either 5-tab Inspector OR 46pt Pure-Mode Side Toolbar)
+        rightContainerView = NSView()
+        rightContainerView.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(rightContainerView)
+
         let inspector = DeviceInspectorView(
             state: state,
             session: sessionManager,
             fileCoordinator: FilePanelCoordinator.shared,
             taskModel: taskModel,
-            actions: WorkspaceControlActions(
-                toggleScreenPower: { [weak self] in self?.toggleScreenPower() },
-                toggleMute: { [weak self] in self?.toggleMute() },
-                rotate: { [weak self] in self?.rotateDevice() },
-                openNotifications: { [weak self] in self?.openNotifications() },
-                toggleRecording: { [weak self] in self?.toggleVideoRecording() },
-                takeScreenshot: { [weak self] in self?.takeScreenshot() },
-                pressPower: { [weak self] in self?.pressPower() },
-                volumeUp: { [weak self] in self?.volumeUp() },
-                volumeDown: { [weak self] in self?.volumeDown() },
-                toggleGameMode: { [weak self] in self?.toggleGameMode() },
-                applyKeyMapPreset: { [weak self] id in self?.applyKeyMapPreset(id) },
-                toggleGroupControl: { [weak self] in self?.toggleGroupControl() },
-                toggleReadOnlyQuick: { [weak self] in self?.toggleReadOnlyQuick() }
-            )
+            actions: actions
         )
         inspectorHosting = NSHostingView(rootView: inspector)
         inspectorHosting.sizingOptions = []
@@ -245,10 +253,19 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             inspectorHosting.safeAreaRegions = []
         }
         inspectorHosting.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(inspectorHosting)
+        rightContainerView.addSubview(inspectorHosting)
+
+        let pureToolbar = WorkspacePureSideToolbarView(state: state, actions: actions)
+        pureSideToolbarHosting = NSHostingView(rootView: pureToolbar)
+        pureSideToolbarHosting.sizingOptions = []
+        if #available(macOS 13.3, *) {
+            pureSideToolbarHosting.safeAreaRegions = []
+        }
+        pureSideToolbarHosting.translatesAutoresizingMaskIntoConstraints = false
+        rightContainerView.addSubview(pureSideToolbarHosting)
 
         phonePaneWidthConstraint = phonePaneView.widthAnchor.constraint(equalToConstant: 328)
-        inspectorWidthConstraint = inspectorHosting.widthAnchor.constraint(equalToConstant: inspectorWidth)
+        rightWidthConstraint = rightContainerView.widthAnchor.constraint(equalToConstant: state.isInspectorCollapsed ? pureToolbarWidth : inspectorWidth)
         mtkWidthConstraint = mtkView.widthAnchor.constraint(equalToConstant: 288)
         mtkHeightConstraint = mtkView.heightAnchor.constraint(equalToConstant: 580)
 
@@ -267,7 +284,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             phoneStageView.topAnchor.constraint(equalTo: phonePaneView.topAnchor),
             phoneStageView.leadingAnchor.constraint(equalTo: phonePaneView.leadingAnchor),
             phoneStageView.trailingAnchor.constraint(equalTo: phonePaneView.trailingAnchor),
-            phoneStageView.bottomAnchor.constraint(equalTo: bottomBarHosting.topAnchor),
+            phoneStageView.bottomAnchor.constraint(equalTo: phonePaneView.bottomAnchor),
 
             mtkView.centerXAnchor.constraint(equalTo: phoneStageView.centerXAnchor),
             mtkView.centerYAnchor.constraint(equalTo: phoneStageView.centerYAnchor),
@@ -279,32 +296,52 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             placeholderHosting.trailingAnchor.constraint(equalTo: phoneStageView.trailingAnchor),
             placeholderHosting.bottomAnchor.constraint(equalTo: phoneStageView.bottomAnchor),
 
-            bottomBarHosting.leadingAnchor.constraint(equalTo: phonePaneView.leadingAnchor),
-            bottomBarHosting.trailingAnchor.constraint(equalTo: phonePaneView.trailingAnchor),
-            bottomBarHosting.bottomAnchor.constraint(equalTo: phonePaneView.bottomAnchor),
-            bottomBarHosting.heightAnchor.constraint(equalToConstant: 44),
-
             resizerView.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
             resizerView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             resizerView.leadingAnchor.constraint(equalTo: phonePaneView.trailingAnchor),
             resizerView.widthAnchor.constraint(equalToConstant: 1),
 
-            inspectorHosting.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
-            inspectorHosting.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            inspectorHosting.leadingAnchor.constraint(equalTo: resizerView.trailingAnchor),
-            inspectorHosting.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            inspectorWidthConstraint
+            rightContainerView.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
+            rightContainerView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            rightContainerView.leadingAnchor.constraint(equalTo: resizerView.trailingAnchor),
+            rightContainerView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            rightWidthConstraint,
+
+            inspectorHosting.topAnchor.constraint(equalTo: rightContainerView.topAnchor),
+            inspectorHosting.bottomAnchor.constraint(equalTo: rightContainerView.bottomAnchor),
+            inspectorHosting.leadingAnchor.constraint(equalTo: rightContainerView.leadingAnchor),
+            inspectorHosting.trailingAnchor.constraint(equalTo: rightContainerView.trailingAnchor),
+
+            pureSideToolbarHosting.topAnchor.constraint(equalTo: rightContainerView.topAnchor),
+            pureSideToolbarHosting.bottomAnchor.constraint(equalTo: rightContainerView.bottomAnchor),
+            pureSideToolbarHosting.leadingAnchor.constraint(equalTo: rightContainerView.leadingAnchor),
+            pureSideToolbarHosting.trailingAnchor.constraint(equalTo: rightContainerView.trailingAnchor)
         ])
 
         // Keep phone screen fitted smoothly inside phoneStageView
         phoneStageView.postsFrameChangedNotifications = true
-        NotificationCenter.default.addObserver(
+        stageFrameObserver = NotificationCenter.default.addObserver(
             forName: NSView.frameDidChangeNotification,
             object: phoneStageView,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.layoutPhoneScreen() }
         }
+    }
+
+    @discardableResult
+    func switchTab(_ tab: DeviceInspectorTab, expandIfCollapsed: Bool = true) -> Bool {
+        if state.activeTab != tab {
+            guard state.projectionGuard.leave() else { return false }
+            state.activeTab = tab
+        }
+        if expandIfCollapsed && state.isInspectorCollapsed {
+            setInspectorCollapsed(false)
+        }
+        if tab == .settings {
+            sessionManager.selectedDevice = state.device
+        }
+        return true
     }
 
     private func setupTaskModelCallbacks() {
@@ -320,9 +357,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             self.mtkView.inputController.sendAppSwitch()
         }
         taskModel.onRevealInAppManager = { [weak self] _ in
-            guard let self else { return }
-            if self.state.isInspectorCollapsed { self.setInspectorCollapsed(false) }
-            self.state.activeTab = .apps
+            _ = self?.switchTab(.apps, expandIfCollapsed: true)
         }
         taskModel.onDidCleanBackground = { [weak self] in
             guard let self, let mirror = self.mirror else { return }
@@ -334,6 +369,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, let window = self.window, event.window === window else { return event }
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            let isEditingText = window.firstResponder is NSText
 
             if flags == .command {
                 switch event.charactersIgnoringModifiers?.lowercased() {
@@ -348,34 +384,36 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
                     self.mtkView.pasteText(NSPasteboard.general.string(forType: .string))
                     return nil
                 case "b":
-                    guard self.mirror?.canControl == true else { return event }
+                    guard !isEditingText, self.mirror?.canControl == true else { return event }
                     self.sendBack()
                     return nil
                 case "h":
-                    guard self.mirror?.canControl == true else { return event }
+                    guard !isEditingText, self.mirror?.canControl == true else { return event }
                     self.sendHome()
                     return nil
                 case "s":
-                    if self.state.isInspectorCollapsed { self.setInspectorCollapsed(false) }
-                    self.state.activeTab = .tasks
+                    guard !isEditingText, self.state.isInspectorCollapsed || self.state.activeTab != .settings else { return event }
+                    _ = self.switchTab(.tasks, expandIfCollapsed: true)
                     return nil
                 case "r":
-                    guard self.mirror?.canControl == true else { return event }
+                    guard !isEditingText,
+                          self.state.isInspectorCollapsed || (self.state.activeTab != .apps && self.state.activeTab != .files),
+                          self.mirror?.canControl == true else { return event }
                     self.rotateDevice()
                     return nil
                 case "n":
-                    guard self.mirror?.canControl == true else { return event }
+                    guard !isEditingText, self.mirror?.canControl == true else { return event }
                     self.openNotifications()
                     return nil
                 default: break
                 }
                 switch event.keyCode {
                 case 126:
-                    guard self.mirror?.canControl == true else { return event }
+                    guard !isEditingText, self.mirror?.canControl == true else { return event }
                     self.volumeUp()
                     return nil
                 case 125:
-                    guard self.mirror?.canControl == true else { return event }
+                    guard !isEditingText, self.mirror?.canControl == true else { return event }
                     self.volumeDown()
                     return nil
                 default: break
@@ -428,7 +466,6 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         self.mirror = session
         self.state.activeSession = session
         self.state.failureMessage = nil
-        self.isTornDown = false
         mtkView.mirror = session
         mtkView.isReadOnly = session.options.readOnlyMode
         mtkView.isHidden = false
@@ -457,7 +494,6 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         self.state.failureMessage = failure
         mtkView.isHidden = true
         placeholderHosting.isHidden = false
-        isTornDown = true
     }
 
     func attachConnection(_ connection: ScrcpyConnection) {
@@ -475,8 +511,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         model.ripple = { [weak self] point in self?.autoOverlay?.flash(point) }
         model.showPanel = { [weak self] in
             guard let self else { return }
-            if self.state.isInspectorCollapsed { self.setInspectorCollapsed(false) }
-            self.state.activeTab = .control
+            guard self.switchTab(.control, expandIfCollapsed: true) else { return }
             self.state.showingAutoClickEditor = true
         }
     }
@@ -501,7 +536,9 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             phonePaneWidthConstraint.constant = targetPhoneW
             if let window, !window.inLiveResize {
                 var frame = window.frame
-                let targetTotalW = state.isInspectorCollapsed ? targetPhoneW : (targetPhoneW + inspectorWidth + 1)
+                let targetTotalW = state.isInspectorCollapsed
+                    ? (targetPhoneW + 1 + pureToolbarWidth)
+                    : (targetPhoneW + 1 + inspectorWidth)
                 frame.size.width = targetTotalW
                 if let visible = window.screen?.visibleFrame {
                     if frame.maxX > visible.maxX { frame.origin.x = max(visible.minX, visible.maxX - frame.width) }
@@ -511,7 +548,6 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         }
         if isRotatingDevice {
             isRotatingDevice = false
-            lastRequestedRotation = nil
         }
         layoutPhoneScreen()
     }
@@ -601,16 +637,19 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
 
     private func applyCollapsedLayout(animated: Bool) {
         let collapsed = state.isInspectorCollapsed
-        resizerView.isHidden = collapsed
         inspectorHosting.isHidden = collapsed
+        pureSideToolbarHosting.isHidden = !collapsed
+        resizerView.isDraggable = !collapsed
+
         let phoneW: CGFloat = state.isLandscape ? 440 : 328
+        let rightW: CGFloat = collapsed ? pureToolbarWidth : inspectorWidth
         phonePaneWidthConstraint.constant = phoneW
-        inspectorWidthConstraint.constant = collapsed ? 0 : inspectorWidth
+        rightWidthConstraint.constant = rightW
 
         guard let window else { return }
         var frame = window.frame
-        let targetWidth = collapsed ? phoneW : (phoneW + inspectorWidth + 1)
-        window.minSize = NSSize(width: collapsed ? phoneW : (phoneW + minInspectorWidth + 1), height: 560)
+        let targetWidth = phoneW + 1 + rightW
+        window.minSize = NSSize(width: collapsed ? (phoneW + 1 + pureToolbarWidth) : (phoneW + 1 + minInspectorWidth), height: 560)
         frame.size.width = targetWidth
         if let visible = window.screen?.visibleFrame, frame.maxX > visible.maxX {
             frame.origin.x = max(visible.minX, visible.maxX - targetWidth)
@@ -629,7 +668,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             return
         }
         inspectorWidth = proposed
-        inspectorWidthConstraint.constant = proposed
+        rightWidthConstraint.constant = proposed
         var frame = window.frame
         frame.size.width = targetTotal
         window.setFrame(frame, display: false, animate: false)
@@ -725,13 +764,17 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         pasteboard.writeObjects([image])
         if !sessionManager.screenshotCopyOnly {
             let dir = sessionManager.resolvedScreenshotDirectoryURL
-            let model = (state.device.model ?? "Android")
-                .replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
-            if let rep = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyyMMdd_HHmmss"
-                let url = dir.appendingPathComponent("MetalCast_\(model)_\(formatter.string(from: Date())).png")
-                try? rep.write(to: url)
+            guard let rep = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+                mtkView.showFeedback("截图已复制，但 PNG 编码失败", symbolName: "camera.fill")
+                return
+            }
+            do {
+                let saved = try ScreenshotStore.write(rep, to: dir)
+                mtkView.showFeedback("截图已保存：\(saved.lastPathComponent)", symbolName: "camera.fill")
+                return
+            } catch {
+                mtkView.showFeedback("截图已复制，但保存失败：\(error.localizedDescription)", symbolName: "camera.fill")
+                return
             }
         }
         mtkView.showFeedback("原画截图已写入剪贴板", symbolName: "camera.fill")
@@ -786,7 +829,8 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         popover.contentViewController = NSHostingController(rootView: TaskSwitcherView(model: taskModel, isPopover: true))
         taskModel.setVisible(true)
         taskModel.searchFocusRequest = UUID()
-        popover.show(relativeTo: mtkView.bounds, of: phoneStageView, preferredEdge: .minY)
+        let anchorRect = mtkView.isHidden ? phoneStageView.bounds : mtkView.frame
+        popover.show(relativeTo: anchorRect, of: phoneStageView, preferredEdge: .minY)
         quickPopover = popover
     }
 
@@ -883,6 +927,8 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         persistGeometry()
         quickPopover?.performClose(nil)
         taskModel.setVisible(false)
+        state.autoClickModel?.teardown()
+        mtkView.gameInputController.deactivateGameMode()
         if let mirror, mirror.isCurrent {
             captureLastFrameSnapshot()
             if mirror.options.powerOffOnClose && mirror.canControl {
@@ -913,27 +959,40 @@ private final class WorkspaceResizeHandleView: NSView {
     private let onDragDelta: (CGFloat) -> Void
     private let onEnd: () -> Void
     private var lastScreenX: CGFloat?
+    var isDraggable = true {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
 
     init(onDragDelta: @escaping (CGFloat) -> Void, onEnd: @escaping () -> Void) {
         self.onDragDelta = onDragDelta
         self.onEnd = onEnd
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        layer?.backgroundColor = MCTheme.nsDockBorder.cgColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = MCTheme.nsDockBorder.cgColor
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func resetCursorRects() {
-        addCursorRect(bounds.insetBy(dx: -3, dy: 0), cursor: .resizeLeftRight)
+        if isDraggable {
+            addCursorRect(bounds.insetBy(dx: -3, dy: 0), cursor: .resizeLeftRight)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isDraggable else { return }
         lastScreenX = NSEvent.mouseLocation.x
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let prev = lastScreenX else { return }
+        guard isDraggable, let prev = lastScreenX else { return }
         let current = NSEvent.mouseLocation.x
         lastScreenX = current
         onDragDelta(current - prev)
@@ -941,6 +1000,6 @@ private final class WorkspaceResizeHandleView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         lastScreenX = nil
-        onEnd()
+        if isDraggable { onEnd() }
     }
 }

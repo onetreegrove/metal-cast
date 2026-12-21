@@ -92,10 +92,7 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
         }
 
         if let tab {
-            controller.state.activeTab = tab
-            if controller.state.isInspectorCollapsed {
-                controller.setInspectorCollapsed(false)
-            }
+            _ = controller.switchTab(tab, expandIfCollapsed: true)
         }
 
         controller.showAndFocus()

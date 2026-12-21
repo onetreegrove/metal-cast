@@ -10,6 +10,7 @@ public final class MP4Recorder: @unchecked Sendable {
     private var videoInput: AVAssetWriterInput?
     private var outputURL: URL?
     private var startPTS: CMTime?
+    private var lastRebasedPTS: CMTime?
     private var frameCount: Int = 0
     private var active = false
 
@@ -45,6 +46,7 @@ public final class MP4Recorder: @unchecked Sendable {
                 self.videoInput = input
                 self.outputURL = outputURL
                 self.startPTS = nil
+                self.lastRebasedPTS = nil
                 self.frameCount = 0
                 self.lock.lock()
                 self.active = true
@@ -72,10 +74,14 @@ public final class MP4Recorder: @unchecked Sendable {
             }
             guard let origin = self.startPTS, input.isReadyForMoreMediaData else { return }
             let rebasedPTS = CMTimeSubtract(pts, origin)
+            guard rebasedPTS.seconds >= 0 else { return }
+            if let last = self.lastRebasedPTS, CMTimeCompare(rebasedPTS, last) <= 0 {
+                return
+            }
             let duration = CMSampleBufferGetDuration(sample)
             var timing = CMSampleTimingInfo(
                 duration: duration.isValid ? duration : CMTime(value: 1, timescale: 60),
-                presentationTimeStamp: rebasedPTS.seconds >= 0 ? rebasedPTS : .zero,
+                presentationTimeStamp: rebasedPTS,
                 decodeTimeStamp: .invalid
             )
             var copy: CMSampleBuffer?
@@ -88,6 +94,7 @@ public final class MP4Recorder: @unchecked Sendable {
             )
             guard status == noErr, let copy else { return }
             if input.append(copy) {
+                self.lastRebasedPTS = rebasedPTS
                 self.frameCount += 1
             }
         }
@@ -116,6 +123,7 @@ public final class MP4Recorder: @unchecked Sendable {
             self.videoInput = nil
             self.outputURL = nil
             self.startPTS = nil
+            self.lastRebasedPTS = nil
             self.frameCount = 0
 
             guard wroteFrames else {

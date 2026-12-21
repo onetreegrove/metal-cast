@@ -15,13 +15,43 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.macscrcpy.connection", qos: .userInteractive)
 
-    public var onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)?
-    public var onVideoData: (@Sendable (Data) -> Void)?
-    public var onAudioData: (@Sendable (Data) -> Void)?
-    public var onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
-    public var onControlReady: (@Sendable () -> Void)?
-    public var onAudioUnavailable: (@Sendable () -> Void)?
-    public var onDisconnected: (@Sendable () -> Void)?
+    private let callbackLock = NSLock()
+    private var _onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)?
+    private var _onVideoData: (@Sendable (Data) -> Void)?
+    private var _onAudioData: (@Sendable (Data) -> Void)?
+    private var _onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
+    private var _onControlReady: (@Sendable () -> Void)?
+    private var _onAudioUnavailable: (@Sendable () -> Void)?
+    private var _onDisconnected: (@Sendable () -> Void)?
+
+    public var onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onDeviceName }
+        set { callbackLock.lock(); _onDeviceName = newValue; callbackLock.unlock() }
+    }
+    public var onVideoData: (@Sendable (Data) -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onVideoData }
+        set { callbackLock.lock(); _onVideoData = newValue; callbackLock.unlock() }
+    }
+    public var onAudioData: (@Sendable (Data) -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onAudioData }
+        set { callbackLock.lock(); _onAudioData = newValue; callbackLock.unlock() }
+    }
+    public var onDeviceMessage: (@Sendable (DeviceMessage) -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onDeviceMessage }
+        set { callbackLock.lock(); _onDeviceMessage = newValue; callbackLock.unlock() }
+    }
+    public var onControlReady: (@Sendable () -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onControlReady }
+        set { callbackLock.lock(); _onControlReady = newValue; callbackLock.unlock() }
+    }
+    public var onAudioUnavailable: (@Sendable () -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onAudioUnavailable }
+        set { callbackLock.lock(); _onAudioUnavailable = newValue; callbackLock.unlock() }
+    }
+    public var onDisconnected: (@Sendable () -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onDisconnected }
+        set { callbackLock.lock(); _onDisconnected = newValue; callbackLock.unlock() }
+    }
 
     private var incomingConnections: [NWConnection] = []
     private var expectedConnections: Int { 1 + (audioEnabled ? 1 : 0) + (controlEnabled ? 1 : 0) }
@@ -236,10 +266,11 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
             // Sanity check: Video packet payload length must be reasonable (e.g. <= 8MB)
             guard packetLen >= 0 && packetLen <= 8 * 1024 * 1024 else {
-                print("❌ [ScrcpyConnection] 异常视频包长度: \(packetLen) 字节，丢弃并重置视频缓冲区")
+                print("❌ [ScrcpyConnection] 异常视频包长度: \(packetLen) 字节，断开连接以避免流失步")
                 videoBuffer.removeAll()
                 videoReadOffset = 0
-                break
+                handleDisconnect()
+                return
             }
 
             // Session metadata packet (flag 1<<63): 12 bytes total, no extra payload
@@ -318,10 +349,11 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
             // Sanity check: Audio packet payload length must be reasonable (e.g. <= 1MB)
             guard packetLen >= 0 && packetLen <= 1024 * 1024 else {
-                print("❌ [ScrcpyConnection] 异常音频包长度: \(packetLen) 字节，丢弃并重置音频缓冲区")
+                print("❌ [ScrcpyConnection] 异常音频包长度: \(packetLen) 字节，停用音频流以防失步")
+                isAudioDisabledByDevice = true
                 audioBuffer.removeAll()
                 audioReadOffset = 0
-                break
+                return
             }
 
             // Check config packet flag (bit 1 of 8-byte header: 1 << 62)

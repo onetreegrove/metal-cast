@@ -105,13 +105,17 @@ public final class VTDecoder: @unchecked Sendable {
         )
 
         if status == noErr, let created = session {
+            var displaced: VTDecompressionSession?
             lock.lock()
             if isInvalidated {
-                lock.unlock()
-                VTDecompressionSessionInvalidate(created)
+                displaced = created
             } else {
+                displaced = self.decompressionSession
                 self.decompressionSession = created
-                lock.unlock()
+            }
+            lock.unlock()
+            if let displaced {
+                VTDecompressionSessionInvalidate(displaced)
             }
         } else {
             print("[VTDecoder] Failed to create decompression session: \(status)")

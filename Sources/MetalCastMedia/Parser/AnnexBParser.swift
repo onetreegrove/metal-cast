@@ -460,6 +460,30 @@ public final class AnnexBParser: @unchecked Sendable {
             sampleBufferOut: &sampleBuffer
         )
 
+        if let sampleBuffer,
+           let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary?.self) {
+            let isSync = slices.contains(where: { isKeyFrameNALU($0) })
+            let notSyncValue: CFBoolean = isSync ? kCFBooleanFalse : kCFBooleanTrue
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                Unmanaged.passUnretained(notSyncValue).toOpaque()
+            )
+        }
+
         return sampleBuffer
+    }
+
+    private func isKeyFrameNALU(_ nalu: Data) -> Bool {
+        guard let head = nalu.first else { return false }
+        switch _codec {
+        case .h264:
+            return (head & 0x1F) == 5 // IDR slice
+        case .h265:
+            let nalType = (head >> 1) & 0x3F
+            return nalType == 19 || nalType == 20 || nalType == 21 // IDR_W_RADL, IDR_N_LP, CRA_NUT
+        }
     }
 }
