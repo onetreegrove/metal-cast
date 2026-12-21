@@ -57,3 +57,47 @@ extension ADBManager {
         }
     }
 }
+
+extension MuMu {
+    // The launcher stays resumed on display 0 even while an app has focus on a
+    // separate MuMu monitor. Never choose the first external or resumed display.
+    static let displayQuery = """
+    dumpsys window windows | grep 'mTopFocusedDisplayId='
+    dumpsys display | grep 'mBaseDisplayInfo=DisplayInfo'
+    """
+
+    static func focusedDisplay(_ snapshot: String) -> Int? {
+        let lines = snapshot.split(whereSeparator: \.isNewline)
+        let focus = lines.compactMap { $0.wholeMatch(of: #/\s*mTopFocusedDisplayId=(\d+)\s*/#)?.1 }
+        guard focus.count == 1, let id = Int(focus[0]), id <= Int32.max else { return nil }
+        if id == 0 { return 0 }
+        for line in lines where line.contains("mBaseDisplayInfo=DisplayInfo{") {
+            guard let match = line.firstMatch(of: #/, displayId (\d+)\b/#), Int(match.1) == id else { continue }
+            guard line.contains("state ON, type EXTERNAL,"),
+                  line.firstMatch(of: #/DeviceProductInfo\{name=mumuscreen[0-9]+,/#) != nil else { return 0 }
+            return id
+        }
+        return nil
+    }
+}
+
+extension ADBManager {
+    public func focusedMuMuDisplay(_ device: ADBDevice) async throws -> Int? {
+        let snapshot = try await appCommand(device, ["shell", MuMu.displayQuery], timeout: 3)
+        return MuMu.focusedDisplay(snapshot)
+    }
+
+    /// scrcpy's default HOME goes to the focused monitor, where MuMu ignores it.
+    public func returnToMuMuLauncher(_ device: ADBDevice) async throws {
+        _ = try await appCommand(device, ["shell", "input", "-d", "0", "keyevent", "KEYCODE_HOME"], timeout: 3)
+    }
+
+    /// Only window lifecycle events wake the focus probe. No log text is stored.
+    public func watchMuMuFocus(_ device: ADBDevice, changed: @escaping @Sendable () -> Void) async throws -> Process {
+        guard let id = device.transportId, !id.isEmpty else { throw CancellationError() }
+        try await validateAppBinding(device, transport: id)
+        return try runner.spawn(args: ["-t", id, "shell", "logcat", "-b", "events", "-T", "1", "-s",
+                                       "wm_set_resumed_activity:I", "wm_task_to_front:I", "wm_task_removed:I",
+                                       "wm_activity_launch_time:I", "input_focus:I"], onOutput: { _ in changed() })
+    }
+}

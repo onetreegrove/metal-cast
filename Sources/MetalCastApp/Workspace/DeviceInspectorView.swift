@@ -160,10 +160,16 @@ struct WorkspacePureSideToolbarView: View {
             .frame(height: 46)
             .background(MCTheme.cardSurface)
         } else {
-            VStack(spacing: 6) { buttons }
-                .padding(.vertical, 10)
-                .frame(width: 46).frame(maxHeight: .infinity)
-                .background(MCTheme.cardSurface)
+            // Short landscape windows still need access to every control.
+            GeometryReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 6) { buttons }
+                        .padding(.vertical, 10)
+                        .frame(width: 46).frame(minHeight: proxy.size.height)
+                }
+            }
+            .frame(width: 46)
+            .background(MCTheme.cardSurface)
         }
     }
 

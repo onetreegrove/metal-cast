@@ -31,7 +31,7 @@ public struct LiveStreamTelemetry: Equatable, Sendable {
     }
 }
 
-private final class StreamTelemetryAccumulator: @unchecked Sendable {
+final class StreamTelemetryAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var windowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var videoBytes: Int = 0
@@ -128,11 +128,13 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var hasControlChannel = false
     @Published private(set) var isScreenOffState = false
     @Published private(set) var isRecordingVideo = false
-    let videoRecorder = MP4Recorder()
-    private var latestFormatDesc: CMVideoFormatDescription?
-    private let telemetryAccumulator = StreamTelemetryAccumulator()
+    private var desktopVideo: MirrorVideoStream?
+    private var visibleVideo: MirrorVideoStream?
+    private var displayFollower: MuMuDisplayFollower?
+    private(set) var displayID = 0
     var frameProgress: FrameProgress {
-        telemetryAccumulator.progress(presented: workspace?.lastPresentation)
+        visibleVideo?.telemetry.progress(presented: workspace?.lastPresentation)
+            ?? FrameProgress(video: nil, decoded: nil, presented: nil)
     }
     private var startupLog = ServerStartupLog()
     let retryReason: VideoEncoderFailure?
@@ -147,7 +149,6 @@ final class MirrorSession: ObservableObject, Identifiable {
     private(set) var currentSocketName: String?
     private var didAttemptPush = false
     private var presentWindow = true
-    private var currentDecoder: VTDecoder?
     private var audioPlayer: AudioPlayer?
     private(set) var connection: ScrcpyConnection?
     weak var workspace: DeviceWorkspaceWindowController?
@@ -260,7 +261,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private func finishRecording() {
         guard isRecordingVideo else { return }
         isRecordingVideo = false
-        let recorder = videoRecorder
+        guard let recorder = visibleVideo?.recorder else { return }
         let finish = Task { @MainActor [weak self, weak owner] in
             let result: Result<URL, Error> = await withCheckedContinuation { continuation in
                 recorder.stop { continuation.resume(returning: $0) }
@@ -288,7 +289,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             activeMTKView?.showFeedback("正在保存上一段录屏，请稍后再试")
             return
         }
-        guard isStreaming, let formatDesc = latestFormatDesc else {
+        guard isStreaming, let visibleVideo, let formatDesc = visibleVideo.format else {
             activeMTKView?.showFeedback("视频流尚未就绪，暂无法录屏")
             return
         }
@@ -300,7 +301,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         let fileURL = dir.appendingPathComponent("MetalCast_\(safeModel)_\(formatter.string(from: Date())).mp4")
         do {
-            try videoRecorder.start(outputURL: fileURL, formatDescription: formatDesc)
+            try visibleVideo.recorder.start(outputURL: fileURL, formatDescription: formatDesc)
             isRecordingVideo = true
             activeMTKView?.showFeedback("开始录屏（等待关键帧…）", symbolName: "record.circle.fill")
             owner?.objectWillChange.send()
@@ -395,7 +396,6 @@ final class MirrorSession: ObservableObject, Identifiable {
             self.stop(failure: "准备投屏超时，请检查设备连接后重试")
         }
         guard await prepareVideoCodec() else { return }
-        let telemetryAccumulator = self.telemetryAccumulator
 
         do {
             // 1. 推送 scrcpy-server.jar
@@ -414,9 +414,6 @@ final class MirrorSession: ObservableObject, Identifiable {
             let socketName = String(format: "scrcpy_%08x", scid)
 
             // 2. 构建解码流水线与音频输出
-            let targetVideoCodec: VideoCodec = (options.selectedCodec == "h265") ? .h265 : .h264
-            let parser = AnnexBParser(codec: targetVideoCodec)
-            let decoder = VTDecoder()
             var localAudioPlayer: AudioPlayer?
             if options.isAudioEnabled {
                 let player = AudioPlayer()
@@ -431,11 +428,6 @@ final class MirrorSession: ObservableObject, Identifiable {
                 audioEnabled: options.isAudioEnabled,
                 controlEnabled: launchControl
             )
-            connection.onVideoPacket = { chunk, pts in
-                telemetryAccumulator.recordVideoBytes(chunk.count)
-                parser.parsePacket(chunk, presentationTimeUs: pts)
-            }
-
             if let audioP = localAudioPlayer {
                 connection.onAudioData = { chunk in
                     audioP.enqueue(data: chunk)
@@ -465,12 +457,6 @@ final class MirrorSession: ObservableObject, Identifiable {
                 }
             }
 
-            parser.onSampleBuffer = { [weak decoder, videoRecorder] sample in
-                videoRecorder.append(sampleBuffer: sample)
-                decoder?.decode(sampleBuffer: sample)
-            }
-
-            self.currentDecoder = decoder
             self.audioPlayer = localAudioPlayer
             self.connection = connection
 
@@ -488,34 +474,20 @@ final class MirrorSession: ObservableObject, Identifiable {
                 stop(failure: "无法初始化 Metal 渲染器")
                 return
             }
-            decoder.onPixelBuffer = { [weak ws, id] pixelBuffer in
-                ws?.renderFrame(pixelBuffer, sessionID: id)
+            let desktop = MirrorVideoStream(session: self, workspace: ws, connection: connection) { [weak self] in
+                self?.receiveFirstFrame()
             }
-            decoder.onFrameDecoded = { [weak self] latencyMs in
-                guard telemetryAccumulator.recordDecodedFrame(latencyMs: latencyMs) else { return }
-                Task { @MainActor [weak self] in
-                    self?.receiveFirstFrame()
-                }
-            }
-            parser.onFormatDescription = { [weak self, weak ws, weak decoder] formatDesc in
-                let dim = CMVideoFormatDescriptionGetDimensions(formatDesc)
-                print("📐 [Session] 提取到视频格式描述: \(dim.width)x\(dim.height)")
-                telemetryAccumulator.recordResolution(width: Int(dim.width), height: Int(dim.height))
-                decoder?.updateFormatDescription(formatDesc)
-                DispatchQueue.main.async {
-                    guard let self, self.isCurrent, self.workspace === ws else { return }
-                    self.latestFormatDesc = formatDesc
-                    ws?.updateResolution(width: Int(dim.width), height: Int(dim.height))
-                }
-            }
+            desktopVideo = desktop
+            visibleVideo = desktop
+            desktop.setVisible(true)
             ws.attachConnection(connection)
 
             connection.onDeviceName = { [weak self] name, codec, w, h in
                 print("🎉 [Session] 成功握手设备: \(name) (\(codec), \(w)x\(h))")
-                telemetryAccumulator.recordResolution(width: w, height: h)
+                desktop.telemetry.recordResolution(width: w, height: h)
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent, w > 0, h > 0 else { return }
-                    self.workspace?.updateResolution(width: w, height: h)
+                    if self.visibleVideo === desktop && desktop.format == nil { self.workspace?.updateResolution(width: w, height: h) }
                     self.finishStartupIfReady()
                 }
             }
@@ -603,8 +575,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                     guard !Task.isCancelled,
                           let self,
                           self.isCurrent else { break }
-                    guard self.isStreaming else { continue }
-                    let snap = telemetryAccumulator.snapshotAndResetWindow()
+                    guard self.isStreaming, let video = self.visibleVideo else { continue }
+                    let snap = video.telemetry.snapshotAndResetWindow()
                     var next = self.liveTelemetry
                     next.fps = snap.fps
                     next.bitrateMbps = snap.bitrateMbps
@@ -630,6 +602,9 @@ final class MirrorSession: ObservableObject, Identifiable {
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .streaming
+        if device.transportId != nil {
+            displayFollower = MuMuDisplayFollower(session: self, adb: adb)
+        }
         updateStreamingStatus()
         if presentWindow, let owner {
             if owner.mayTakeFocus(self) {
@@ -650,8 +625,35 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
+    func showMuMuDisplay(_ video: MirrorVideoStream?, connection appConnection: ScrcpyConnection?, displayID: Int) {
+        guard isCurrent, isStreaming, let workspace, let desktopVideo, let connection else { return }
+        let next = video ?? desktopVideo
+        guard next !== visibleVideo else { return }
+        // A script or partial gesture must never continue on another display.
+        workspace.state.autoClickModel?.endPicking(commit: false)
+        workspace.state.autoClickModel?.stop("MuMu 屏幕已切换", promptName: false)
+        workspace.mtkView.releaseInputFocus()
+        finishRecording()
+        visibleVideo?.setVisible(false)
+        visibleVideo = next
+        self.displayID = displayID
+        if !options.readOnlyMode {
+            let input = workspace.mtkView.inputController
+            if let appConnection, let displayFollower {
+                input.setConnection(appConnection) { [weak displayFollower] in
+                    Task { @MainActor in displayFollower?.returnHome(from: displayID) }
+                }
+            } else {
+                input.setConnection(connection)
+            }
+        }
+        next.setVisible(true)
+        updateStreamingStatus()
+    }
+
     private func updateStreamingStatus() {
-        statusMessage = "投屏运行中 (音频: \(audioStatus), 编码: \(liveTelemetry.codecName)\(options.readOnlyMode ? ", 只读" : ""))"
+        let display = displayID == 0 ? "" : " · MuMu 应用屏 \(displayID)"
+        statusMessage = "投屏运行中\(display) (音频: \(audioStatus), 编码: \(liveTelemetry.codecName)\(options.readOnlyMode ? ", 只读" : ""))"
     }
 
     func focus() {
@@ -686,6 +688,8 @@ final class MirrorSession: ObservableObject, Identifiable {
         launch?.cancel()
         startupTimeout?.cancel()
         telemetryTask?.cancel()
+        let follower = displayFollower?.stop()
+        displayFollower = nil
 
         audioPlayer?.stopAsync()
         audioPlayer = nil
@@ -700,6 +704,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         // Keep the device slot until startup has unwound, including any late process handle.
         cleanupTask = Task { [self] in
             await launch?.value
+            await follower?.value
             if let socket = currentSocketName {
                 if owner?.isBound(self) == true {
                     do {
@@ -725,7 +730,8 @@ final class MirrorSession: ObservableObject, Identifiable {
     private func closeStream() {
         connection?.stop()
         connection = nil
-        currentDecoder?.invalidateAsync()
-        currentDecoder = nil
+        desktopVideo?.stop()
+        desktopVideo = nil
+        visibleVideo = nil
     }
 }

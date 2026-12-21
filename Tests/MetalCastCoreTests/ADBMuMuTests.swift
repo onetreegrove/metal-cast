@@ -38,3 +38,35 @@ struct ADBMuMuTests {
         #expect(catalog.markingCopiesIncomplete().muMuCopyPackages == [original.packageName])
     }
 }
+
+extension ADBMuMuTests {
+    @Test("Follow only a focused MuMu monitor, never an unrelated display or stale snapshot")
+    func displayFocus() {
+        let base = """
+          mBaseDisplayInfo=DisplayInfo{"内置屏幕", displayId 0", state ON, type INTERNAL, deviceProductInfo DeviceProductInfo{name=mumuscreen000, ...}}
+          mBaseDisplayInfo=DisplayInfo{"HDMI 屏幕", displayId 84", state ON, type EXTERNAL, deviceProductInfo DeviceProductInfo{name=mumuscreen061, ...}}
+          mBaseDisplayInfo=DisplayInfo{"HDMI 屏幕", displayId 99", state ON, type EXTERNAL, deviceProductInfo DeviceProductInfo{name=mumuscreen062, ...}}
+        """
+        let focused = "  mTopFocusedDisplayId=84\n" + base
+        #expect(MuMu.focusedDisplay(focused) == 84)
+        #expect(MuMu.focusedDisplay("mTopFocusedDisplayId=99\n" + base) == 99)
+        #expect(MuMu.focusedDisplay("mTopFocusedDisplayId=0\n" + base) == 0)
+        #expect(MuMu.focusedDisplay("mTopFocusedDisplayId=8\n" + base) == nil)
+        #expect(MuMu.focusedDisplay("mTopFocusedDisplayId=99\n" + focused) == nil)
+        #expect(MuMu.focusedDisplay(base) == nil)
+        #expect(MuMu.focusedDisplay(focused.replacingOccurrences(of: "mumuscreen061", with: "HDMI")) == 0)
+        #expect(MuMu.focusedDisplay(focused.replacingOccurrences(of: "EXTERNAL", with: "VIRTUAL")) == 0)
+        #expect(MuMu.focusedDisplay(focused.replacingOccurrences(of: "state ON", with: "state OFF")) == 0)
+    }
+
+    @Test("Secondary capture preserves transport and read-only mode without managing audio or power")
+    func displayArgs() {
+        let primary = ADBManager.buildServerArgs(serial: "emulator")
+        #expect(!primary.contains { $0.hasPrefix("display_id=") })
+        let app = ADBManager.buildServerArgs(serial: "emulator", transportId: "33", control: false,
+                                             powerOn: false, audio: false, displayID: 84)
+        #expect(Array(app.prefix(2)) == ["-t", "33"])
+        #expect(app.contains("display_id=84"))
+        #expect(app.contains("control=false") && app.contains("audio=false") && app.contains("power_on=false"))
+    }
+}

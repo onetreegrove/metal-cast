@@ -49,12 +49,26 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     private var inspectorWidth: CGFloat = 560
     private let pureToolbarWidth: CGFloat = 46
     private var stageBottom: NSLayoutConstraint!
-    private var preferredPhoneWidth: CGFloat?
+    private var initialPhoneWidth: CGFloat = 328
+    private let defaultVideoLength: CGFloat
+    private var explicitVideoWidth: CGFloat?
+    private var videoLengths: [String: Double] = [:]
+    private var hasVideoSize = false
+    private var resizeStart: (orientation: String, size: CGSize)?
+    private var fullScreenTransition = false
+    private var orientationKey: String { state.isLandscape ? "landscape" : "portrait" }
+    private var lengthsKey: String { MirrorLayoutKey.videoLengths + "." + state.device.serial }
     private var compactWidth: CGFloat {
         state.toolbarAtBottom || state.toolbarHidden ? 0 : pureToolbarWidth
     }
-    private var phoneWidth: CGFloat {
-        preferredPhoneWidth ?? (state.isLandscape ? 440 : 328)
+    private var geometry: WorkspaceGeometry {
+        let collapsed = state.isInspectorCollapsed
+        let available = (window?.screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+        let usableInspectorWidth = min(inspectorWidth, max(0, available.width - 273))
+        return WorkspaceGeometry(aspect: videoWidth / videoHeight,
+                                 rightWidth: collapsed ? compactWidth : usableInspectorWidth,
+                                 bottomHeight: collapsed && state.toolbarAtBottom && !state.toolbarHidden ? pureToolbarWidth : 0,
+                                 collapsed: collapsed, available: available)
     }
     private var defaults: UserDefaults { sessionManager.preferences.defaults }
     private let minInspectorWidth: CGFloat = 460
@@ -98,26 +112,27 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         var collapsed = defaults.bool(forKey: "MetalCast.Workspace.inspectorCollapsed." + device.serial)
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let windowHeight = min(740, max(600, floor(visible.height * 0.86)))
+        defaultVideoLength = windowHeight - WorkspaceGeometry.titleHeight - 2 * WorkspaceGeometry.inset
         var requested: CGFloat?
         switch layout.size {
         case .width(let points): requested = min(visible.width, max(320, CGFloat(points)))
-        case .adaptive:
-            let pane = floor((windowHeight - 62) * 0.5) + 24
-            requested = min(visible.width, pane + 1 + (collapsed ? (bottom || hidden ? 0 : 46) : self.inspectorWidth))
+        case .adaptive: break
         case .remembered:
-            if let previous = defaults.object(forKey: "MetalCast.Workspace.phoneWidth." + device.serial) as? Double {
-                self.preferredPhoneWidth = CGFloat(previous)
-            }
+            // The old phoneWidth had no orientation and often contained the width of a landscape app.
+            let key = MirrorLayoutKey.videoLengths + "." + device.serial
+            self.videoLengths = (defaults.dictionary(forKey: key) as? [String: Double] ?? [:])
+                .filter { $0.value.isFinite && $0.value > 0 }
         }
         // Narrow explicit widths fit only the pure projection mode. Opening a
         // management tab can still expand it without changing the saved scheme.
         if let requested, requested < self.inspectorWidth + 281 { collapsed = true }
         self.state.isInspectorCollapsed = collapsed
         let initialRightW: CGFloat = collapsed ? (bottom || hidden ? 0 : 46) : self.inspectorWidth
-        if let requested { self.preferredPhoneWidth = max(272, requested - initialRightW - 1) }
-        let phonePaneWidth = min(self.preferredPhoneWidth ?? 328, max(272, visible.width - initialRightW - 1))
-        if self.preferredPhoneWidth != nil { self.preferredPhoneWidth = phonePaneWidth }
-        let totalWidth = phonePaneWidth + 1 + initialRightW
+        let reserved = initialRightW + WorkspaceGeometry.divider
+        let pane = requested.map { $0 - reserved } ?? initialPhoneWidth
+        initialPhoneWidth = min(max(272, pane), max(272, visible.width - reserved))
+        if requested != nil { explicitVideoWidth = initialPhoneWidth - 2 * WorkspaceGeometry.inset }
+        let totalWidth = initialPhoneWidth + reserved
 
         var origin = NSPoint(
             x: visible.midX - totalWidth / 2,
@@ -313,14 +328,14 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             ])
         }
 
-        phonePaneWidthConstraint = phonePaneView.widthAnchor.constraint(equalToConstant: phoneWidth)
+        phonePaneWidthConstraint = phonePaneView.widthAnchor.constraint(equalToConstant: initialPhoneWidth)
         phonePaneWidthConstraint.priority = .defaultHigh
         stageBottom = phoneStageView.bottomAnchor.constraint(equalTo: phonePaneView.bottomAnchor)
         rightWidthConstraint = rightContainerView.widthAnchor.constraint(equalToConstant: state.isInspectorCollapsed ? compactWidth : inspectorWidth)
         mtkWidthConstraint = mtkView.widthAnchor.constraint(equalToConstant: 288)
         mtkHeightConstraint = mtkView.heightAnchor.constraint(equalToConstant: 580)
 
-        let titleHeight: CGFloat = 38
+        let titleHeight = WorkspaceGeometry.titleHeight
         NSLayoutConstraint.activate([
             titlebarHosting.topAnchor.constraint(equalTo: root.topAnchor),
             titlebarHosting.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -350,7 +365,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             resizerView.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
             resizerView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             resizerView.leadingAnchor.constraint(equalTo: phonePaneView.trailingAnchor),
-            resizerView.widthAnchor.constraint(equalToConstant: 1),
+            resizerView.widthAnchor.constraint(equalToConstant: WorkspaceGeometry.divider),
 
             rightContainerView.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
             rightContainerView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -587,6 +602,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
 
     func updateResolution(width: Int, height: Int) {
         guard width > 0, height > 0 else { return }
+        let aspectChanged = !hasVideoSize || videoWidth * CGFloat(height) != videoHeight * CGFloat(width)
         videoWidth = CGFloat(width)
         videoHeight = CGFloat(height)
         let nowLandscape = width > height
@@ -595,9 +611,14 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             state.autoClickModel?.directionWillChange(to: .init(width: UInt16(clamping: width), height: UInt16(clamping: height)))
         }
         mtkView.inputController.deviceSize = CGSize(width: width, height: height)
-        if state.isLandscape != nowLandscape {
-            state.isLandscape = nowLandscape
-            applyCollapsedLayout(animated: window?.inLiveResize == false)
+        if state.isLandscape != nowLandscape { state.isLandscape = nowLandscape }
+        if !hasVideoSize, let explicitVideoWidth {
+            videoLengths[orientationKey] = geometry.length(forVideoWidth: explicitVideoWidth)
+            self.explicitVideoWidth = nil
+        }
+        hasVideoSize = true
+        if aspectChanged, window?.inLiveResize != true {
+            applyCollapsedLayout(animated: true)
         }
         if isRotatingDevice {
             isRotatingDevice = false
@@ -608,10 +629,8 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     private func layoutPhoneScreen() {
         let bounds = phoneStageView.bounds
         guard bounds.width > 40, bounds.height > 40, videoWidth > 0, videoHeight > 0 else { return }
-        let padX: CGFloat = 12
-        let padY: CGFloat = 12
-        let maxW = max(120, bounds.width - padX * 2)
-        let maxH = max(160, bounds.height - padY * 2)
+        let maxW = bounds.width - 2 * WorkspaceGeometry.inset
+        let maxH = bounds.height - 2 * WorkspaceGeometry.inset
         let aspect = videoWidth / videoHeight
         var w = maxW
         var h = w / aspect
@@ -683,23 +702,34 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         let collapsed = state.isInspectorCollapsed
         inspectorHosting.isHidden = collapsed
         pureSideToolbarHosting.isHidden = !collapsed || state.toolbarHidden
-        stageBottom.constant = collapsed && state.toolbarAtBottom && !state.toolbarHidden ? -pureToolbarWidth : 0
+        let fit = geometry
+        stageBottom.constant = -fit.bottomHeight
         resizerView.isDraggable = !collapsed
+        rightWidthConstraint.constant = fit.rightWidth
 
-        let phoneW = phoneWidth
-        let rightW: CGFloat = collapsed ? compactWidth : inspectorWidth
-        phonePaneWidthConstraint.constant = phoneW
-        rightWidthConstraint.constant = rightW
-
-        guard let window else { return }
+        guard let window, !fullScreenTransition, !window.styleMask.contains(.fullScreen) else { return }
         var frame = window.frame
-        let targetWidth = phoneW + 1 + rightW
-        window.minSize = NSSize(width: max(320, 273 + rightW), height: 560)
-        frame.size.width = targetWidth
-        if let visible = window.screen?.visibleFrame, frame.maxX > visible.maxX {
-            frame.origin.x = max(visible.minX, visible.maxX - targetWidth)
+        let top = frame.maxY
+        let reserved = fit.rightWidth + WorkspaceGeometry.divider
+        if hasVideoSize {
+            let length = videoLengths[orientationKey] ?? fit.defaultLength(defaultVideoLength)
+            frame.size = fit.fitted(length: length)
+            window.minSize = fit.minimum
+        } else {
+            window.minSize = NSSize(width: max(320, 272 + reserved), height: 560)
+            frame.size.width = min(fit.available.width, initialPhoneWidth + reserved)
         }
-        window.setFrame(frame, display: true, animate: animated)
+        phonePaneWidthConstraint.constant = frame.width - reserved
+        frame.origin.y = top - frame.height
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - frame.width))
+            frame.origin.y = max(visible.minY, min(frame.minY, visible.maxY - frame.height))
+        }
+        if frame != window.frame {
+            let animate = animated && window.isVisible && !window.inLiveResize &&
+                !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            window.setFrame(frame, display: true, animate: animate)
+        }
         layoutPhoneScreen()
     }
 
@@ -708,12 +738,14 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         let proposed = min(max(inspectorWidth + deltaX, minInspectorWidth), maxInspectorWidth)
         guard proposed != inspectorWidth else { return }
         let phoneW = phonePaneWidthConstraint.constant
-        let targetTotal = phoneW + proposed + 1
+        let targetTotal = phoneW + proposed + WorkspaceGeometry.divider
         if let visible = window.screen?.visibleFrame, window.frame.minX + targetTotal > visible.maxX + 2 {
             return
         }
         inspectorWidth = proposed
         rightWidthConstraint.constant = proposed
+        if window.styleMask.contains(.fullScreen) { return }
+        window.minSize = hasVideoSize ? geometry.minimum : NSSize(width: 273 + proposed, height: 560)
         var frame = window.frame
         frame.size.width = targetTotal
         window.setFrame(frame, display: false, animate: false)
@@ -932,9 +964,6 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         guard let window else { return }
         defaults.set(state.toolbarAtBottom ? "bottom" : "right", forKey: MirrorLayoutKey.toolbarPosition + "." + state.device.serial)
         defaults.set(state.toolbarHidden, forKey: MirrorLayoutKey.toolbarHidden + "." + state.device.serial)
-        if let preferredPhoneWidth {
-            defaults.set(Double(preferredPhoneWidth), forKey: "MetalCast.Workspace.phoneWidth." + state.device.serial)
-        }
         defaults.set(Double(window.frame.origin.x), forKey: originXKey)
         defaults.set(Double(window.frame.origin.y), forKey: originYKey)
         defaults.set(Double(inspectorWidth), forKey: inspectorWidthKey)
@@ -951,13 +980,52 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         mirror?.focusChanged(isKey: false)
     }
 
+    public func windowWillStartLiveResize(_ notification: Notification) {
+        if let window, hasVideoSize { resizeStart = (orientationKey, window.frame.size) }
+    }
+
+    public func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard hasVideoSize, !fullScreenTransition, !sender.styleMask.contains(.fullScreen) else { return frameSize }
+        // AppKit may propose the original height on each event of a horizontal drag.
+        let current = sender.frame.size
+        let reference = frameSize.width == current.width || frameSize.height == current.height
+            ? current : (resizeStart?.size ?? current)
+        return geometry.resized(from: reference, to: frameSize)
+    }
+
     public func windowDidEndLiveResize(_ notification: Notification) {
-        preferredPhoneWidth = max(272, phonePaneView.bounds.width)
-        phonePaneWidthConstraint.constant = phoneWidth
+        defer { resizeStart = nil }
+        guard let window, !fullScreenTransition, !window.styleMask.contains(.fullScreen) else { return }
+        if hasVideoSize {
+            // A rotation mid-drag must not save the previous orientation's dimensions.
+            if resizeStart?.orientation == orientationKey {
+                let length = geometry.videoLength(in: window.frame.size)
+                videoLengths[orientationKey] = length
+                var saved = defaults.dictionary(forKey: lengthsKey) as? [String: Double] ?? [:]
+                saved[orientationKey] = length
+                defaults.set(saved, forKey: lengthsKey)
+            }
+            applyCollapsedLayout(animated: false)
+        } else {
+            initialPhoneWidth = max(272, window.frame.width - geometry.rightWidth - WorkspaceGeometry.divider)
+            explicitVideoWidth = initialPhoneWidth - 2 * WorkspaceGeometry.inset
+            phonePaneWidthConstraint.constant = initialPhoneWidth
+        }
         persistGeometry()
     }
 
+    public func windowWillEnterFullScreen(_ notification: Notification) { fullScreenTransition = true }
+    public func windowDidEnterFullScreen(_ notification: Notification) { fullScreenTransition = false }
+    public func windowDidFailToEnterFullScreen(_ window: NSWindow) { fullScreenTransition = false }
+    public func windowDidFailToExitFullScreen(_ window: NSWindow) { fullScreenTransition = false }
+    public func windowWillExitFullScreen(_ notification: Notification) { fullScreenTransition = true }
+    public func windowDidExitFullScreen(_ notification: Notification) {
+        fullScreenTransition = false
+        applyCollapsedLayout(animated: false)
+    }
+
     public func windowDidMove(_ notification: Notification) {
+        guard !fullScreenTransition, window?.styleMask.contains(.fullScreen) == false else { return }
         persistGeometry()
     }
 

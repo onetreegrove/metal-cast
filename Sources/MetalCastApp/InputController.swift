@@ -10,6 +10,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
     }
     var recorder: MacroRecorder?
     var onManualPress: (() -> Void)?
+    var onManualRelease: (() -> Void)?
     public var invertScroll: Bool = false
     public private(set) weak var connection: ScrcpyConnection?
 
@@ -17,7 +18,10 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         self.connection = connection
     }
 
-    public func setConnection(_ connection: ScrcpyConnection) {
+    private var homeAction: (() -> Void)?
+
+    public func setConnection(_ connection: ScrcpyConnection, homeAction: (() -> Void)? = nil) {
+        self.homeAction = homeAction
         self.connection = connection
     }
 
@@ -120,6 +124,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         guard lastTouch != nil else { return }
         lastTouch = mapPoint(point, in: viewSize, clamped: true) ?? lastTouch
         releaseManualTouch()
+        onManualRelease?()
     }
 
     public func handleScroll(
@@ -148,7 +153,10 @@ public final class InputController: ScriptSink, @unchecked Sendable {
     }
 
     public func sendHome() {
-        // Android KEYCODE_HOME = 3
+        if let homeAction {
+            if connection?.inputAllowed == true { homeAction() }
+            return
+        }
         sendKeycode(3)
     }
 

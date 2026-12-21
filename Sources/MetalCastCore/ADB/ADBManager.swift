@@ -587,6 +587,7 @@ public actor ADBManager {
         showTouches: Bool = false,
         clipboardAutosync: Bool = true,
         captureOrientation: String? = nil,
+        displayID: Int = 0,
         scid: UInt32? = nil
     ) -> [String] {
         var args = Self.target(serial, transportId) + [
@@ -630,6 +631,7 @@ public actor ADBManager {
             args.append("capture_orientation=\(captureOrientation)")
         }
 
+        if displayID > 0 { args.append("display_id=\(displayID)") }
         if let scid = scid {
             let hexScid = String(format: "%08x", scid)
             args.append("scid=\(hexScid)")
@@ -670,6 +672,7 @@ public actor ADBManager {
         showTouches: Bool = false,
         clipboardAutosync: Bool = true,
         captureOrientation: String? = nil,
+        displayID: Int = 0,
         scid: UInt32? = nil,
         onExit: (@Sendable (Int32) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
@@ -696,6 +699,7 @@ public actor ADBManager {
             showTouches: showTouches,
             clipboardAutosync: clipboardAutosync,
             captureOrientation: captureOrientation,
+            displayID: displayID,
             scid: scid
         )
 
