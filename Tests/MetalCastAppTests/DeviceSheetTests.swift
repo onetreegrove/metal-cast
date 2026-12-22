@@ -6,6 +6,35 @@ import Testing
 
 @MainActor
 struct DeviceSheetTests {
+    @Test("Dismissing the launcher closes only its current borderless menu panel")
+    func dismissMenuBarPopover() {
+        _ = NSApplication.shared
+        final class MenuPanel: NSPanel {
+            var closeCount = 0
+            override func close() {
+                closeCount += 1
+                super.close()
+            }
+        }
+        let popover = MenuBarPopover()
+        let host = NSHostingView(rootView: MenuBarPopover.Anchor(popover: popover).frame(width: 40, height: 40))
+        func panel() -> MenuPanel {
+            let panel = MenuPanel(contentRect: host.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.contentView = host
+            host.layoutSubtreeIfNeeded()
+            return panel
+        }
+        let first = panel()
+        popover.dismiss()
+        #expect(first.closeCount == 1)
+        first.contentView = nil
+        let reopened = panel()
+        popover.dismiss()
+        #expect(reopened.closeCount == 1)
+        #expect(first.closeCount == 1)
+    }
+
     @Test("Adding a device looks the same with or without an existing selection")
     func addDeviceIgnoresSelection() throws {
         _ = NSApplication.shared

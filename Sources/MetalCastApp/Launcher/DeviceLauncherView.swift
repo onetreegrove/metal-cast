@@ -2,6 +2,29 @@ import AppKit
 import MetalCastCore
 import SwiftUI
 
+// The menu panel has no close button and may lose key status to a context menu.
+// Resolve its window from the launcher content at the time of the action.
+@MainActor
+final class MenuBarPopover: ObservableObject {
+    private weak var anchor: NSView?
+
+    func dismiss() {
+        anchor?.window?.close()
+    }
+
+    struct Anchor: NSViewRepresentable {
+        let popover: MenuBarPopover
+
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            popover.anchor = view
+            return view
+        }
+
+        func updateNSView(_ nsView: NSView, context: Context) {}
+    }
+}
+
 /// The device list lives exclusively in the menu bar.
 struct DeviceLauncherView: View {
     enum Destination: Identifiable {
@@ -20,14 +43,9 @@ struct DeviceLauncherView: View {
     @ObservedObject private var coordinator = DeviceWorkspaceCoordinator.shared
     @ObservedObject private var preferences = PreferencesNavigation.shared
 
-    let onDismissPopover: () -> Void
+    @StateObject private var popover = MenuBarPopover()
     let openDeviceWindow: (Destination) -> Void
     @State private var hoveredID: String?
-
-    init(onDismissPopover: @escaping () -> Void, openDeviceWindow: @escaping (Destination) -> Void) {
-        self.onDismissPopover = onDismissPopover
-        self.openDeviceWindow = openDeviceWindow
-    }
 
     private var onlineDevices: [ADBDevice] {
         session.devices.filter { $0.state == .device }
@@ -100,21 +118,27 @@ struct DeviceLauncherView: View {
         }
         .frame(width: 356, height: min(540, max(320, CGFloat(onlineDevices.count * 64 + pendingDevices.count * 58 + 250))))
         .background(MCTheme.windowBackground)
+        .background(MenuBarPopover.Anchor(popover: popover).allowsHitTesting(false))
         .onAppear {
             Task { await session.refreshDevices() }
         }
     }
 
     private func showWindow(_ destination: Destination) {
-        onDismissPopover()
+        popover.dismiss()
         openDeviceWindow(destination)
+    }
+
+    private func showWorkspace(_ device: ADBDevice, autoStart: Bool) {
+        popover.dismiss()
+        coordinator.openOrFocus(device: device, autoStart: autoStart)
     }
 
     // MARK: - Header
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            Text("MetalCast 控制中心")
+            Text("控制中心")
                 .font(.system(size: 13.5, weight: .bold))
                 .foregroundStyle(MCTheme.textPrimary)
                 .lineLimit(1)
@@ -215,8 +239,7 @@ struct DeviceLauncherView: View {
             Spacer(minLength: 4)
 
             Button(isOpen ? "显示" : "打开 ›") {
-                onDismissPopover()
-                coordinator.openOrFocus(device: device, autoStart: true)
+                showWorkspace(device, autoStart: true)
             }
             .buttonStyle(MCButtonStyle(isOpen ? .secondary : .primary, compact: true))
         }
@@ -233,12 +256,10 @@ struct DeviceLauncherView: View {
         .onHover { hoveredID = $0 ? device.id : nil }
         .contextMenu {
             Button(isOpen ? "显示设备窗口" : "打开设备窗口并投屏") {
-                onDismissPopover()
-                coordinator.openOrFocus(device: device, autoStart: true)
+                showWorkspace(device, autoStart: true)
             }
             Button("打开设备窗口（不自动投屏）") {
-                onDismissPopover()
-                coordinator.openOrFocus(device: device, autoStart: false)
+                showWorkspace(device, autoStart: false)
             }
             Divider()
             Button("设备详情…") {
@@ -354,13 +375,13 @@ struct DeviceLauncherView: View {
 
     private var footerBar: some View {
         HStack(spacing: 6) {
-            PreferencesTabButton(tab: .globalDefaults, preferences: preferences, onBeforeOpen: onDismissPopover) {
+            PreferencesTabButton(tab: .globalDefaults, preferences: preferences, onBeforeOpen: popover.dismiss) {
                 Text("投屏方案")
                     .font(.system(size: 11.5, weight: .medium))
             }
             .buttonStyle(MCButtonStyle(.ghost, compact: true))
 
-            PreferencesTabButton(tab: .general, preferences: preferences, onBeforeOpen: onDismissPopover) {
+            PreferencesTabButton(tab: .general, preferences: preferences, onBeforeOpen: popover.dismiss) {
                 Text("偏好设置")
                     .font(.system(size: 11.5, weight: .medium))
             }

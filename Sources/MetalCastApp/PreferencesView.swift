@@ -44,11 +44,52 @@ final class PreferencesNavigation: ObservableObject {
     }
 }
 
+/// Keep the Settings scene and its close delegate, including the unsaved draft check.
+@MainActor
+final class PreferencesWindowFrame: ObservableObject {
+    private weak var anchor: NSView?
+
+    func close() {
+        anchor?.window?.performClose(nil)
+    }
+
+    struct Anchor: NSViewRepresentable {
+        let frame: PreferencesWindowFrame
+
+        final class View: NSView {
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                guard let window else { return }
+                // Preserve the titled style for keyboard focus, ⌘W and windowShouldClose.
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.titlebarSeparatorStyle = .none
+                for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                    window.standardWindowButton(button)?.isHidden = true
+                }
+                window.isOpaque = false
+                window.backgroundColor = .clear
+                window.hasShadow = true
+                window.isMovableByWindowBackground = true
+            }
+        }
+
+        func makeNSView(context: Context) -> View {
+            let view = View()
+            frame.anchor = view
+            return view
+        }
+
+        func updateNSView(_ nsView: View, context: Context) {}
+    }
+}
+
 @MainActor
 public struct PreferencesView: View {
     @ObservedObject private var session: SessionManager
     @ObservedObject private var appearance: AppAppearanceManager
     @ObservedObject private var navigation: PreferencesNavigation
+    @StateObject private var windowFrame = PreferencesWindowFrame()
     @State private var hoveredTab: PreferencesTab?
     @State private var showingScopeSheet = false
     @State private var showingCleanup = false
@@ -66,6 +107,29 @@ public struct PreferencesView: View {
     }
 
     public var body: some View {
+        VStack(spacing: 0) {
+            MCDialogHeader(title: "偏好设置", close: windowFrame.close, closeShortcut: nil) {
+                EmptyView()
+            }
+            panes
+        }
+        .frame(minWidth: 680, idealWidth: 974, maxWidth: 1320, minHeight: 380, idealHeight: 626, maxHeight: 940)
+        .foregroundStyle(MCTheme.textPrimary)
+        .background(MCTheme.windowBackground)
+        .clipShape(RoundedRectangle(cornerRadius: MCRadius.dialog, style: .continuous))
+        .background(PreferencesWindowFrame.Anchor(frame: windowFrame).allowsHitTesting(false))
+        .ignoresSafeArea(.container, edges: .top)
+        .onChange(of: navigation.selected) { _ in shortcutQuery = "" }
+        .sheet(isPresented: $showingScopeSheet) { ConfigurationScopeSheet() }
+        .sheet(isPresented: $showingCleanup) { ProjectionCleanupSheet(session: session) }
+        .alert("无法打开截图目录", isPresented: $folderOpenFailed) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请检查文件夹是否存在，或重新选择目录。")
+        }
+    }
+
+    private var panes: some View {
         HStack(spacing: 0) {
             sidebar
             Rectangle().fill(MCTheme.border).frame(width: 1)
@@ -111,17 +175,6 @@ public struct PreferencesView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-        .frame(minWidth: 680, idealWidth: 974, maxWidth: 1320, minHeight: 380, idealHeight: 626, maxHeight: 940)
-        .foregroundStyle(MCTheme.textPrimary)
-        .background(MCTheme.windowBackground)
-        .onChange(of: navigation.selected) { _ in shortcutQuery = "" }
-        .sheet(isPresented: $showingScopeSheet) { ConfigurationScopeSheet() }
-        .sheet(isPresented: $showingCleanup) { ProjectionCleanupSheet(session: session) }
-        .alert("无法打开截图目录", isPresented: $folderOpenFailed) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text("请检查文件夹是否存在，或重新选择目录。")
         }
     }
 

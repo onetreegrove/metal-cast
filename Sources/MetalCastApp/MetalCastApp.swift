@@ -22,10 +22,7 @@ struct MetalCastApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            DeviceLauncherView(
-                onDismissPopover: appDelegate.dismissMenuBarPopover,
-                openDeviceWindow: appDelegate.openDeviceWindow
-            )
+            DeviceLauncherView(openDeviceWindow: appDelegate.openDeviceWindow)
         } label: {
             MenuBarStatusLabel()
         }
@@ -38,6 +35,7 @@ struct MetalCastApp: App {
                     NSApp.activate(ignoringOtherApps: true)
                 }
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 974, height: 626)
         .windowResizability(.contentSize)
     }
@@ -79,7 +77,7 @@ final class DeviceDialogWindow: NSWindow {
     }
 
     func install<Content: View>(_ content: Content, size: NSSize? = nil) {
-        let host = NSHostingView(rootView: content.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)))
+        let host = NSHostingView(rootView: content.clipShape(RoundedRectangle(cornerRadius: MCRadius.dialog, style: .continuous)))
         if let size {
             host.sizingOptions = []
             setContentSize(size)
@@ -209,16 +207,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-    }
-
-    @MainActor
-    func dismissMenuBarPopover() {
-        for window in NSApp.windows where window.isVisible {
-            let className = NSStringFromClass(type(of: window))
-            if className.contains("MenuBarExtra") || className.contains("StatusBarWindow") {
-                window.performClose(nil)
-            }
-        }
     }
 
     @MainActor

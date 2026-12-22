@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 public enum MCRadius {
+    static let dialog: CGFloat = 14
     public static let card: CGFloat = 11
     public static let control: CGFloat = 8
     public static let small: CGFloat = 6
@@ -181,6 +182,37 @@ public struct MCBrandMark: View {
 }
 
 // MARK: - Shared SwiftUI Primitives
+
+struct MCDialogHeader<Actions: View>: View {
+    let title: String
+    let close: () -> Void
+    let closeShortcut: KeyboardShortcut?
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                MCBrandMark(size: 24)
+                Text(title)
+                    .font(.system(size: 16, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                actions()
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
+                .accessibilityLabel("关闭")
+                .keyboardShortcut(closeShortcut)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(MCTheme.cardSurface)
+            Rectangle().fill(MCTheme.border).frame(height: 1)
+        }
+    }
+}
 
 public struct MCCard<Content: View>: View {
     private let padding: CGFloat

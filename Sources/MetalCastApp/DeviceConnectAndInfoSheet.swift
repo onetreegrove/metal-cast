@@ -175,11 +175,7 @@ struct AddDeviceSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                MCBrandMark(size: 24)
-                Text("添加设备")
-                    .font(.system(size: 16, weight: .bold))
-                Spacer()
+            MCDialogHeader(title: "添加设备", close: dismiss, closeShortcut: .cancelAction) {
                 if form.tab == .nearby {
                     Button {
                         form.result = nil
@@ -190,18 +186,7 @@ struct AddDeviceSheet: View {
                     .buttonStyle(MCButtonStyle(.ghost, compact: true))
                     .disabled(session.isScanningWireless || actions.progress != nil)
                 }
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-                .accessibilityLabel("关闭")
-                .keyboardShortcut(.cancelAction)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-
-            Rectangle().fill(MCTheme.border).frame(height: 1)
 
             VStack(spacing: 14) {
                 MCSegmentedControl(
