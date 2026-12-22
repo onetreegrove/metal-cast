@@ -11,32 +11,27 @@ struct PreferencesViewTests {
     func preferencesFrame() throws {
         _ = NSApplication.shared
         let rect = NSRect(x: 0, y: 0, width: 974, height: 626)
-        let window = NSWindow(contentRect: rect, styleMask: [.titled, .fullSizeContentView, .closable, .resizable],
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { window.close() }
-        window.appearance = NSAppearance(named: .darkAqua)
         let suite = "MetalCast.Preferences.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = SessionManager(defaults: defaults) { _ in }
         let navigation = PreferencesNavigation()
-        let root = PreferencesView(navigation: navigation, session: session, appearance: AppAppearanceManager(defaults: defaults))
-        let host = NSHostingView(rootView: root)
-        window.contentView = host
+        let window = PreferencesWindow(navigation: navigation, session: session, appearance: AppAppearanceManager(defaults: defaults))
+        defer { window.close() }
+        let host = try #require(window.contentView)
         window.setContentSize(rect.size)
         host.layoutSubtreeIfNeeded()
         let frame = try #require(host.superview)
         frame.layoutSubtreeIfNeeded()
-        #expect(window.titleVisibility == .hidden && window.titlebarAppearsTransparent)
-        #expect(window.standardWindowButton(.closeButton)?.isHidden == true)
-        #expect(window.canBecomeKey)
+        #expect(!window.styleMask.contains(.titled))
+        #expect(window.contentLayoutRect == host.bounds)
+        #expect(window.canBecomeKey && window.canBecomeMain)
         #expect(window.styleMask.contains(.resizable))
         #expect(!window.isOpaque && window.backgroundColor == .clear)
         #expect(window.isMovableByWindowBackground)
         #expect(host.bounds.size == window.frame.size)
         #expect(frame.bounds.size == rect.size)
-        // The transparent system title bar must not intercept clicks on the custom close button.
+        // The close button must lie inside the interactive content area.
         let closePoint = NSPoint(x: host.bounds.maxX - 34, y: host.isFlipped ? 28 : host.bounds.maxY - 28)
         let hit = try #require(frame.hitTest(host.convert(closePoint, to: frame.superview)))
         #expect(hit === host || hit.isDescendant(of: host))

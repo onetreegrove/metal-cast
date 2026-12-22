@@ -31,7 +31,7 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// Shared by the control center and Settings, never persisted as a device preference.
+/// Shared by the control center and preferences, never persisted as a device preference.
 @MainActor
 final class PreferencesNavigation: ObservableObject {
     static let shared = PreferencesNavigation()
@@ -44,43 +44,40 @@ final class PreferencesNavigation: ObservableObject {
     }
 }
 
-/// Keep the Settings scene and its close delegate, including the unsaved draft check.
-@MainActor
-final class PreferencesWindowFrame: ObservableObject {
-    private weak var anchor: NSView?
+final class PreferencesWindow: DialogWindow {
+    private static var current: PreferencesWindow?
 
-    func close() {
-        anchor?.window?.performClose(nil)
+    static func show(_ tab: PreferencesTab? = nil) {
+        let navigation = PreferencesNavigation.shared
+        if let tab, navigation.selected != tab, navigation.guardEdits.leave() {
+            navigation.selected = tab
+            navigation.request = UUID()
+        }
+
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        let window = current ?? PreferencesWindow(navigation: navigation, session: .shared, appearance: .shared)
+        current = window
+        NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
     }
 
-    struct Anchor: NSViewRepresentable {
-        let frame: PreferencesWindowFrame
-
-        final class View: NSView {
-            override func viewDidMoveToWindow() {
-                super.viewDidMoveToWindow()
-                guard let window else { return }
-                // Preserve the titled style for keyboard focus, ⌘W and windowShouldClose.
-                window.titleVisibility = .hidden
-                window.titlebarAppearsTransparent = true
-                window.titlebarSeparatorStyle = .none
-                for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-                    window.standardWindowButton(button)?.isHidden = true
-                }
-                window.isOpaque = false
-                window.backgroundColor = .clear
-                window.hasShadow = true
-                window.isMovableByWindowBackground = true
-            }
+    init(navigation: PreferencesNavigation, session: SessionManager, appearance: AppAppearanceManager) {
+        super.init(resizable: true)
+        title = "偏好设置"
+        let root = PreferencesView(navigation: navigation, session: session, appearance: appearance) { [weak self] in
+            self?.performClose(nil)
         }
+        install(root, size: NSSize(width: 974, height: 626))
+        contentMinSize = NSSize(width: 680, height: 380)
+        contentMaxSize = NSSize(width: 1320, height: 940)
+        center()
+        setFrameAutosaveName("MetalCast.Preferences")
+    }
 
-        func makeNSView(context: Context) -> View {
-            let view = View()
-            frame.anchor = view
-            return view
-        }
-
-        func updateNSView(_ nsView: View, context: Context) {}
+    override func close() {
+        super.close()
+        if Self.current === self { Self.current = nil }
     }
 }
 
@@ -89,7 +86,8 @@ public struct PreferencesView: View {
     @ObservedObject private var session: SessionManager
     @ObservedObject private var appearance: AppAppearanceManager
     @ObservedObject private var navigation: PreferencesNavigation
-    @StateObject private var windowFrame = PreferencesWindowFrame()
+    @Environment(\.dismiss) private var dismiss
+    private let closeWindow: (() -> Void)?
     @State private var hoveredTab: PreferencesTab?
     @State private var showingScopeSheet = false
     @State private var showingCleanup = false
@@ -100,7 +98,9 @@ public struct PreferencesView: View {
         self.init(navigation: PreferencesNavigation(initialTab), session: .shared, appearance: .shared)
     }
 
-    init(navigation: PreferencesNavigation, session: SessionManager, appearance: AppAppearanceManager) {
+    init(navigation: PreferencesNavigation, session: SessionManager, appearance: AppAppearanceManager,
+         closeWindow: (() -> Void)? = nil) {
+        self.closeWindow = closeWindow
         self.navigation = navigation
         self.session = session
         self.appearance = appearance
@@ -108,7 +108,8 @@ public struct PreferencesView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            MCDialogHeader(title: "偏好设置", close: windowFrame.close, closeShortcut: nil) {
+            MCDialogHeader(title: "偏好设置", close: closeWindow ?? { dismiss() },
+                           closeShortcut: KeyboardShortcut("w", modifiers: .command)) {
                 EmptyView()
             }
             panes
@@ -116,9 +117,6 @@ public struct PreferencesView: View {
         .frame(minWidth: 680, idealWidth: 974, maxWidth: 1320, minHeight: 380, idealHeight: 626, maxHeight: 940)
         .foregroundStyle(MCTheme.textPrimary)
         .background(MCTheme.windowBackground)
-        .clipShape(RoundedRectangle(cornerRadius: MCRadius.dialog, style: .continuous))
-        .background(PreferencesWindowFrame.Anchor(frame: windowFrame).allowsHitTesting(false))
-        .ignoresSafeArea(.container, edges: .top)
         .onChange(of: navigation.selected) { _ in shortcutQuery = "" }
         .sheet(isPresented: $showingScopeSheet) { ConfigurationScopeSheet() }
         .sheet(isPresented: $showingCleanup) { ProjectionCleanupSheet(session: session) }

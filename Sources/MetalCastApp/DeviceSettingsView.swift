@@ -53,7 +53,6 @@ struct ProjectionTargetEditor: View {
     @ObservedObject var session: SessionManager
     let device: ADBDevice
     var guardEdits: ProjectionEditGuard?
-    @Environment(\.self) private var environment
     @State private var draft: TargetDraft
     @State private var original: TargetDraft
     @State private var history: [TargetDraft] = []
@@ -232,8 +231,7 @@ struct ProjectionTargetEditor: View {
         guard navigation.guardEdits.leave() else { return }
         navigation.selected = .globalDefaults
         navigation.request = UUID()
-        if #available(macOS 14, *) { environment.openSettings() }
-        else { NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) }
+        PreferencesWindow.show()
     }
 
     private func saveAs() {

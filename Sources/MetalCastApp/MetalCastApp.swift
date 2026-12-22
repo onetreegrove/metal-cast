@@ -7,7 +7,6 @@ import SwiftUI
 @main
 struct MetalCastApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @StateObject private var preferences = PreferencesNavigation.shared
 
     init() {
         // Exercise the packaged renderer without opening a window or starting ADB.
@@ -27,17 +26,12 @@ struct MetalCastApp: App {
             MenuBarStatusLabel()
         }
         .menuBarExtraStyle(.window)
-
-        Settings {
-            PreferencesView(navigation: preferences, session: .shared, appearance: .shared)
-                .onAppear {
-                    appDelegate.ensureRegularPolicy()
-                    NSApp.activate(ignoringOtherApps: true)
-                }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("偏好设置…") { PreferencesWindow.show() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 974, height: 626)
-        .windowResizability(.contentSize)
     }
 }
 
@@ -58,15 +52,14 @@ private struct MenuBarStatusLabel: View {
     }
 }
 
-/// The device dialogs draw their own title and close control.
-final class DeviceDialogWindow: NSWindow {
-    let actions = DeviceWindowActions()
-    private var isConfigured = false
+/// These windows draw their own title bar. Never put a native title bar above their content.
+class DialogWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
-    init() {
-        super.init(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+    init(resizable: Bool = false) {
+        let style: NSWindow.StyleMask = resizable ? [.resizable, .closable, .miniaturizable] : .borderless
+        super.init(contentRect: .zero, styleMask: style, backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         isRestorable = false
         isOpaque = false
@@ -85,6 +78,16 @@ final class DeviceDialogWindow: NSWindow {
         contentView = host
         if size == nil { setContentSize(host.fittingSize) }
     }
+
+    override func performClose(_ sender: Any?) {
+        guard attachedSheet == nil, delegate?.windowShouldClose?(self) != false else { return }
+        close()
+    }
+}
+
+final class DeviceDialogWindow: DialogWindow {
+    let actions = DeviceWindowActions()
+    private var isConfigured = false
 
     func configure(for destination: DeviceLauncherView.Destination, session: SessionManager,
                    onManageDevice: @escaping (ADBDevice) -> Void) {
@@ -129,8 +132,6 @@ final class DeviceDialogWindow: NSWindow {
         actions.close()
         super.close()
     }
-
-    override func performClose(_ sender: Any?) { close() }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -190,6 +191,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         windowObservers.append(closeObserver)
+
+        if CommandLine.arguments.contains("--preferences") {
+            DispatchQueue.main.async { PreferencesWindow.show(.general) }
+        }
     }
 
     // MenuBarExtra is transient. Device windows must have no parent or sheet relationship to it.
@@ -351,23 +356,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.applicationIconImage = icon
                 return
             }
-        }
-    }
-}
-
-/// SwiftUI Settings scene entry point shared by the sidebar, device settings and menu bar.
-struct PreferencesLink<Label: View>: View {
-    @ViewBuilder let label: () -> Label
-
-    var body: some View {
-        if #available(macOS 14, *) {
-            SettingsLink(label: label)
-        } else {
-            Button {
-                NSApp.setActivationPolicy(.regular)
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-            } label: { label() }
         }
     }
 }

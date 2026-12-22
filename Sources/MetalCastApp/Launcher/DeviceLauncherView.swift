@@ -41,7 +41,6 @@ struct DeviceLauncherView: View {
 
     @ObservedObject private var session = SessionManager.shared
     @ObservedObject private var coordinator = DeviceWorkspaceCoordinator.shared
-    @ObservedObject private var preferences = PreferencesNavigation.shared
 
     @StateObject private var popover = MenuBarPopover()
     let openDeviceWindow: (Destination) -> Void
@@ -375,13 +374,19 @@ struct DeviceLauncherView: View {
 
     private var footerBar: some View {
         HStack(spacing: 6) {
-            PreferencesTabButton(tab: .globalDefaults, preferences: preferences, onBeforeOpen: popover.dismiss) {
+            Button {
+                popover.dismiss()
+                PreferencesWindow.show(.globalDefaults)
+            } label: {
                 Text("投屏方案")
                     .font(.system(size: 11.5, weight: .medium))
             }
             .buttonStyle(MCButtonStyle(.ghost, compact: true))
 
-            PreferencesTabButton(tab: .general, preferences: preferences, onBeforeOpen: popover.dismiss) {
+            Button {
+                popover.dismiss()
+                PreferencesWindow.show(.general)
+            } label: {
                 Text("偏好设置")
                     .font(.system(size: 11.5, weight: .medium))
             }
@@ -422,55 +427,5 @@ struct DeviceLauncherView: View {
             return "\(conn) · \(failure)"
         }
         return "\(conn) · \(device.serial)"
-    }
-}
-
-private struct PreferencesTabButton<Label: View>: View {
-    let tab: PreferencesTab
-    @ObservedObject var preferences: PreferencesNavigation
-    let onBeforeOpen: (() -> Void)?
-    @ViewBuilder let label: () -> Label
-
-    var body: some View {
-        if #available(macOS 14, *) {
-            ModernPreferencesTabButton(tab: tab, preferences: preferences, onBeforeOpen: onBeforeOpen, label: label)
-        } else {
-            Button {
-                if preferences.selected != tab && preferences.guardEdits.leave() {
-                    preferences.selected = tab
-                    preferences.request = UUID()
-                }
-                onBeforeOpen?()
-                NSApp.setActivationPolicy(.regular)
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-            } label: {
-                label()
-            }
-        }
-    }
-}
-
-@available(macOS 14, *)
-private struct ModernPreferencesTabButton<Label: View>: View {
-    @Environment(\.openSettings) private var openSettings
-    let tab: PreferencesTab
-    @ObservedObject var preferences: PreferencesNavigation
-    let onBeforeOpen: (() -> Void)?
-    @ViewBuilder let label: () -> Label
-
-    var body: some View {
-        Button {
-            if preferences.selected != tab && preferences.guardEdits.leave() {
-                preferences.selected = tab
-                preferences.request = UUID()
-            }
-            onBeforeOpen?()
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            openSettings()
-        } label: {
-            label()
-        }
     }
 }
