@@ -2,29 +2,31 @@ import AppKit
 import MetalCastCore
 import SwiftUI
 
-/// Compact global device console shared by the standalone launcher window
-/// and the menu bar control center popover.
-public struct DeviceLauncherView: View {
+/// The device list lives exclusively in the menu bar.
+struct DeviceLauncherView: View {
+    enum Destination: Identifiable {
+        case add(DiscoveredWirelessDevice?)
+        case details(ADBDevice)
+
+        var id: String {
+            switch self {
+            case .add(let target): return "add:\(target?.id ?? "")"
+            case .details(let device): return "details:\(device.id)"
+            }
+        }
+    }
+
     @ObservedObject private var session = SessionManager.shared
     @ObservedObject private var coordinator = DeviceWorkspaceCoordinator.shared
     @ObservedObject private var preferences = PreferencesNavigation.shared
 
-    let isPopover: Bool
-    var onOpenMainWindow: (() -> Void)?
-    var onDismissPopover: (() -> Void)?
-
-    @State private var connectSheetDevice: ADBDevice?
-    @State private var showingConnectSheet = false
+    let onDismissPopover: () -> Void
+    let openDeviceWindow: (Destination) -> Void
     @State private var hoveredID: String?
 
-    public init(
-        isPopover: Bool = false,
-        onOpenMainWindow: (() -> Void)? = nil,
-        onDismissPopover: (() -> Void)? = nil
-    ) {
-        self.isPopover = isPopover
-        self.onOpenMainWindow = onOpenMainWindow
+    init(onDismissPopover: @escaping () -> Void, openDeviceWindow: @escaping (Destination) -> Void) {
         self.onDismissPopover = onDismissPopover
+        self.openDeviceWindow = openDeviceWindow
     }
 
     private var onlineDevices: [ADBDevice] {
@@ -39,7 +41,7 @@ public struct DeviceLauncherView: View {
         session.orderedSessions.filter(\.isStreaming)
     }
 
-    public var body: some View {
+    var body: some View {
         VStack(spacing: 0) {
             headerBar
 
@@ -96,67 +98,46 @@ public struct DeviceLauncherView: View {
 
             footerBar
         }
-        .frame(width: isPopover ? 356 : nil, height: isPopover ? min(540, max(320, CGFloat(onlineDevices.count * 64 + pendingDevices.count * 58 + 250))) : nil)
-        .frame(minWidth: isPopover ? nil : 360, minHeight: isPopover ? nil : 460)
+        .frame(width: 356, height: min(540, max(320, CGFloat(onlineDevices.count * 64 + pendingDevices.count * 58 + 250))))
         .background(MCTheme.windowBackground)
         .onAppear {
             Task { await session.refreshDevices() }
         }
-        .sheet(isPresented: $showingConnectSheet) {
-            DeviceConnectAndInfoSheet(
-                session: session,
-                inspectedDevice: connectSheetDevice,
-                onManageDevice: { dev in
-                    coordinator.openOrFocus(device: dev, autoStart: true)
-                    onDismissPopover?()
-                }
-            )
-        }
+    }
+
+    private func showWindow(_ destination: Destination) {
+        onDismissPopover()
+        openDeviceWindow(destination)
     }
 
     // MARK: - Header
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            if !isPopover {
-                Color.clear.frame(width: 66, height: 1)
-            }
-            Text(isPopover ? "MetalCast 控制中心" : "MetalCast 设备")
+            Text("MetalCast 控制中心")
                 .font(.system(size: 13.5, weight: .bold))
                 .foregroundStyle(MCTheme.textPrimary)
                 .lineLimit(1)
 
-            if isPopover {
-                MCPillBadge(
-                    "\(streamingSessions.count) 投屏",
-                    tone: streamingSessions.isEmpty ? .neutral : .success,
-                    showDot: !streamingSessions.isEmpty
-                )
-            }
+            MCPillBadge(
+                "\(streamingSessions.count) 投屏",
+                tone: streamingSessions.isEmpty ? .neutral : .success,
+                showDot: !streamingSessions.isEmpty
+            )
 
             Spacer(minLength: 4)
 
             Button {
-                connectSheetDevice = nil
-                showingConnectSheet = true
+                showWindow(.add(nil))
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 12, weight: .semibold))
             }
             .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
             .help("添加或配对无线设备")
-
-            if !isPopover {
-                PreferencesTabButton(tab: .general, preferences: preferences, onBeforeOpen: onDismissPopover) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
-                .help("偏好设置 (⌘,)")
-            }
         }
         .padding(.horizontal, 12)
-        .frame(height: isPopover ? 42 : 38)
+        .frame(height: 42)
         .background(MCTheme.cardSurface)
         .ignoresSafeArea(.container, edges: .top)
     }
@@ -177,8 +158,7 @@ public struct DeviceLauncherView: View {
                     .foregroundStyle(MCTheme.textSecondary)
                     .multilineTextAlignment(.center)
                 Button("添加无线设备") {
-                    connectSheetDevice = nil
-                    showingConnectSheet = true
+                    showWindow(.add(nil))
                 }
                 .buttonStyle(MCButtonStyle(.primary, compact: true))
                 .padding(.top, 2)
@@ -235,7 +215,7 @@ public struct DeviceLauncherView: View {
             Spacer(minLength: 4)
 
             Button(isOpen ? "显示" : "打开 ›") {
-                onDismissPopover?()
+                onDismissPopover()
                 coordinator.openOrFocus(device: device, autoStart: true)
             }
             .buttonStyle(MCButtonStyle(isOpen ? .secondary : .primary, compact: true))
@@ -253,17 +233,16 @@ public struct DeviceLauncherView: View {
         .onHover { hoveredID = $0 ? device.id : nil }
         .contextMenu {
             Button(isOpen ? "显示设备窗口" : "打开设备窗口并投屏") {
-                onDismissPopover?()
+                onDismissPopover()
                 coordinator.openOrFocus(device: device, autoStart: true)
             }
             Button("打开设备窗口（不自动投屏）") {
-                onDismissPopover?()
+                onDismissPopover()
                 coordinator.openOrFocus(device: device, autoStart: false)
             }
             Divider()
             Button("设备详情…") {
-                connectSheetDevice = device
-                showingConnectSheet = true
+                showWindow(.details(device))
             }
             if let mirror, mirror.canStop {
                 Divider()
@@ -300,8 +279,7 @@ public struct DeviceLauncherView: View {
             Spacer(minLength: 4)
 
             Button("详情") {
-                connectSheetDevice = device
-                showingConnectSheet = true
+                showWindow(.details(device))
             }
             .buttonStyle(MCButtonStyle(.secondary, compact: true))
         }
@@ -327,7 +305,7 @@ public struct DeviceLauncherView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(MCTheme.textPrimary)
                     .lineLimit(1)
-                Text("\(nearby.ip):\(nearby.port)")
+                Text(nearby.address)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(MCTheme.textTertiary)
                     .lineLimit(1)
@@ -335,11 +313,11 @@ public struct DeviceLauncherView: View {
 
             Spacer(minLength: 4)
 
-            Button("连接") {
-                connectSheetDevice = nil
-                showingConnectSheet = true
+            Button(nearby.isPairing ? "配对…" : "连接") {
+                showWindow(.add(nearby))
             }
             .buttonStyle(MCButtonStyle(.secondary, compact: true))
+            .disabled(session.isScanningWireless || WirelessEndpoint(address: nearby.address) == nil)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
@@ -390,24 +368,8 @@ public struct DeviceLauncherView: View {
 
             Spacer()
 
-            if isPopover {
-                Button("主窗口") {
-                    onDismissPopover?()
-                    onOpenMainWindow?()
-                }
+            Button("退出") { NSApp.terminate(nil) }
                 .buttonStyle(MCButtonStyle(.ghost, compact: true))
-
-                Button("退出") {
-                    NSApp.terminate(nil)
-                }
-                .buttonStyle(MCButtonStyle(.ghost, compact: true))
-            } else {
-                Button("+ 添加设备") {
-                    connectSheetDevice = nil
-                    showingConnectSheet = true
-                }
-                .buttonStyle(MCButtonStyle(.secondary, compact: true))
-            }
         }
         .padding(.horizontal, 10)
         .frame(height: 40)

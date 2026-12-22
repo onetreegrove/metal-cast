@@ -8,7 +8,6 @@ import SwiftUI
 struct MetalCastApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var preferences = PreferencesNavigation.shared
-    @Environment(\.openWindow) private var openWindow
 
     init() {
         // Exercise the packaged renderer without opening a window or starting ADB.
@@ -22,19 +21,15 @@ struct MetalCastApp: App {
     }
 
     var body: some Scene {
-        Window("MetalCast 设备", id: AppDelegate.dashboardWindowID) {
-            DeviceLauncherView(isPopover: false)
-                .environmentObject(preferences)
-                .onAppear {
-                    appDelegate.registerDashboardOpener { [openWindow] in
-                        openWindow(id: AppDelegate.dashboardWindowID)
-                    }
-                    appDelegate.ensureRegularPolicy()
-                }
+        MenuBarExtra {
+            DeviceLauncherView(
+                onDismissPopover: appDelegate.dismissMenuBarPopover,
+                openDeviceWindow: appDelegate.openDeviceWindow
+            )
+        } label: {
+            MenuBarStatusLabel()
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 382, height: 556)
-        .windowResizability(.contentMinSize)
+        .menuBarExtraStyle(.window)
 
         Settings {
             PreferencesView(navigation: preferences, session: .shared, appearance: .shared)
@@ -45,25 +40,6 @@ struct MetalCastApp: App {
         }
         .defaultSize(width: 974, height: 626)
         .windowResizability(.contentSize)
-
-        MenuBarExtra {
-            DeviceLauncherView(
-                isPopover: true,
-                onOpenMainWindow: {
-                    appDelegate.registerDashboardOpener { [openWindow] in
-                        openWindow(id: AppDelegate.dashboardWindowID)
-                    }
-                    appDelegate.openDashboard()
-                },
-                onDismissPopover: {
-                    appDelegate.dismissMenuBarPopover()
-                }
-            )
-            .environmentObject(preferences)
-        } label: {
-            MenuBarStatusLabel()
-        }
-        .menuBarExtraStyle(.window)
     }
 }
 
@@ -84,11 +60,84 @@ private struct MenuBarStatusLabel: View {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    static let dashboardWindowID = "dashboard"
+/// The device dialogs draw their own title and close control.
+final class DeviceDialogWindow: NSWindow {
+    let actions = DeviceWindowActions()
+    private var isConfigured = false
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 
+    init() {
+        super.init(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isRestorable = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        acceptsMouseMovedEvents = true
+        isMovableByWindowBackground = true
+    }
+
+    func install<Content: View>(_ content: Content, size: NSSize? = nil) {
+        let host = NSHostingView(rootView: content.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)))
+        if let size {
+            host.sizingOptions = []
+            setContentSize(size)
+        }
+        contentView = host
+        if size == nil { setContentSize(host.fittingSize) }
+    }
+
+    func configure(for destination: DeviceLauncherView.Destination, session: SessionManager,
+                   onManageDevice: @escaping (ADBDevice) -> Void) {
+        // A targeted entry may have been edited to point to another phone.
+        if isConfigured {
+            guard case .add(.some) = destination, actions.progress == nil else { return }
+            actions.help = .hidden
+        }
+        isConfigured = true
+        let dismiss: () -> Void = { [weak self] in self?.close() }
+        switch destination {
+        case .add(let target):
+            title = "添加设备"
+            let content = AddDeviceSheet(session: session, actions: actions, target: target,
+                                         dismiss: dismiss, onManageDevice: onManageDevice)
+                .task {
+                    if target == nil { await session.scanWirelessDevices() }
+                }
+            install(content, size: AddDeviceSheet.windowSize)
+        case .details(let device):
+            title = "设备详情"
+            let content = DeviceDetailsSheet(session: session, actions: actions, device: device,
+                                             dismiss: dismiss, onManageDevice: onManageDevice)
+            install(content)
+        }
+    }
+
+    override func resignKey() {
+        actions.help = .hidden
+        super.resignKey()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, actions.help != .hidden {
+            actions.help = .hidden
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func close() {
+        actions.close()
+        super.close()
+    }
+
+    override func performClose(_ sender: Any?) { close() }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isCompletingTermination = false
-    private var openDashboardHandler: (@MainActor () -> Void)?
+    private var deviceWindows: [String: DeviceDialogWindow] = [:]
     private var windowObservers: [NSObjectProtocol] = []
     private var pendingPolicySync: DispatchWorkItem?
 
@@ -99,10 +148,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(SessionManager.shared.keepMenuBarResident ? .accessory : .regular)
         AppAppearanceManager.shared.applyCurrentAppearance()
         applyDevelopmentAppIconIfNeeded()
-        _ = FilePanelCoordinator.shared
+        FilePanelCoordinator.shared.openWorkspaceFiles = { device in
+            guard device.state == .device, device.transportId?.isEmpty == false else { return false }
+            DeviceWorkspaceCoordinator.shared.openOrFocus(device: device, tab: .files, autoStart: false)
+            return true
+        }
+        Task { await SessionManager.shared.startDeviceTrackingIfNeeded() }
 
         for name in [
             NSWindow.didBecomeKeyNotification,
@@ -133,31 +187,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self,
                       let window = notification.object as? NSWindow,
                       self.isUserWindow(window) else { return }
+                self.deviceWindows = self.deviceWindows.filter { $0.value !== window }
                 self.schedulePolicySync(excluding: window)
             }
         }
         windowObservers.append(closeObserver)
     }
 
+    // MenuBarExtra is transient. Device windows must have no parent or sheet relationship to it.
     @MainActor
-    func registerDashboardOpener(_ handler: @escaping @MainActor () -> Void) {
-        openDashboardHandler = handler
-        FilePanelCoordinator.shared.openWorkspaceFiles = { device in
-            guard device.state == .device, device.transportId?.isEmpty == false else { return false }
-            DeviceWorkspaceCoordinator.shared.openOrFocus(device: device, tab: .files, autoStart: false)
-            return true
+    func openDeviceWindow(_ destination: DeviceLauncherView.Destination) {
+        ensureRegularPolicy()
+        let existing = deviceWindows[destination.id]
+        let window = existing ?? DeviceDialogWindow()
+        window.configure(for: destination, session: .shared) { device in
+            DeviceWorkspaceCoordinator.shared.openOrFocus(device: device, autoStart: true)
         }
-        DeviceWorkspaceCoordinator.shared.hideLauncher = { [weak self] in
-            self?.hideDashboard()
+        if existing == nil {
+            window.center()
+            deviceWindows[destination.id] = window
         }
-        DeviceWorkspaceCoordinator.shared.showLauncher = { [weak self] in
-            self?.openDashboard()
-        }
-    }
-
-    @MainActor
-    func hideDashboard() {
-        findDashboardWindow()?.orderOut(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     @MainActor
@@ -176,33 +227,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingPolicySync = nil
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
-        }
-    }
-
-    @MainActor
-    func openDashboard() {
-        ensureRegularPolicy()
-        if let openDashboardHandler {
-            openDashboardHandler()
-        } else if let dashboard = findDashboardWindow() {
-            if dashboard.isMiniaturized {
-                dashboard.deminiaturize(nil)
-            }
-            dashboard.makeKeyAndOrderFront(nil)
-        }
-        NSApp.activate(ignoringOtherApps: true)
-
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if let dashboard = self.findDashboardWindow() {
-                    if dashboard.isMiniaturized {
-                        dashboard.deminiaturize(nil)
-                    }
-                    dashboard.makeKeyAndOrderFront(nil)
-                }
-                NSApp.activate(ignoringOtherApps: true)
-            }
         }
     }
 
@@ -248,18 +272,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
-    private func findDashboardWindow() -> NSWindow? {
-        if let matchedByID = NSApp.windows.first(where: { $0.identifier?.rawValue == Self.dashboardWindowID }) {
-            return matchedByID
-        }
-        return NSApp.windows.first { window in
-            isUserWindow(window)
-                && !(window.windowController is DeviceWorkspaceWindowController)
-                && window.title == "MetalCast 设备"
-        }
-    }
-
-    @MainActor
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if flag {
             ensureRegularPolicy()
@@ -274,7 +286,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
 
-        openDashboard()
         return false
     }
 

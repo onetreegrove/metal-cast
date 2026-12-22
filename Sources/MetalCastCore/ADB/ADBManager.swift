@@ -301,7 +301,9 @@ public actor ADBManager {
             timeout: Self.defaultCommandTimeout,
             timeoutMessage: "扫描局域网无线调试广播超时"
         )
-        guard result.exitCode == 0 else { return [] }
+        guard result.exitCode == 0 else {
+            throw ADBError.commandFailed(result.stderr.isEmpty ? "无法搜索附近设备" : result.stderr)
+        }
 
         var list: [DiscoveredWirelessDevice] = []
         var seenIds = Set<String>()
@@ -361,6 +363,12 @@ public actor ADBManager {
         return guid.isEmpty ? nil : guid
     }
 
+    public static func normalizedPairingCode(_ code: String) -> String? {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count == 6, trimmed.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return trimmed
+    }
+
     /// Pairs with an Android 11+ wireless debugging device using IP, pairing port, and pairing code.
     public func pairDeviceDetailed(ip: String, port: Int, code: String) async throws -> ADBPairResult {
         let target = Self.formatEndpointTarget(ip: ip, port: port)
@@ -370,9 +378,8 @@ public actor ADBManager {
     /// Pairs with an Android 11+ wireless debugging device using `host:port` and a 6-digit code.
     public func pairDeviceDetailed(address: String, code: String) async throws -> ADBPairResult {
         let normalizedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedAddress.isEmpty, !normalizedCode.isEmpty else {
-            return ADBPairResult(success: false, message: "请输入有效的配对地址与配对码")
+        guard !normalizedAddress.isEmpty, let normalizedCode = Self.normalizedPairingCode(code) else {
+            return ADBPairResult(success: false, message: "请输入有效的配对地址与 6 位数字配对码")
         }
 
         let result = try await runCommand(

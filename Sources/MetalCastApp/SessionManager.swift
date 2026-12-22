@@ -20,7 +20,9 @@ public final class SessionManager: ObservableObject {
     @Published public var isScanningWireless = false
     @Published public var isPairingWireless = false
     var isSwitchingWireless: Bool { switchingSerial != nil }
-    private var wirelessScanDepth = 0
+    @Published private(set) var wirelessScanFailed = false
+    private var wirelessScan: Task<[DiscoveredWirelessDevice], Never>?
+    private var transportLifetimes: [ADBDevice.ID: UUID] = [:]
     @Published public private(set) var wirelessEndpointHistory = WirelessEndpointSnapshot()
     @Published public var statusMessage = "就绪"
     @Published private(set) var sessions: [ADBDevice.ID: MirrorSession] = [:]
@@ -57,9 +59,6 @@ public final class SessionManager: ObservableObject {
     }
     @Published public var autoMuteAdditionalWindows: Bool {
         didSet { preferences.autoMuteAdditionalWindows = autoMuteAdditionalWindows }
-    }
-    @Published public var returnToLauncherOnLastClose: Bool {
-        didSet { preferences.returnToLauncherOnLastClose = returnToLauncherOnLastClose }
     }
     @Published public var groupControlEnabled = false
     @Published public var groupControlLeaderID: UUID?
@@ -140,7 +139,7 @@ public final class SessionManager: ObservableObject {
         return (trimmed as NSString).abbreviatingWithTildeInPath
     }
 
-    private let wirelessEndpointStore = WirelessEndpointStore()
+    private let wirelessEndpointStore: WirelessEndpointStore
     private var deviceTracker: ADBDeviceTracker?
     private var trackingTask: Task<Void, Never>?
     private var isStartingTracking = false
@@ -156,11 +155,11 @@ public final class SessionManager: ObservableObject {
         self.globalDefaultFullOptions = defaultFull
         self.keepMenuBarResident = preferences.keepMenuBarResident
         self.autoMuteAdditionalWindows = preferences.autoMuteAdditionalWindows
-        self.returnToLauncherOnLastClose = preferences.returnToLauncherOnLastClose
         self.clipboard = clipboard ?? ClipboardManager()
         self.launcher = launcher
         screenshotCopyOnly = defaults.bool(forKey: "MetalCast.Pref.screenshotCopyOnly")
         screenshotDirectoryPath = defaults.string(forKey: "MetalCast.Pref.screenshotDirectoryPath") ?? ""
+        wirelessEndpointStore = WirelessEndpointStore(defaults: defaults)
         wirelessEndpointHistory = wirelessEndpointStore.load()
     }
 
@@ -664,17 +663,20 @@ public final class SessionManager: ObservableObject {
     }
 
     public func refreshDevices(updateStatusMessage: Bool = true, includeWirelessScan: Bool = true) async {
+        guard !Task.isCancelled else { return }
         await startDeviceTrackingIfNeeded()
+        guard !Task.isCancelled else { return }
         do {
             let list: [ADBDevice]
             if let tracker = deviceTracker {
                 _ = try await tracker.waitForInitialSnapshot()
                 _ = try await tracker.refreshOnce()
                 let latest = await tracker.snapshot
-                guard applySnapshot(latest) else { return }
+                guard !Task.isCancelled, applySnapshot(latest) else { return }
                 list = latest.devices
             } else {
                 list = try await appService.getDevices()
+                try Task.checkCancellation()
                 applyDeviceList(list, generation: nil)
             }
             if updateStatusMessage {
@@ -685,7 +687,7 @@ public final class SessionManager: ObservableObject {
                 self.statusMessage = "扫描设备失败: \(error.localizedDescription)"
             }
         }
-        if includeWirelessScan {
+        if includeWirelessScan && !Task.isCancelled {
             await scanWirelessDevices()
         }
     }
@@ -710,6 +712,9 @@ public final class SessionManager: ObservableObject {
         if self.generation != generation { appLists.removeAll() }
         let online = Set(list.filter { $0.state == .device }.map(\.id))
         let retained = self.generation == generation ? online : []
+        // A transport ID can be reused after disconnect or an ADB server restart.
+        transportLifetimes = transportLifetimes.filter { retained.contains($0.key) }
+        for id in online where transportLifetimes[id] == nil { transportLifetimes[id] = UUID() }
         discardEncoderProbes(except: retained)
         let previousMuMu = preferences.muMuDevices
         preferences.muMuDevices = previousMuMu.filter { retained.contains($0.key) }
@@ -743,10 +748,27 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    public struct WirelessTarget: Equatable, Sendable {
+        let device: ADBDevice
+        fileprivate let lifetime: UUID
+    }
+
+    func wirelessTarget(serial: String) -> WirelessTarget? {
+        let matches = devices.filter { $0.serial == serial && $0.state == .device }
+        guard matches.count == 1, let device = matches.first,
+              let lifetime = transportLifetimes[device.id] else { return nil }
+        return WirelessTarget(device: device, lifetime: lifetime)
+    }
+
+    func resolve(_ target: WirelessTarget) -> ADBDevice? {
+        guard transportLifetimes[target.device.id] == target.lifetime else { return nil }
+        return devices.first { $0.id == target.device.id && $0.state == .device }
+    }
+
     public enum WirelessPairOutcome: Sendable, Equatable {
         case failed(String)
         case pairedOnly(address: String, hostIP: String, message: String)
-        case pairedAndConnected(address: String, connectedTarget: String)
+        case pairedAndConnected(address: String, connectedTarget: WirelessTarget)
 
         public var didPair: Bool {
             switch self {
@@ -761,28 +783,36 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    /// All callers await the same published snapshot, even if one window closes.
     @discardableResult
-    private func performWirelessScan() async -> [DiscoveredWirelessDevice] {
-        wirelessScanDepth += 1
+    public func scanWirelessDevices() async -> [DiscoveredWirelessDevice] {
+        if let wirelessScan { return await wirelessScan.value }
+        let scan = Task { @MainActor () -> [DiscoveredWirelessDevice] in
+            defer {
+                wirelessScan = nil
+                isScanningWireless = false
+            }
+            do {
+                let list = try await appService.getMdnsServices()
+                discoveredWirelessDevices = list
+                return list
+            } catch {
+                discoveredWirelessDevices = []
+                wirelessScanFailed = !(error is CancellationError)
+                return []
+            }
+        }
+        wirelessScan = scan
+        wirelessScanFailed = false
         isScanningWireless = true
-        defer {
-            wirelessScanDepth = max(0, wirelessScanDepth - 1)
-            isScanningWireless = wirelessScanDepth > 0
-        }
-
-        do {
-            let list = try await ADBManager.shared.getMdnsServices()
-            self.discoveredWirelessDevices = list
-            return list
-        } catch {
-            print("⚠️ [Session] 扫描无线设备失败: \(error.localizedDescription)")
-            return []
-        }
+        return await scan.value
     }
 
-    public func scanWirelessDevices() async {
-        guard !isScanningWireless else { return }
-        await performWirelessScan()
+    func reconnectEndpoint(serial: String) async -> WirelessEndpoint? {
+        if let endpoint = WirelessEndpoint(address: serial) { return endpoint }
+        let services = await scanWirelessDevices()
+        guard !Task.isCancelled else { return nil }
+        return DiscoveredWirelessDevice.endpointForOnlineDevice(serial: serial, pairedGuid: nil, services: services)
     }
 
     public func rememberWirelessConnectEndpoint(ip: String, port: Int) {
@@ -797,36 +827,58 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    enum WirelessConnectionResult: Equatable {
+        case connected(WirelessTarget)
+        case failed(String)
+
+        var didConnect: Bool {
+            if case .connected = self { return true }
+            return false
+        }
+    }
+
     @discardableResult
     public func connectWifi(ip: String, port: Int = 5555) async -> Bool {
         guard let endpoint = WirelessEndpoint(ip: ip, port: port) else {
             statusMessage = "Wi-Fi 连接地址或端口无效"
             return false
         }
+        return await connectWireless(endpoint).didConnect
+    }
+
+    func connectWireless(_ endpoint: WirelessEndpoint, tls: Bool = false) async -> WirelessConnectionResult {
+        guard !Task.isCancelled else { return .failed("已取消连接") }
         let target = ADBManager.formatEndpointTarget(ip: endpoint.ip, port: endpoint.port)
+        statusMessage = "正在通过 Wi-Fi 连接 \(target) ..."
         do {
-            statusMessage = "正在通过 Wi-Fi 连接 \(target) ..."
-            let success = try await ADBManager.shared.connectWifi(ip: endpoint.ip, port: endpoint.port)
+            let success = try await appService.connectWifi(ip: endpoint.ip, port: endpoint.port)
+            try Task.checkCancellation()
             await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
-            if success {
-                rememberWirelessConnectEndpoint(ip: endpoint.ip, port: endpoint.port)
-                if let matched = devices.first(where: { $0.serial == target && $0.state == .device }) {
-                    selectedDevice = matched
-                }
-                statusMessage = "Wi-Fi 连接成功: \(target)"
-                return true
-            } else {
-                statusMessage = "Wi-Fi 连接未响应，请检查手机 IP 与端口"
-                return false
+            try Task.checkCancellation()
+            guard success else {
+                statusMessage = tls ? "连接 \(target) 未成功，请检查是否已与这台 Mac 配对。"
+                    : "Wi-Fi 连接未响应，请检查手机 IP 与端口"
+                return .failed(statusMessage)
             }
+            guard let match = wirelessTarget(serial: target) else {
+                statusMessage = "未能确认设备连接，请刷新后重试。"
+                return .failed(statusMessage)
+            }
+            rememberWirelessConnectEndpoint(ip: endpoint.ip, port: endpoint.port)
+            selectedDevice = match.device
+            statusMessage = "Wi-Fi 连接成功: \(target)"
+            return .connected(match)
         } catch {
+            guard !Task.isCancelled else { return .failed("已取消连接") }
             await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
+            guard !Task.isCancelled else { return .failed("已取消连接") }
             statusMessage = "Wi-Fi 连接失败: \(error.localizedDescription)"
-            return false
+            return .failed(statusMessage)
         }
     }
 
     public func pairAndConnectWirelessDevice(address: String, code: String) async -> WirelessPairOutcome {
+        guard !Task.isCancelled else { return .failed("已取消无线配对") }
         guard !isPairingWireless else {
             return .failed("当前已有无线配对任务正在进行中，请稍候")
         }
@@ -841,7 +893,8 @@ public final class SessionManager: ObservableObject {
 
         statusMessage = "正在配对设备 \(normalizedAddress) ..."
         do {
-            let res = try await ADBManager.shared.pairDeviceDetailed(address: normalizedAddress, code: normalizedCode)
+            let res = try await appService.pairDeviceDetailed(address: normalizedAddress, code: normalizedCode)
+            try Task.checkCancellation()
             guard res.success else {
                 let detail = res.message.isEmpty ? "请核对配对地址与 6 位配对码" : res.message
                 let msg = "配对失败: \(detail)"
@@ -863,24 +916,28 @@ public final class SessionManager: ObservableObject {
                 try Task.checkCancellation()
 
                 await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
+                try Task.checkCancellation()
                 if let autoConnected = ADBDevice.selectAutoConnectedDevice(
                     from: devices,
                     pairedHostIP: pairedHostIP,
                     pairedGuid: res.pairedGuid,
                     previousOnlineSerials: previousOnlineSerials
-                ) {
-                    selectedDevice = autoConnected
-                    let services = await performWirelessScan()
+                ), let match = wirelessTarget(serial: autoConnected.serial) {
+                    let services = await scanWirelessDevices()
+                    try Task.checkCancellation()
+                    guard let current = resolve(match) else { continue }
+                    selectedDevice = current
                     if let endpoint = DiscoveredWirelessDevice.endpointForOnlineDevice(
                         serial: autoConnected.serial, pairedGuid: res.pairedGuid, services: services
                     ) {
                         rememberWirelessConnectEndpoint(ip: endpoint.ip, port: endpoint.port)
                     }
                     statusMessage = "🎉 配对并自动连接成功: \(autoConnected.serial)"
-                    return .pairedAndConnected(address: normalizedAddress, connectedTarget: autoConnected.serial)
+                    return .pairedAndConnected(address: normalizedAddress, connectedTarget: match)
                 }
 
-                let services = await performWirelessScan()
+                let services = await scanWirelessDevices()
+                try Task.checkCancellation()
                 if let candidate = DiscoveredWirelessDevice.selectConnectCandidate(
                     from: services,
                     pairedHostIP: pairedHostIP,
@@ -888,16 +945,16 @@ public final class SessionManager: ObservableObject {
                 ) {
                     statusMessage = "已发现无线端口 \(candidate.address)，正在自动连接..."
                     let target = ADBManager.formatEndpointTarget(ip: candidate.ip, port: candidate.port)
-                    var connected = false
                     do {
-                        connected = try await ADBManager.shared.connectWifi(ip: candidate.ip, port: candidate.port)
+                        _ = try await appService.connectWifi(ip: candidate.ip, port: candidate.port)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
                         lastConnectError = error
                     }
+                    try Task.checkCancellation()
                     await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
-
+                    try Task.checkCancellation()
                     let matchedDevice = devices.first(where: { $0.serial == target && $0.state == .device })
                         ?? ADBDevice.selectAutoConnectedDevice(
                             from: devices,
@@ -905,15 +962,14 @@ public final class SessionManager: ObservableObject {
                             pairedGuid: res.pairedGuid,
                             previousOnlineSerials: previousOnlineSerials
                         )
-                    if connected || matchedDevice != nil {
+                    if let matchedDevice, let match = wirelessTarget(serial: matchedDevice.serial) {
+                        await scanWirelessDevices()
+                        try Task.checkCancellation()
+                        guard let current = resolve(match) else { continue }
                         rememberWirelessConnectEndpoint(ip: candidate.ip, port: candidate.port)
-                        if let matchedDevice {
-                            selectedDevice = matchedDevice
-                        }
-                        await performWirelessScan()
-                        let finalTarget = matchedDevice?.serial ?? target
-                        statusMessage = "🎉 配对并自动连接成功: \(finalTarget)"
-                        return .pairedAndConnected(address: normalizedAddress, connectedTarget: finalTarget)
+                        selectedDevice = current
+                        statusMessage = "🎉 配对并自动连接成功: \(current.serial)"
+                        return .pairedAndConnected(address: normalizedAddress, connectedTarget: match)
                     }
                     if let lastConnectError, lastConnectError.localizedDescription.contains("尚未授权") {
                         break
@@ -926,10 +982,9 @@ public final class SessionManager: ObservableObject {
             statusMessage = message
             return .pairedOnly(address: normalizedAddress, hostIP: pairedHostIP, message: message)
         } catch is CancellationError {
-            let msg = "已取消无线配对"
-            statusMessage = msg
-            return .failed(msg)
+            return .failed("已取消无线配对")
         } catch {
+            guard !Task.isCancelled else { return .failed("已取消无线配对") }
             let msg = "配对异常: \(error.localizedDescription)"
             statusMessage = msg
             return .failed(msg)
@@ -943,53 +998,60 @@ public final class SessionManager: ObservableObject {
 
     @discardableResult
     public func connectDiscoveredWirelessDevice(_ device: DiscoveredWirelessDevice) async -> Bool {
-        let ok = await connectWifi(ip: device.ip, port: device.port)
-        if !ok && device.isTlsConnect && statusMessage.contains("未响应") {
-            statusMessage = "连接 \(device.address) 未成功：若该设备尚未与当前 Mac 配对，请先在手机「使用配对码配对设备」中完成配对"
-        }
-        return ok
+        guard let endpoint = WirelessEndpoint(address: device.address), !device.isPairing else { return false }
+        return await connectWireless(endpoint, tls: device.isTlsConnect).didConnect
     }
 
-    /// Only show status feedback when this request produced a result. The modal
-    /// confirmation can run a nested event loop and change the list of windows.
     @discardableResult
     func requestWirelessSwitch(_ device: ADBDevice, confirm: ([MirrorSession]) -> Bool) async -> Bool {
+        await switchToWireless(device, confirm: confirm) != nil
+    }
+
+    /// A cancelled confirmation or a changed transport produces no feedback.
+    func switchToWireless(_ device: ADBDevice, confirm: ([MirrorSession]) -> Bool) async -> WirelessConnectionResult? {
         let mirrors = sessions(for: device)
         let expectedGeneration = generation
         func canSwitch() -> Bool {
-            !terminating && !isSwitchingWireless && !device.isWifi && isOnline(device)
+            !Task.isCancelled && !terminating && !isSwitchingWireless && !device.isWifi && isOnline(device)
                 && !packageOperations.contains(device.id) && generation == expectedGeneration
                 && !mirrors.contains(where: { $0.phase == .stopping })
         }
         guard canSwitch(), mirrors.isEmpty || confirm(mirrors), canSwitch(),
-              Set(sessions(for: device).map(\.id)) == Set(mirrors.map(\.id)) else { return false }
+              Set(sessions(for: device).map(\.id)) == Set(mirrors.map(\.id)) else { return nil }
         if let alias = sessions.values.first(where: { wirelessAliases[$0.device.serial] == device.serial }) {
             statusMessage = "已在无线投屏：\(alias.device.mirrorTitle)"
-            return true
+            guard let match = wirelessTarget(serial: alias.device.serial), alias.device.id == match.device.id else { return nil }
+            return .connected(match)
         }
         switchingSerial = device.serial
         defer { switchingSerial = nil }
         for mirror in mirrors { mirror.stop() }
         for mirror in mirrors { await mirror.cleanupTask?.value }
-        guard !terminating, expectedGeneration == generation, isOnline(device) else { return false }
+        guard !Task.isCancelled, !terminating, expectedGeneration == generation, isOnline(device) else { return nil }
 
         statusMessage = "正在为 \(device.model ?? device.serial) 切换无线免插线模式..."
         do {
-            let ip = try await ADBManager.shared.switchToWireless(serial: device.serial, transportId: device.transportId)
-            wirelessAliases["\(ip):5555"] = device.serial
-            rememberWirelessConnectEndpoint(ip: ip, port: 5555)
+            let ip = try await appService.switchToWireless(serial: device.serial, transportId: device.transportId)
+            try Task.checkCancellation()
+            let wifiSerial = ADBManager.formatEndpointTarget(ip: ip, port: 5555)
             await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
-            let wifiSerial = "\(ip):5555"
-            if let wifiDevice = devices.first(where: { $0.serial == wifiSerial && $0.state == .device }) {
-                selectedDevice = wifiDevice
+            try Task.checkCancellation()
+            guard let match = wirelessTarget(serial: wifiSerial) else {
+                return .failed("未能确认无线连接，请保留 USB 连接并刷新设备。")
             }
+            wirelessAliases[wifiSerial] = device.serial
+            rememberWirelessConnectEndpoint(ip: ip, port: 5555)
+            selectedDevice = match.device
             statusMessage = "🎉 成功切换为无线投屏模式 (\(wifiSerial))！现在可以拔下 USB 数据线。"
+            return .connected(match)
         } catch is CancellationError {
-            statusMessage = "已取消切换无线模式"
+            return nil
         } catch {
+            guard !Task.isCancelled else { return nil }
             await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
+            guard !Task.isCancelled else { return nil }
             statusMessage = "切换无线模式失败: \(error.localizedDescription)"
         }
-        return true
+        return .failed(statusMessage)
     }
 }

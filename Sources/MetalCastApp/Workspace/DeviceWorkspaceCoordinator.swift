@@ -24,8 +24,6 @@ public enum DeviceInspectorTab: String, CaseIterable, Identifiable, Hashable {
 }
 
 /// Manages one integrated workspace window per connected Android device.
-/// Opening a workspace collapses the compact launcher window into the menu bar popover;
-/// closing the last workspace optionally brings the launcher back.
 @MainActor
 public final class DeviceWorkspaceCoordinator: ObservableObject {
     public static let shared = DeviceWorkspaceCoordinator()
@@ -39,9 +37,6 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
         return cache
     }()
     private var snapshotRequests: [String: UUID] = [:]
-
-    var hideLauncher: (() -> Void)?
-    var showLauncher: (() -> Void)?
 
     var hasOpenWindows: Bool { !controllers.isEmpty }
 
@@ -92,11 +87,9 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
             NSApp.setActivationPolicy(.regular)
         }
 
-        let isNew: Bool
         let controller: DeviceWorkspaceWindowController
         if let existing = controllers[device.id] {
             controller = existing
-            isNew = false
         } else {
             let existingFrames = openControllers.compactMap { $0.window?.frame }
             let created = DeviceWorkspaceWindowController(
@@ -111,7 +104,6 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
             openDeviceIDs.append(device.id)
             created.avoidOverlap(with: existingFrames)
             controller = created
-            isNew = true
         }
 
         if let tab {
@@ -119,10 +111,6 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
         }
 
         controller.showAndFocus()
-
-        if isNew {
-            hideLauncher?()
-        }
 
         if autoStart, session.session(for: device) == nil {
             session.startOrFocus(device: device)
@@ -153,7 +141,6 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
         openDeviceIDs.append(device.id)
         created.avoidOverlap(with: existingFrames)
         created.showAndFocus()
-        hideLauncher?()
         return created
     }
 
@@ -181,8 +168,5 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
     private func handleClosed(deviceID: ADBDevice.ID) {
         controllers.removeValue(forKey: deviceID)
         openDeviceIDs.removeAll { $0 == deviceID }
-        if controllers.isEmpty && SessionManager.shared.returnToLauncherOnLastClose {
-            showLauncher?()
-        }
     }
 }

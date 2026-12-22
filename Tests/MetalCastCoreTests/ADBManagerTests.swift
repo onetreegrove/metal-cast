@@ -320,6 +320,14 @@ struct ADBManagerTests {
         #expect(calls.contains("settings put system accelerometer_rotation 0 && settings put system user_rotation 1"))
     }
 
+    @Test("Pairing accepts exactly six ASCII digits and preserves a leading zero")
+    func validatePairingCode() {
+        #expect(ADBManager.normalizedPairingCode(" 012345\n") == "012345")
+        for invalid in ["", "12345", "1234567", "abcdefg", "12345a", "123 456", "１２３４５６"] {
+            #expect(ADBManager.normalizedPairingCode(invalid) == nil)
+        }
+    }
+
     @Test("pairDeviceDetailed parses pairing GUID and formats IPv6 endpoints")
     func pairDeviceDetailedSuccessAndGuid() async throws {
         let dir = try makeTempDir()
