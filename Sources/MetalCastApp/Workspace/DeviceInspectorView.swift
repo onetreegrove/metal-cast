@@ -10,6 +10,8 @@ final class DeviceWorkspaceState: ObservableObject {
     @Published var isConnected = true
     @Published var activeTab: DeviceInspectorTab = .control
     @Published var isInspectorCollapsed = false
+    @Published var isBorderless = false
+    var inspectorHidden: Bool { isInspectorCollapsed || isBorderless }
     @Published var toolbarAtBottom = false
     @Published var toolbarHidden = false
     @Published var isAlwaysOnTop = false
@@ -37,6 +39,7 @@ final class DeviceWorkspaceState: ObservableObject {
 struct WorkspaceTitlebarView: View {
     @ObservedObject var state: DeviceWorkspaceState
     @ObservedObject var session: SessionManager
+    let onToggleBorderless: () -> Void
     let onToggleCollapse: () -> Void
     let onTogglePin: () -> Void
     let onToggleQuickSwitcher: () -> Void
@@ -83,12 +86,23 @@ struct WorkspaceTitlebarView: View {
             .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true, isActive: state.isAlwaysOnTop))
             .help(state.isAlwaysOnTop ? "取消窗口置顶" : "窗口置顶")
 
+            if state.activeSession != nil {
+                Button(action: onToggleBorderless) {
+                    Image(systemName: "viewfinder")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
+                .accessibilityLabel("进入沉浸模式")
+                .help("进入沉浸模式 (⌘⇧F) · 按住 ⌘ 拖动窗口，⌘ 右键退出")
+            }
+
             Button(action: onToggleCollapse) {
                 Image(systemName: "sidebar.right")
                     .font(.system(size: 12.5, weight: .medium))
             }
             .buttonStyle(MCButtonStyle(state.isInspectorCollapsed ? .secondary : .ghost, compact: true, iconOnly: true, isActive: state.isInspectorCollapsed))
-            .help(state.isInspectorCollapsed ? "展开设备管理区 (⌘])" : "收起设备管理区进入纯净投屏 (⌘])")
+            .accessibilityLabel(state.isInspectorCollapsed ? "切换到工作台模式" : "切换到精简模式")
+            .help(state.isInspectorCollapsed ? "切换到工作台模式 (⌘])" : "切换到精简模式 (⌘])")
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity)
@@ -146,9 +160,9 @@ private struct TitlebarStatusBadges: View {
     }
 }
 
-// MARK: - Pure Mirror Mode Right Docked Toolbar (46pt)
+// MARK: - Compact mode toolbar (46pt)
 
-struct WorkspacePureSideToolbarView: View {
+struct WorkspaceCompactToolbarView: View {
     @ObservedObject var state: DeviceWorkspaceState
     let actions: WorkspaceControlActions
 
@@ -175,30 +189,30 @@ struct WorkspacePureSideToolbarView: View {
 
     @ViewBuilder private var buttons: some View {
         Group {
-            PureModeIconButton(icon: "chevron.backward", help: "返回 (⌘B / Esc)", enabled: state.activeSession?.canControl == true, action: actions.back)
-            PureModeIconButton(icon: "circle", help: "主屏幕 (⌘H)", enabled: state.activeSession?.canControl == true, action: actions.home)
-            PureModeIconButton(icon: "rectangle.stack", help: "多任务 / 快启 (⌘S / ⌘K)", enabled: true, action: actions.openTasks)
+            CompactModeIconButton(icon: "chevron.backward", help: "返回 (⌘B / Esc)", enabled: state.activeSession?.canControl == true, action: actions.back)
+            CompactModeIconButton(icon: "circle", help: "主屏幕 (⌘H)", enabled: state.activeSession?.canControl == true, action: actions.home)
+            CompactModeIconButton(icon: "rectangle.stack", help: "多任务 / 快启 (⌘S / ⌘K)", enabled: true, action: actions.openTasks)
 
             Divider().padding(.horizontal, 8)
 
             if let mirror = state.activeSession {
-                PureModeLiveToolsGroup(mirror: mirror, actions: actions, horizontal: state.toolbarAtBottom)
+                CompactModeLiveToolsGroup(mirror: mirror, actions: actions, horizontal: state.toolbarAtBottom)
             } else {
-                PureModeIconButton(icon: "moon.fill", help: "物理息屏", enabled: false, action: {})
-                PureModeIconButton(icon: "camera.fill", help: "原画截图", enabled: false, action: {})
-                PureModeIconButton(icon: "record.circle", help: "MP4 录屏", enabled: false, action: {})
-                PureModeIconButton(icon: "speaker.wave.2.fill", help: "本地声音", enabled: false, action: {})
-                PureModeIconButton(icon: "rotate.right", help: "旋转屏幕", enabled: false, action: {})
+                CompactModeIconButton(icon: "moon.fill", help: "物理息屏", enabled: false, action: {})
+                CompactModeIconButton(icon: "camera.fill", help: "原画截图", enabled: false, action: {})
+                CompactModeIconButton(icon: "record.circle", help: "MP4 录屏", enabled: false, action: {})
+                CompactModeIconButton(icon: "speaker.wave.2.fill", help: "本地声音", enabled: false, action: {})
+                CompactModeIconButton(icon: "rotate.right", help: "旋转屏幕", enabled: false, action: {})
             }
 
-            PureModeIconButton(icon: "hand.tap.fill", help: "连点器与宏", enabled: state.activeSession?.canControl == true, action: actions.openAutoClick)
+            CompactModeIconButton(icon: "hand.tap.fill", help: "连点器与宏", enabled: state.activeSession?.canControl == true, action: actions.openAutoClick)
 
             Spacer(minLength: 4)
 
             Divider().padding(.horizontal, 8)
 
             if let mirror = state.activeSession {
-                PureModeSessionStopButton(mirror: mirror, action: actions.startOrStop)
+                CompactModeSessionStopButton(mirror: mirror, action: actions.startOrStop)
             } else {
                 Button(action: actions.startOrStop) {
                     Image(systemName: "play.fill")
@@ -215,7 +229,7 @@ struct WorkspacePureSideToolbarView: View {
     }
 }
 
-private struct PureModeLiveToolsGroup: View {
+private struct CompactModeLiveToolsGroup: View {
     @ObservedObject var mirror: MirrorSession
     let actions: WorkspaceControlActions
 
@@ -225,20 +239,20 @@ private struct PureModeLiveToolsGroup: View {
         let streaming = mirror.isStreaming
         let layout = horizontal ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(spacing: 6))
         layout {
-            PureModeIconButton(
+            CompactModeIconButton(
                 icon: mirror.isScreenOffState ? "sun.max.fill" : "moon.fill",
                 help: mirror.isScreenOffState ? "点亮手机物理屏 (⌘⇧P)" : "熄灭手机物理屏 (⌘⇧P)",
                 enabled: controllable,
                 active: mirror.isScreenOffState,
                 action: actions.toggleScreenPower
             )
-            PureModeIconButton(
+            CompactModeIconButton(
                 icon: "camera.fill",
                 help: "原画截图 (⌘⇧S)",
                 enabled: streaming,
                 action: actions.takeScreenshot
             )
-            PureModeIconButton(
+            CompactModeIconButton(
                 icon: mirror.isRecordingVideo ? "stop.circle.fill" : "record.circle",
                 help: mirror.isRecordingVideo ? "停止 MP4 录屏 (⌘⇧E)" : "开始零重编码 MP4 录屏 (⌘⇧E)",
                 enabled: streaming || mirror.isRecordingVideo,
@@ -246,7 +260,7 @@ private struct PureModeLiveToolsGroup: View {
                 danger: mirror.isRecordingVideo,
                 action: actions.toggleRecording
             )
-            PureModeIconButton(
+            CompactModeIconButton(
                 icon: mirror.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                 help: mirror.isAudioMuted ? "取消静音" : "本地静音",
                 enabled: mirror.isAudioAvailable,
@@ -254,7 +268,7 @@ private struct PureModeLiveToolsGroup: View {
                 danger: mirror.isAudioMuted,
                 action: actions.toggleMute
             )
-            PureModeIconButton(
+            CompactModeIconButton(
                 icon: "rotate.right",
                 help: "旋转屏幕 (⌘R)",
                 enabled: controllable,
@@ -264,7 +278,7 @@ private struct PureModeLiveToolsGroup: View {
     }
 }
 
-private struct PureModeIconButton: View {
+private struct CompactModeIconButton: View {
     let icon: String
     let help: String
     let enabled: Bool
@@ -290,7 +304,7 @@ private struct PureModeIconButton: View {
     }
 }
 
-private struct PureModeSessionStopButton: View {
+private struct CompactModeSessionStopButton: View {
     @ObservedObject var mirror: MirrorSession
     let action: () -> Void
 
@@ -404,7 +418,7 @@ struct DeviceInspectorView: View {
                 case .tasks:
                     if state.isConnected && taskModel.canQuery {
                         TaskSwitcherView(model: taskModel, isPopover: false)
-                            .onAppear { taskModel.setVisible(!state.isInspectorCollapsed) }
+                            .onAppear { taskModel.setVisible(!state.inspectorHidden) }
                     } else {
                         unavailableCard("当前设备不可用", subtitle: "重新连接设备后可查看任务。")
                     }
@@ -450,20 +464,20 @@ struct DeviceInspectorView: View {
             }
         }
         .onAppear {
-            taskModel.setVisible(state.activeTab == .tasks && !state.isInspectorCollapsed)
+            taskModel.setVisible(state.activeTab == .tasks && !state.inspectorHidden)
             if state.activeTab == .settings {
                 session.selectedDevice = state.device
                 Task { await session.detectVideoEncoders(for: state.device) }
             }
         }
         .onChange(of: state.activeTab) { newTab in
-            taskModel.setVisible(newTab == .tasks && !state.isInspectorCollapsed)
+            taskModel.setVisible(newTab == .tasks && !state.inspectorHidden)
             if newTab == .settings {
                 session.selectedDevice = state.device
                 Task { await session.detectVideoEncoders(for: state.device) }
             }
         }
-        .onChange(of: state.isInspectorCollapsed) { collapsed in
+        .onChange(of: state.inspectorHidden) { collapsed in
             taskModel.setVisible(state.activeTab == .tasks && !collapsed)
         }
     }

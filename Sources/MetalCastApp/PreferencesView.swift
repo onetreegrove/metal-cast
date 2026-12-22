@@ -454,10 +454,11 @@ struct PreferenceShortcutGroup: Identifiable {
         ]),
         Self(title: "投屏窗口", entries: [
             .init("返回", "⌘B / Esc"), .init("截图", "⌘⇧S"),
-            .init("收起或展开工具栏", "⌘T"), .init("粘贴文本", "⌘V")
+            .init("切换工作台模式与精简模式", "⌘]"), .init("进入或退出沉浸模式", "⌘⇧F"),
+            .init("显示或隐藏快捷工具栏", "⌘T"), .init("粘贴文本", "⌘V")
         ]),
         Self(title: "投屏", entries: [
-            .init("回到桌面", "⌘H"), .init("多任务抽屉", "⌘S"), .init("快速启动浮窗", "⌘K"),
+            .init("回到桌面", "⌘H"), .init("打开多任务", "⌘S"), .init("快速启动浮窗", "⌘K"),
             .init("开始 / 停止录屏", "⌘⇧E"),
             .init("旋转屏幕", "⌘R"), .init("熄灭或点亮屏幕", "⌘⇧P"),
             .init("调整音量", "⌘↑ / ⌘↓"), .init("展开通知栏", "⌘N"),
@@ -551,7 +552,7 @@ public struct ConfigurationScopeSheet: View {
                     Divider()
                     scope("设备设置", "在控制中心选中设备后设置。画质、声音与电源在下次投屏时生效，输入与快捷键偏好保存后立即更新。")
                     Divider()
-                    scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。窗口位置和大小按设备序列号记忆。")
+                    scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。初始模式、位置和大小在下次开窗时生效，选择「记忆上次」可按设备分别保存。")
                 }
             }
             HStack {

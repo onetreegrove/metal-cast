@@ -12,12 +12,22 @@ struct WorkspaceGeometry {
     let bottomHeight: CGFloat
     let collapsed: Bool
     let available: CGSize
+    var borderless = false
 
-    private var horizontal: CGFloat { rightWidth + Self.divider + 2 * Self.inset }
-    private var vertical: CGFloat { Self.titleHeight + bottomHeight + 2 * Self.inset }
+    var dividerWidth: CGFloat { borderless ? 0 : Self.divider }
+    var titleBarHeight: CGFloat { borderless ? 0 : Self.titleHeight }
+    private var padding: CGFloat { borderless ? 0 : 2 * Self.inset }
+
+    private var horizontal: CGFloat { rightWidth + dividerWidth + padding }
+    private var vertical: CGFloat { titleBarHeight + bottomHeight + padding }
     private var landscape: Bool { aspect > 1 }
 
     var minimum: CGSize {
+        if borderless {
+            // Constrain the short edge without introducing letterboxing on narrow displays.
+            let width = min(available.width, available.height * aspect, 128 * max(1, aspect))
+            return CGSize(width: width.rounded(), height: (width / aspect).rounded())
+        }
         let width = min(available.width, max(320, 272 + Self.divider + rightWidth))
         // Keep the management pane usable even if a wide game is limited by screen width.
         let height = max(collapsed ? 240 : Self.inspectorMinimumHeight, ceil((width - horizontal) / aspect) + vertical)

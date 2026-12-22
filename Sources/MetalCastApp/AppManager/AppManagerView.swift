@@ -267,6 +267,7 @@ struct AppManagerView: View {
             empty(model.busy ? "正在准备应用列表" : model.hasError ? "请刷新后重试" : "没有匹配的应用",
                   symbol: "square.grid.2x2")
         } else {
+            let readOnly = model.isReadOnly
             ScrollView {
                 VStack(spacing: 0) {
                     LazyVStack(spacing: 0) {
@@ -274,6 +275,7 @@ struct AppManagerView: View {
                             AppManagerRow(
                                 app: app,
                                 model: model,
+                                readOnly: readOnly,
                                 unavailable: model.catalog?.isUnavailable(app) == true
                             )
                             Rectangle()
@@ -311,6 +313,7 @@ private struct AppManagerRow: View {
     let app: AndroidApp
     @ObservedObject var model: AppManagerModel
     @ObservedObject private var iconCache = AppIconCache.shared
+    let readOnly: Bool
     let unavailable: Bool
     @State private var hovering = false
 
@@ -354,6 +357,15 @@ private struct AppManagerRow: View {
             if unavailable || !app.canLaunch {
                 Text(unavailable ? (model.catalog?.copiesIncomplete == true ? "读取中" : "已锁定") : "无启动入口")
                     .font(.system(size: 12)).foregroundStyle(unavailable ? MCTheme.warning : MCTheme.textTertiary)
+            } else {
+                Button(model.openingAppID == app.id ? "打开中…" : "打开") {
+                    Task { await model.open(app) }
+                }
+                .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                .fixedSize()
+                .disabled(readOnly || !model.canChange)
+                .accessibilityLabel("打开\(app.title)")
+                .help(readOnly ? "只读模式下无法打开应用" : "在设备上打开「\(app.title)」")
             }
 
             Menu { actions } label: {

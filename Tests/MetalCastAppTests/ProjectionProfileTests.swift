@@ -96,6 +96,115 @@ struct ProjectionProfileTests {
         }
     }
 
+    @Test("MuMu presets use the runtime limits and leave the global default alone")
+    func muMuPresets() async throws {
+        try await isolated { store in
+            let library = store.library()
+            #expect(library.profile(nil)?.name == "日常使用")
+            let daily = try #require(library.profiles.first { $0.name == "MuMu 日常" })
+            let multiple = try #require(library.profiles.first { $0.name == "MuMu 多开" })
+            #expect(daily.values.fullOptions() == MirrorLaunchOptions().muMuBudget)
+            #expect(daily.values.edge == 0 && daily.values.audio == true)
+            #expect(multiple.values.edge == 1280 && multiple.values.fps == 15)
+            #expect(multiple.values.bitrate == 2_000_000 && multiple.values.audio == false)
+            for preset in [daily, multiple] {
+                let options = preset.values.fullOptions()
+                #expect(options == options.muMuBudget)
+                #expect(options.selectedCodec == "h264" && preset.values.windowMode == .remembered)
+                store.saveLink(.init(profileID: preset.id), serial: a.serial)
+                #expect(store.load(for: a) == options)
+                #expect(store.load(for: b).selectedFps == 60)
+            }
+        }
+    }
+
+    @Test("Existing libraries get only missing MuMu presets once, even after deletion")
+    func upgradeMuMuPresets() async throws {
+        try await isolated { store in
+            let id = UUID()
+            let old = """
+            {"profiles":[{"id":"\(id)","mode":"full","name":"MuMu 日常","detail":"自定义","values":{"fps":20}}],"defaults":{"full":"\(id)"}}
+            """
+            store.defaults.set(Data(old.utf8), forKey: MirrorPreferenceStore.libraryKey)
+            store.saveLink(.init(profileID: id, custom: .init(top: true)), serial: a.serial)
+            let state = store.snapshot()
+            #expect(state.library.muMuDailyID == nil)
+            #expect(state.library.profiles.map(\.name) == ["MuMu 日常", "MuMu 多开"])
+            #expect(state.library.defaultProfileID == id && state.links[a.serial]?.profileID == id)
+            #expect(state.effective(a.serial).fps == 20 && state.effective(a.serial).top == true)
+            #expect(store.snapshot() == state)
+            var next = state
+            let multiple = try #require(next.library.profiles.last)
+            #expect(next.delete(multiple, replacement: id, freeze: false) == true)
+            try store.persist(next, from: state)
+            #expect(store.snapshot() == next)
+
+            store.defaults.set(Data(#"{"profiles":[]}"#.utf8), forKey: MirrorPreferenceStore.libraryKey)
+            #expect(store.library().profiles.isEmpty)
+        }
+    }
+
+    @Test("MuMu follows its own default until the user picks a profile or the global star")
+    func muMuSelection() async throws {
+        try await isolated { store in
+            let session = SessionManager(defaults: store.defaults) { _ in }
+            let library = store.library()
+            let dailyID = try #require(library.muMuDailyID)
+            let multiple = try #require(library.profiles.first { $0.name == "MuMu 多开" })
+            session.applyDeviceList([a, b], generation: 1)
+            session.recognizeMuMu(a)
+            #expect(session.options.selectedFps == 30)
+            #expect(store.deviceLink(a.serial).isEmpty)
+            #expect(session.projectionSnapshot().profileID(a.serial) == dailyID)
+            #expect(session.preferences.load(for: b).selectedFps == 60)
+            #expect(session.globalDefaultFullOptions.selectedFps == 60)
+
+            session.options.alwaysOnTop = true
+            session.applyDeviceList([a, b], generation: 2)
+            #expect(session.options.selectedFps == 60)
+            session.recognizeMuMu(a)
+            #expect(session.options.alwaysOnTop && session.options.selectedFps == 30)
+            store.saveLink(.init(profileID: multiple.id, custom: .init(fps: 12)), serial: a.serial)
+            session.applyDeviceList([a, b], generation: 3)
+            session.recognizeMuMu(a)
+            #expect(session.options.selectedFps == 12 && !session.options.isAudioEnabled)
+            #expect(session.projectionSnapshot().profileID(a.serial) == multiple.id)
+            store.saveLink(.init(followsGlobal: true), serial: a.serial)
+            session.applyDeviceList([a, b], generation: 4)
+            session.recognizeMuMu(a)
+            #expect(session.options.selectedFps == 60)
+            #expect(session.projectionSnapshot().profileID(a.serial) == library.defaultProfileID)
+            #expect(session.updateFullOptions(nil, for: a) { _ in true })
+            #expect(session.options.selectedFps == 30)
+            await session.stopAllAndAwaitCleanup()
+        }
+    }
+
+    @Test("Existing daily profiles retain their identity on rename and fall back safely on deletion")
+    func muMuDailyMigration() async throws {
+        try await isolated { store in
+            var library = store.library()
+            let id = try #require(library.muMuDailyID)
+            library.muMuDailyID = nil
+            var data = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(library)) as? [String: Any])
+            data["presetVersion"] = 1
+            store.defaults.set(try JSONSerialization.data(withJSONObject: data), forKey: MirrorPreferenceStore.libraryKey)
+            let old = store.snapshot()
+            #expect(old.library.muMuDailyID == id)
+            var next = old
+            next.muMuSerials = [a.serial]
+            var daily = try #require(next.library.profile(id))
+            daily.name = "模拟器默认"
+            daily.values.fps = 22
+            #expect(next.library.put(daily) == true)
+            #expect(next.effective(a.serial).fps == 22)
+            #expect(next.delete(daily, replacement: library.defaultProfileID, freeze: false) == true)
+            #expect(next.effective(a.serial).fps == 60)
+            next.library.restore()
+            #expect(next.effective(a.serial).fps == 30)
+        }
+    }
+
     @Test("Old snapshots keep explicit privacy choices and legacy device protection")
     func migration() async throws {
         try await isolated { store in
@@ -182,9 +291,28 @@ struct ProjectionProfileTests {
         #expect(filter.results(library, counts: [rows[2].id: 2]) == [rows[2]])
     }
 
+    @Test func initialWindowModeInheritanceAndLegacyLayouts() async throws {
+        let old = Data(#"{"size":{"adaptive":{}},"position":"居中","dock":"底部","toolbar":"收起"}"#.utf8)
+        let layout = try JSONDecoder().decode(WindowDefaults.self, from: old)
+        #expect(layout == WindowDefaults(size: .adaptive, position: .center, dock: .bottom, toolbar: .hidden))
+        try await isolated { store in
+            let snapshot = store.snapshot()
+            var next = snapshot
+            var profile = try #require(next.library.profile(nil))
+            profile.values.windowMode = .immersive
+            #expect(next.library.put(profile) == true)
+            next.links[a.serial] = .init(custom: .init(windowMode: .remembered))
+            try store.persist(next, from: snapshot)
+            #expect(store.load(for: b).layout?.mode == .immersive)
+            #expect(store.snapshot().effective(a.serial).windowMode == .remembered)
+            store.resetOptions(for: a)
+            #expect(store.load(for: a).layout?.mode == .immersive)
+        }
+    }
+
     @Test("All full-device profile fields round-trip and validate boundaries")
     func fields() throws {
-        let layout = WindowDefaults(size: .width(360), position: .center, dock: .bottom, toolbar: .hidden)
+        let layout = WindowDefaults(mode: .immersive, size: .width(360), position: .center, dock: .bottom, toolbar: .hidden)
         let full = MirrorLaunchOptions(selectedResolution: 1440, selectedFps: 90, selectedCodec: "auto",
             screenOffOnStart: true, audioVolume: 0.75, audioSource: .mic, powerOffOnClose: true,
             showTouches: true, captureOrientation: .landscape270, keyMapEnabled: false, layout: layout)
@@ -263,7 +391,8 @@ extension ProjectionProfileTests {
             let raw = Data(v2.utf8)
             store.defaults.set(raw, forKey: MirrorPreferenceStore.legacyLibraryKey)
             var loaded = store.library()
-            #expect(loaded.profiles.map(\.id) == [fullID])
+            #expect(loaded.profiles.first?.id == fullID)
+            #expect(loaded.profiles.dropFirst().map(\.name) == ["MuMu 日常", "MuMu 多开"])
             #expect(loaded.defaultProfileID == fullID)
             #expect(store.defaults.data(forKey: MirrorPreferenceStore.legacyLibraryKey) == raw)
             #expect(store.defaults.data(forKey: MirrorPreferenceStore.libraryKey) != nil)

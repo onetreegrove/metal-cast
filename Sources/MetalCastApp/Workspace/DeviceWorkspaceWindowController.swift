@@ -4,9 +4,36 @@ import MetalCastCore
 import MetalCastMedia
 import SwiftUI
 
-/// Integrated single-device workspace window:
-/// left pure phone screen (live Metal stream or idle/last-frame placeholder) + bottom compact bar,
-/// right resizable/collapsible 5-tab inspector (Control / Tasks / Apps / Files / Settings).
+/// Borderless windows still need keyboard focus for device input and window shortcuts.
+private final class WorkspaceWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    private let workspaceToolbar = NSToolbar(identifier: "MetalCast.WorkspaceToolbar")
+
+    func configureFrame(borderless: Bool) {
+        if borderless {
+            toolbar = nil
+            styleMask.remove([.titled, .fullSizeContentView])
+        } else {
+            styleMask.insert([.titled, .fullSizeContentView])
+            workspaceToolbar.showsBaselineSeparator = false
+            toolbar = workspaceToolbar
+            toolbarStyle = .unifiedCompact
+            titleVisibility = .hidden
+            titlebarAppearsTransparent = true
+        }
+        // Clip the entire window so the opaque stage behind the video also has transparent corners.
+        isOpaque = !borderless
+        backgroundColor = borderless ? .clear : .windowBackgroundColor
+        contentView?.layer?.cornerCurve = .continuous
+        contentView?.layer?.cornerRadius = borderless ? 18 : 0
+        contentView?.layer?.masksToBounds = borderless
+        hasShadow = !borderless
+    }
+}
+
+/// Per-device projection window with workspace, compact and immersive modes.
 @MainActor
 public final class DeviceWorkspaceWindowController: NSWindowController, NSWindowDelegate, NSPopoverDelegate {
     let state: DeviceWorkspaceState
@@ -31,13 +58,16 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     private var resizerView: WorkspaceResizeHandleView!
     private var rightContainerView: NSView!
     private var inspectorHosting: NSHostingView<DeviceInspectorView>!
-    private var pureSideToolbarHosting: NSHostingView<WorkspacePureSideToolbarView>!
+    private var compactToolbarHosting: NSHostingView<WorkspaceCompactToolbarView>!
 
+    private var titleHeightConstraint: NSLayoutConstraint!
+    private var dividerWidthConstraint: NSLayoutConstraint!
     private var phonePaneWidthConstraint: NSLayoutConstraint!
     private var rightWidthConstraint: NSLayoutConstraint!
     private var mtkWidthConstraint: NSLayoutConstraint!
     private var mtkHeightConstraint: NSLayoutConstraint!
     private var quickPopover: NSPopover?
+    private let borderlessControls = BorderlessControls()
 
     let taskModel: TaskSwitcherModel
     private var autoOverlay: AutoClickOverlay?
@@ -47,28 +77,30 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     private var videoWidth: CGFloat = 1080
     private var videoHeight: CGFloat = 2400
     private var inspectorWidth: CGFloat = 560
-    private let pureToolbarWidth: CGFloat = 46
+    private let compactToolbarWidth: CGFloat = 46
     private var stageBottom: NSLayoutConstraint!
     private var initialPhoneWidth: CGFloat = 328
     private let defaultVideoLength: CGFloat
     private var explicitVideoWidth: CGFloat?
     private var videoLengths: [String: Double] = [:]
     private var hasVideoSize = false
+    // While idle, show the normal controls without forgetting the requested mode.
+    private var wantsImmersive = false
     private var resizeStart: (orientation: String, size: CGSize)?
     private var fullScreenTransition = false
     private var orientationKey: String { state.isLandscape ? "landscape" : "portrait" }
     private var lengthsKey: String { MirrorLayoutKey.videoLengths + "." + state.device.serial }
-    private var compactWidth: CGFloat {
-        state.toolbarAtBottom || state.toolbarHidden ? 0 : pureToolbarWidth
+    private var showsCompactToolbar: Bool {
+        state.isInspectorCollapsed && !state.toolbarHidden && !state.isBorderless
     }
     private var geometry: WorkspaceGeometry {
-        let collapsed = state.isInspectorCollapsed
+        let toolbar = showsCompactToolbar ? compactToolbarWidth : 0
         let available = (window?.screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
         let usableInspectorWidth = min(inspectorWidth, max(0, available.width - 273))
         return WorkspaceGeometry(aspect: videoWidth / videoHeight,
-                                 rightWidth: collapsed ? compactWidth : usableInspectorWidth,
-                                 bottomHeight: collapsed && state.toolbarAtBottom && !state.toolbarHidden ? pureToolbarWidth : 0,
-                                 collapsed: collapsed, available: available)
+                                 rightWidth: state.inspectorHidden ? (state.toolbarAtBottom ? 0 : toolbar) : usableInspectorWidth,
+                                 bottomHeight: state.toolbarAtBottom ? toolbar : 0,
+                                 collapsed: state.inspectorHidden, available: available, borderless: state.isBorderless)
     }
     private var defaults: UserDefaults { sessionManager.preferences.defaults }
     private let minInspectorWidth: CGFloat = 460
@@ -109,7 +141,10 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             defaults.bool(forKey: MirrorLayoutKey.toolbarHidden + "." + device.serial))
         self.state.toolbarAtBottom = bottom
         self.state.toolbarHidden = hidden
-        var collapsed = defaults.bool(forKey: "MetalCast.Workspace.inspectorCollapsed." + device.serial)
+        let savedMode = defaults.string(forKey: MirrorLayoutKey.windowMode + "." + device.serial)
+            .flatMap(InitialWindowMode.init(rawValue:))
+        let mode = layout.mode == .remembered ? (savedMode ?? .remembered) : layout.mode
+        wantsImmersive = mode == .immersive
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let windowHeight = min(740, max(600, floor(visible.height * 0.86)))
         defaultVideoLength = windowHeight - WorkspaceGeometry.titleHeight - 2 * WorkspaceGeometry.inset
@@ -123,15 +158,24 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             self.videoLengths = (defaults.dictionary(forKey: key) as? [String: Double] ?? [:])
                 .filter { $0.value.isFinite && $0.value > 0 }
         }
-        // Narrow explicit widths fit only the pure projection mode. Opening a
-        // management tab can still expand it without changing the saved scheme.
-        if let requested, requested < self.inspectorWidth + 281 { collapsed = true }
+        // Keep the old narrow-window fallback for legacy layouts and for exiting
+        // immersive mode. An explicit workspace selection takes priority over width.
+        let collapsed: Bool
+        switch mode {
+        case .workspace: collapsed = false
+        case .compact: collapsed = true
+        case .remembered, .immersive:
+            let wasCompact = defaults.bool(forKey: "MetalCast.Workspace.inspectorCollapsed." + device.serial)
+            collapsed = wasCompact || (requested ?? .infinity) < self.inspectorWidth + 281
+        }
         self.state.isInspectorCollapsed = collapsed
         let initialRightW: CGFloat = collapsed ? (bottom || hidden ? 0 : 46) : self.inspectorWidth
         let reserved = initialRightW + WorkspaceGeometry.divider
         let pane = requested.map { $0 - reserved } ?? initialPhoneWidth
         initialPhoneWidth = min(max(272, pane), max(272, visible.width - reserved))
-        if requested != nil { explicitVideoWidth = initialPhoneWidth - 2 * WorkspaceGeometry.inset }
+        if let requested {
+            explicitVideoWidth = wantsImmersive ? requested : initialPhoneWidth - 2 * WorkspaceGeometry.inset
+        }
         let totalWidth = initialPhoneWidth + reserved
 
         var origin = NSPoint(
@@ -148,19 +192,14 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         origin.x = max(visible.minX, min(origin.x, visible.maxX - totalWidth))
         origin.y = max(visible.minY, min(origin.y, visible.maxY - windowHeight))
 
-        let window = NSWindow(
+        let window = WorkspaceWindow(
             contentRect: NSRect(x: origin.x, y: origin.y, width: totalWidth, height: windowHeight),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        let toolbar = NSToolbar(identifier: "MetalCast.WorkspaceToolbar")
-        toolbar.showsBaselineSeparator = false
-        window.toolbar = toolbar
-        window.toolbarStyle = .unifiedCompact
+        window.configureFrame(borderless: false)
         window.title = device.mirrorTitle
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 328, height: 560)
@@ -200,6 +239,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         let titleView = WorkspaceTitlebarView(
             state: state,
             session: sessionManager,
+            onToggleBorderless: { [weak self] in self?.setBorderless(true) },
             onToggleCollapse: { [weak self] in self?.toggleInspectorCollapsed() },
             onTogglePin: { [weak self] in self?.toggleAlwaysOnTop() },
             onToggleQuickSwitcher: { [weak self] in self?.toggleQuickSwitcher() }
@@ -229,9 +269,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         mtkView.isReadOnly = sessionManager.preferences.load(for: state.device).readOnlyMode
         mtkView.translatesAutoresizingMaskIntoConstraints = false
         mtkView.wantsLayer = true
-        mtkView.layer?.cornerRadius = 14
         mtkView.layer?.cornerCurve = .continuous
-        mtkView.layer?.borderWidth = 1
         mtkView.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
         mtkView.layer?.masksToBounds = true
         phoneStageView.addSubview(mtkView)
@@ -245,6 +283,21 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         placeholderHosting = NSHostingView(rootView: placeholder)
         placeholderHosting.translatesAutoresizingMaskIntoConstraints = false
         phoneStageView.addSubview(placeholderHosting)
+
+        borderlessControls.onClose = { [weak self] in
+            // A borderless window has no standard close button for AppKit to click.
+            guard let self, let window = self.window, self.windowShouldClose(window) else { return }
+            window.close()
+        }
+        borderlessControls.onTogglePin = { [weak self] in self?.toggleAlwaysOnTop() }
+        borderlessControls.onTasks = { [weak self] in self?.toggleQuickSwitcher() }
+        borderlessControls.onExit = { [weak self] in self?.setBorderless(false) }
+        phoneStageView.addSubview(borderlessControls)
+        NSLayoutConstraint.activate([
+            borderlessControls.centerXAnchor.constraint(equalTo: phoneStageView.centerXAnchor),
+            borderlessControls.topAnchor.constraint(equalTo: phoneStageView.topAnchor, constant: 5),
+            borderlessControls.widthAnchor.constraint(lessThanOrEqualTo: phoneStageView.widthAnchor, constant: -12)
+        ])
 
         let actions = WorkspaceControlActions(
             back: { [weak self] in self?.sendBack() },
@@ -283,7 +336,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         resizerView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(resizerView)
 
-        // 4. Right Container (holds either 5-tab Inspector OR 46pt Pure-Mode Side Toolbar)
+        // 4. Right Container (holds either 5-tab Inspector OR 46pt compact toolbar)
         rightContainerView = NSView()
         rightContainerView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(rightContainerView)
@@ -303,44 +356,45 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         inspectorHosting.translatesAutoresizingMaskIntoConstraints = false
         rightContainerView.addSubview(inspectorHosting)
 
-        let pureToolbar = WorkspacePureSideToolbarView(state: state, actions: actions)
-        pureSideToolbarHosting = NSHostingView(rootView: pureToolbar)
-        pureSideToolbarHosting.sizingOptions = []
+        let compactToolbar = WorkspaceCompactToolbarView(state: state, actions: actions)
+        compactToolbarHosting = NSHostingView(rootView: compactToolbar)
+        compactToolbarHosting.sizingOptions = []
         if #available(macOS 13.3, *) {
-            pureSideToolbarHosting.safeAreaRegions = []
+            compactToolbarHosting.safeAreaRegions = []
         }
-        pureSideToolbarHosting.translatesAutoresizingMaskIntoConstraints = false
+        compactToolbarHosting.translatesAutoresizingMaskIntoConstraints = false
         if state.toolbarAtBottom {
-            phonePaneView.addSubview(pureSideToolbarHosting)
+            phonePaneView.addSubview(compactToolbarHosting)
             NSLayoutConstraint.activate([
-                pureSideToolbarHosting.bottomAnchor.constraint(equalTo: phonePaneView.bottomAnchor),
-                pureSideToolbarHosting.leadingAnchor.constraint(equalTo: phonePaneView.leadingAnchor),
-                pureSideToolbarHosting.trailingAnchor.constraint(equalTo: phonePaneView.trailingAnchor),
-                pureSideToolbarHosting.heightAnchor.constraint(equalToConstant: pureToolbarWidth)
+                compactToolbarHosting.bottomAnchor.constraint(equalTo: phonePaneView.bottomAnchor),
+                compactToolbarHosting.leadingAnchor.constraint(equalTo: phonePaneView.leadingAnchor),
+                compactToolbarHosting.trailingAnchor.constraint(equalTo: phonePaneView.trailingAnchor),
+                compactToolbarHosting.heightAnchor.constraint(equalToConstant: compactToolbarWidth)
             ])
         } else {
-            rightContainerView.addSubview(pureSideToolbarHosting)
+            rightContainerView.addSubview(compactToolbarHosting)
             NSLayoutConstraint.activate([
-                pureSideToolbarHosting.topAnchor.constraint(equalTo: rightContainerView.topAnchor),
-                pureSideToolbarHosting.bottomAnchor.constraint(equalTo: rightContainerView.bottomAnchor),
-                pureSideToolbarHosting.leadingAnchor.constraint(equalTo: rightContainerView.leadingAnchor),
-                pureSideToolbarHosting.trailingAnchor.constraint(equalTo: rightContainerView.trailingAnchor)
+                compactToolbarHosting.topAnchor.constraint(equalTo: rightContainerView.topAnchor),
+                compactToolbarHosting.bottomAnchor.constraint(equalTo: rightContainerView.bottomAnchor),
+                compactToolbarHosting.leadingAnchor.constraint(equalTo: rightContainerView.leadingAnchor),
+                compactToolbarHosting.trailingAnchor.constraint(equalTo: rightContainerView.trailingAnchor)
             ])
         }
 
         phonePaneWidthConstraint = phonePaneView.widthAnchor.constraint(equalToConstant: initialPhoneWidth)
         phonePaneWidthConstraint.priority = .defaultHigh
         stageBottom = phoneStageView.bottomAnchor.constraint(equalTo: phonePaneView.bottomAnchor)
-        rightWidthConstraint = rightContainerView.widthAnchor.constraint(equalToConstant: state.isInspectorCollapsed ? compactWidth : inspectorWidth)
+        rightWidthConstraint = rightContainerView.widthAnchor.constraint(equalToConstant: geometry.rightWidth)
         mtkWidthConstraint = mtkView.widthAnchor.constraint(equalToConstant: 288)
         mtkHeightConstraint = mtkView.heightAnchor.constraint(equalToConstant: 580)
 
-        let titleHeight = WorkspaceGeometry.titleHeight
+        titleHeightConstraint = titlebarHosting.heightAnchor.constraint(equalToConstant: WorkspaceGeometry.titleHeight)
+        dividerWidthConstraint = resizerView.widthAnchor.constraint(equalToConstant: WorkspaceGeometry.divider)
         NSLayoutConstraint.activate([
             titlebarHosting.topAnchor.constraint(equalTo: root.topAnchor),
             titlebarHosting.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             titlebarHosting.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            titlebarHosting.heightAnchor.constraint(equalToConstant: titleHeight),
+            titleHeightConstraint,
 
             phonePaneView.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
             phonePaneView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -365,7 +419,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             resizerView.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
             resizerView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             resizerView.leadingAnchor.constraint(equalTo: phonePaneView.trailingAnchor),
-            resizerView.widthAnchor.constraint(equalToConstant: WorkspaceGeometry.divider),
+            dividerWidthConstraint,
 
             rightContainerView.topAnchor.constraint(equalTo: titlebarHosting.bottomAnchor),
             rightContainerView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -396,7 +450,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             guard state.projectionGuard.leave() else { return false }
             state.activeTab = tab
         }
-        if expandIfCollapsed && state.isInspectorCollapsed {
+        if expandIfCollapsed && (state.inspectorHidden || wantsImmersive) {
             setInspectorCollapsed(false)
         }
         if tab == .settings {
@@ -427,17 +481,25 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     }
 
     private func setupKeyMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, let window = self.window, event.window === window else { return event }
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if event.type != .keyDown {
+                guard self.state.isBorderless, flags == .command else { return event }
+                if event.type == .rightMouseDown {
+                    self.setBorderless(false)
+                } else {
+                    window.performDrag(with: event)
+                }
+                return nil
+            }
             let isEditingText = window.firstResponder is NSText
 
             if flags == .command {
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "t":
-                    if self.state.isInspectorCollapsed { self.state.toolbarHidden.toggle() }
-                    else { self.state.toolbarHidden = false; self.state.isInspectorCollapsed = true }
-                    self.applyCollapsedLayout(animated: true)
+                    self.state.toolbarHidden = self.showsCompactToolbar
+                    self.setInspectorCollapsed(true)
                     self.persistGeometry()
                     return nil
                 case "]":
@@ -459,12 +521,13 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
                     self.sendHome()
                     return nil
                 case "s":
-                    guard !isEditingText, self.state.isInspectorCollapsed || self.state.activeTab != .settings else { return event }
-                    _ = self.switchTab(.tasks, expandIfCollapsed: true)
+                    guard !isEditingText, self.state.inspectorHidden || self.state.activeTab != .settings else { return event }
+                    if self.state.isBorderless { self.toggleQuickSwitcher() }
+                    else { _ = self.switchTab(.tasks, expandIfCollapsed: true) }
                     return nil
                 case "r":
                     guard !isEditingText,
-                          self.state.isInspectorCollapsed || (self.state.activeTab != .apps && self.state.activeTab != .files),
+                          self.state.inspectorHidden || (self.state.activeTab != .apps && self.state.activeTab != .files),
                           self.mirror?.canControl == true else { return event }
                     self.rotateDevice()
                     return nil
@@ -487,6 +550,9 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
                 }
             } else if flags == [.command, .shift] {
                 switch event.charactersIgnoringModifiers?.lowercased() {
+                case "f":
+                    if !event.isARepeat { self.setBorderless(!self.state.isBorderless) }
+                    return nil
                 case "a", "r":
                     guard let auto = self.state.autoClickModel, !event.isARepeat else { return event }
                     if event.charactersIgnoringModifiers?.lowercased() == "a" { auto.toggleRun() } else { auto.toggleRecording() }
@@ -546,6 +612,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         }
         rendererLock.withLock { renderingSession = session.id }
         window?.makeFirstResponder(mtkView)
+        if wantsImmersive && hasVideoSize && !state.isBorderless { applyCollapsedLayout(animated: false) }
         layoutPhoneScreen()
     }
 
@@ -566,6 +633,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         mtkView.endManualInput()
         mtkView.mirror = nil
         self.mirror = nil
+        if state.isBorderless { applyCollapsedLayout(animated: false) }
         taskModel.syncPermissions()
         self.state.activeSession = nil
         self.state.failureMessage = failure
@@ -629,6 +697,12 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     private func layoutPhoneScreen() {
         let bounds = phoneStageView.bounds
         guard bounds.width > 40, bounds.height > 40, videoWidth > 0, videoHeight > 0 else { return }
+        if state.isBorderless {
+            // The Metal viewport fits the video, including during a live resize or full screen.
+            mtkWidthConstraint.constant = bounds.width
+            mtkHeightConstraint.constant = bounds.height
+            return
+        }
         let maxW = bounds.width - 2 * WorkspaceGeometry.inset
         let maxH = bounds.height - 2 * WorkspaceGeometry.inset
         let aspect = videoWidth / videoHeight
@@ -680,6 +754,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
 
     func setAlwaysOnTop(_ enabled: Bool) {
         state.isAlwaysOnTop = enabled
+        borderlessControls.setPinned(enabled)
         window?.level = enabled ? .floating : .normal
     }
 
@@ -688,29 +763,64 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         mtkView.showFeedback(state.isAlwaysOnTop ? "窗口已置顶" : "已取消窗口置顶")
     }
 
+    func setBorderless(_ enabled: Bool) {
+        guard enabled != state.isBorderless, let window else { return }
+        guard !enabled || (mirror != nil && hasVideoSize && !fullScreenTransition && !window.inLiveResize) else { return }
+        wantsImmersive = enabled
+        applyCollapsedLayout(animated: false)
+        persistWindowMode()
+    }
+
     func toggleInspectorCollapsed() {
-        setInspectorCollapsed(!state.isInspectorCollapsed)
+        setInspectorCollapsed(!state.inspectorHidden)
     }
 
     func setInspectorCollapsed(_ collapsed: Bool) {
         state.isInspectorCollapsed = collapsed
+        wantsImmersive = false
         applyCollapsedLayout(animated: true)
-        defaults.set(collapsed, forKey: inspectorCollapsedKey)
+        persistWindowMode()
     }
 
     private func applyCollapsedLayout(animated: Bool) {
-        let collapsed = state.isInspectorCollapsed
-        inspectorHosting.isHidden = collapsed
-        pureSideToolbarHosting.isHidden = !collapsed || state.toolbarHidden
+        let immersive = wantsImmersive && mirror != nil && hasVideoSize
+        let modeChanged = immersive != state.isBorderless
+        if modeChanged {
+            quickPopover?.performClose(nil)
+            state.isBorderless = immersive
+            borderlessControls.setExpanded(false)
+            borderlessControls.isHidden = !immersive
+        }
+        // Rebuilding the AppKit frame can reset the first responder.
+        defer {
+            if modeChanged && immersive { window?.makeFirstResponder(mtkView) }
+        }
         let fit = geometry
+        titlebarHosting.isHidden = immersive
+        phonePaneWidthConstraint.isActive = !immersive
+        titleHeightConstraint.constant = fit.titleBarHeight
+        resizerView.isHidden = immersive
+        dividerWidthConstraint.constant = fit.dividerWidth
+        inspectorHosting.isHidden = state.inspectorHidden
+        compactToolbarHosting.isHidden = !showsCompactToolbar
+        mtkView.layer?.cornerRadius = immersive ? 0 : 14
+        mtkView.layer?.borderWidth = immersive ? 0 : 1
         stageBottom.constant = -fit.bottomHeight
-        resizerView.isDraggable = !collapsed
+        resizerView.isDraggable = !state.inspectorHidden
         rightWidthConstraint.constant = fit.rightWidth
 
-        guard let window, !fullScreenTransition, !window.styleMask.contains(.fullScreen) else { return }
+        guard let window = window as? WorkspaceWindow, !fullScreenTransition, !window.styleMask.contains(.fullScreen) else { return }
         var frame = window.frame
+        // Keep the video anchored when removing or restoring the window decorations.
+        let wasBorderless = !window.styleMask.contains(.titled)
+        if wasBorderless != immersive {
+            let direction: CGFloat = immersive ? 1 : -1
+            frame.origin.x += direction * WorkspaceGeometry.inset
+            frame.origin.y -= direction * (WorkspaceGeometry.titleHeight + WorkspaceGeometry.inset)
+            window.configureFrame(borderless: immersive)
+        }
         let top = frame.maxY
-        let reserved = fit.rightWidth + WorkspaceGeometry.divider
+        let reserved = fit.rightWidth + fit.dividerWidth
         if hasVideoSize {
             let length = videoLengths[orientationKey] ?? fit.defaultLength(defaultVideoLength)
             frame.size = fit.fitted(length: length)
@@ -726,7 +836,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             frame.origin.y = max(visible.minY, min(frame.minY, visible.maxY - frame.height))
         }
         if frame != window.frame {
-            let animate = animated && window.isVisible && !window.inLiveResize &&
+            let animate = animated && !modeChanged && window.isVisible && !window.inLiveResize &&
                 !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             window.setFrame(frame, display: true, animate: animate)
         }
@@ -734,7 +844,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     }
 
     private func resizeInspector(by deltaX: CGFloat) {
-        guard !state.isInspectorCollapsed, let window else { return }
+        guard !state.inspectorHidden, let window else { return }
         let proposed = min(max(inspectorWidth + deltaX, minInspectorWidth), maxInspectorWidth)
         guard proposed != inspectorWidth else { return }
         let phoneW = phonePaneWidthConstraint.constant
@@ -912,14 +1022,18 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         popover.contentViewController = NSHostingController(rootView: TaskSwitcherView(model: taskModel, isPopover: true))
         taskModel.setVisible(true)
         taskModel.searchFocusRequest = UUID()
-        let anchorRect = mtkView.isHidden ? phoneStageView.bounds : mtkView.frame
-        popover.show(relativeTo: anchorRect, of: phoneStageView, preferredEdge: .minY)
+        if state.isBorderless {
+            popover.show(relativeTo: borderlessControls.bounds, of: borderlessControls, preferredEdge: .minY)
+        } else {
+            let anchorRect = mtkView.isHidden ? phoneStageView.bounds : mtkView.frame
+            popover.show(relativeTo: anchorRect, of: phoneStageView, preferredEdge: .minY)
+        }
         quickPopover = popover
     }
 
     public func popoverDidClose(_ notification: Notification) {
         quickPopover = nil
-        taskModel.setVisible(state.activeTab == .tasks && !state.isInspectorCollapsed)
+        taskModel.setVisible(state.activeTab == .tasks && !state.inspectorHidden)
     }
 
     // MARK: - Window Lifecycle & Guards
@@ -960,6 +1074,12 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         close()
     }
 
+    private func persistWindowMode() {
+        let mode: InitialWindowMode = wantsImmersive ? .immersive : (state.isInspectorCollapsed ? .compact : .workspace)
+        defaults.set(mode.rawValue, forKey: MirrorLayoutKey.windowMode + "." + state.device.serial)
+        defaults.set(state.isInspectorCollapsed, forKey: inspectorCollapsedKey)
+    }
+
     private func persistGeometry() {
         guard let window else { return }
         defaults.set(state.toolbarAtBottom ? "bottom" : "right", forKey: MirrorLayoutKey.toolbarPosition + "." + state.device.serial)
@@ -967,7 +1087,6 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         defaults.set(Double(window.frame.origin.x), forKey: originXKey)
         defaults.set(Double(window.frame.origin.y), forKey: originYKey)
         defaults.set(Double(inspectorWidth), forKey: inspectorWidthKey)
-        defaults.set(state.isInspectorCollapsed, forKey: inspectorCollapsedKey)
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
@@ -1054,6 +1173,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     }
 
     public func windowWillClose(_ notification: Notification) {
+        persistWindowMode()
         persistGeometry()
         quickPopover?.performClose(nil)
         taskModel.teardown()

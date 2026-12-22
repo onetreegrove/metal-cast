@@ -87,8 +87,12 @@ struct ProjectionTargetEditor: View {
         session.session(for: device)
     }
 
+    private var isMuMu: Bool { session.preferences.muMuDevices[device.id] != nil }
+
     private var baseline: ProjectionValues {
-        library.resolve(ProjectionLink(profileID: draft.link.profileID))
+        var link = draft.link
+        link.custom = .init()
+        return library.resolve(link, muMu: isMuMu)
     }
 
     private var effective: ProjectionValues { baseline.merging(draft.link.custom) }
@@ -106,7 +110,9 @@ struct ProjectionTargetEditor: View {
         let library = library
         let inheritedName = library.profile(nil)?.name ?? "基础值"
         let follow = "跟随全局 · " + inheritedName
-        let name = draft.link.profileID.map { library.profile($0)?.name ?? "方案已删除，请重新选择" } ?? follow
+        let automatic = isMuMu ? library.muMuDailyID.flatMap { library.profile($0) }.map { "自动 · " + $0.name } : nil
+        let inherited = draft.link.followsGlobal == true ? follow : (automatic ?? follow)
+        let name = draft.link.profileID.map { library.profile($0)?.name ?? "方案已删除，请重新选择" } ?? inherited
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Button { picking.toggle() } label: {
@@ -117,9 +123,9 @@ struct ProjectionTargetEditor: View {
                     }
                 }.buttonStyle(MCButtonStyle(.secondary, compact: true))
                     .popover(isPresented: $picking) {
-                        ProjectionChooser(library: library, follow: follow, selected: draft.link.profileID) { id in
+                        ProjectionChooser(library: library, automatic: automatic, follow: follow, selected: draft.link) { id, global in
                             picking = false
-                            choose(id)
+                            choose(id, global: global)
                         }
                     }
                 if draft.link.custom.count > 0 { MCPillBadge("单独 \(draft.link.custom.count) 项", tone: .accent).fixedSize() }
@@ -145,7 +151,8 @@ struct ProjectionTargetEditor: View {
             }.font(.callout)
             ProjectionFieldsView(base: baseline, patch: Binding(get: { draft.link.custom }, set: { value in
                 edit { $0.link.custom = value }
-            }), source: "方案", protected: draft.protected, encoders: session.videoEncoders[device.id])
+            }), source: "方案", protected: draft.protected, encoders: session.videoEncoders[device.id],
+                usesMuMuPacing: isMuMu)
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(MCTheme.warning) }
             if !validTarget { Text("设备状态已变化，请刷新后重新打开设置。").font(.caption).foregroundStyle(MCTheme.warning) }
             Divider()
@@ -154,6 +161,7 @@ struct ProjectionTargetEditor: View {
         .background {
             if dirty, let guardEdits { ProjectionCloseGate(edits: guardEdits).frame(width: 0, height: 0) }
         }
+        .task(id: device.id) { await session.identifyForSettings(device) }
         .onChange(of: dirty) { active in
             guardEdits?.shouldLeave = active ? {
                 !dirty || ProjectionEditGuard.resolve(save: { save() }, discard: { cancel() })
@@ -198,8 +206,8 @@ struct ProjectionTargetEditor: View {
         history = []
     }
 
-    private func choose(_ id: UUID?) {
-        guard id != draft.link.profileID else { return }
+    private func choose(_ id: UUID?, global: Bool) {
+        guard id != draft.link.profileID || global != (draft.link.followsGlobal == true) else { return }
         var clear = false
         if draft.link.custom.count > 0 {
             let alert = NSAlert()
@@ -215,6 +223,7 @@ struct ProjectionTargetEditor: View {
         edit {
             if clear { $0.link = .init() }
             $0.link.profileID = id
+            $0.link.followsGlobal = global ? true : nil
         }
     }
 
@@ -298,14 +307,16 @@ struct ProjectionTargetEditor: View {
 
 private struct ProjectionChooser: View {
     let library: ProjectionLibrary
+    let automatic: String?
     let follow: String
-    let selected: UUID?
-    let choose: (UUID?) -> Void
+    let selected: ProjectionLink
+    let choose: (UUID?, Bool) -> Void
     @State private var query = ""
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             TextField("搜索名称、描述或参数", text: $query)
-            option(follow, nil, nil)
+            if let automatic { option(automatic, nil, nil) }
+            option(follow, nil, nil, global: true)
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 5) {
@@ -317,15 +328,17 @@ private struct ProjectionChooser: View {
         }.padding(12).frame(width: 335)
     }
 
-    private func option(_ name: String, _ id: UUID?, _ summary: String?) -> some View {
-        Button { choose(id) } label: {
+    private func option(_ name: String, _ id: UUID?, _ summary: String?, global: Bool = false) -> some View {
+        Button { choose(id, global) } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).lineLimit(1)
                     if let summary { Text(summary).font(.caption).foregroundStyle(MCTheme.textSecondary) }
                 }
                 Spacer()
-                if id == selected { Image(systemName: "checkmark").foregroundStyle(MCTheme.accent) }
+                if id == selected.profileID && (automatic == nil || global == (selected.followsGlobal == true)) {
+                    Image(systemName: "checkmark").foregroundStyle(MCTheme.accent)
+                }
             }.padding(5).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }

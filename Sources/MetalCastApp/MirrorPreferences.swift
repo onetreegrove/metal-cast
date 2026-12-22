@@ -193,6 +193,8 @@ struct MirrorLaunchOptions: Codable, Equatable, Sendable {
 
 struct MirrorPreferenceStore {
     let defaults: UserDefaults
+    // Device detection belongs to a live ADB transport. Only user choices go to disk.
+    var muMuDevices: [ADBDevice.ID: String] = [:]
 
     static let keepMenuBarResidentKey = "MetalCast.Pref.keepMenuBarResident"
     static let autoMuteAdditionalWindowsKey = "MetalCast.Pref.autoMuteAdditionalWindows"

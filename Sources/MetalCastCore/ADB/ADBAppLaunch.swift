@@ -27,6 +27,18 @@ struct AppLauncher {
 }
 
 extension ADBManager {
+    /// Open the catalog entry in its own Android user, including managed profiles.
+    public func openApp(_ app: AndroidApp, on device: ADBDevice) async throws {
+        guard app.canLaunch else { throw ADBError.commandFailed("此应用没有启动入口") }
+        if app.packageName == MuMu.cloner && app.space == .personal(0) {
+            // Some MuMu versions hide the cloner from launcher queries.
+            try await changePackage(.openMuMuCloner, on: device, user: 0)
+            return
+        }
+        try await validateSpace(app.space, device: device)
+        try await switchOrLaunchApp(package: app.packageName, user: app.space.user, on: device)
+    }
+
     func launchers(user: Int, on device: ADBDevice, package: String? = nil) async throws -> [String: AppLauncher] {
         var result = [String: AppLauncher]()
         for category in AppLauncher.categories {

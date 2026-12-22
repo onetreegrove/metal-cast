@@ -12,8 +12,9 @@ enum MirrorLayoutKey {
     static let taskDrawerOpen = "MetalCast.MirrorWindow.TaskDrawerOpen"
     static let taskDrawerWidth = "MetalCast.MirrorWindow.TaskDrawerWidth"
     static let pinnedApps = "MetalCast.MirrorWindow.PinnedApps"
+    static let windowMode = "MetalCast.Workspace.windowMode"
     static let videoLengths = "MetalCast.Workspace.videoLengths"
-    static let all = [videoLengths, originX, originY, videoHeight, toolbarPosition, toolbarHidden, width, collapsed, taskDrawerOpen, taskDrawerWidth, pinnedApps,
+    static let all = [videoLengths, windowMode, originX, originY, videoHeight, toolbarPosition, toolbarHidden, width, collapsed, taskDrawerOpen, taskDrawerWidth, pinnedApps,
                       "MetalCast.Workspace.inspectorWidth", "MetalCast.Workspace.inspectorCollapsed",
                       "MetalCast.Workspace.originX", "MetalCast.Workspace.originY", "MetalCast.Workspace.phoneWidth"]
 

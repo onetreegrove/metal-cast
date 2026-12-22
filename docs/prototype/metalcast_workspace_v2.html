@@ -722,7 +722,7 @@
 <!-- ===== Prototype Guide Pill ===== -->
 <div class="wallpaper-hint">
   <span class="bold" style="color:var(--text-primary);">原型 v2</span>
-  <span>拖拽顶栏移动 · 拖中间线调宽 · <span class="mono">Ctrl/⌘+]</span> 折叠侧栏 · <span class="mono">Ctrl/⌘+K</span> 快启</span>
+  <span>拖拽顶栏移动 · 拖中间线调宽 · <span class="mono">Ctrl/⌘+]</span> 切换工作台模式与精简模式 · <span class="mono">Ctrl/⌘+K</span> 快启</span>
   <span class="hint-sep"></span>
   <button class="hint-btn primary" onclick="demoDualWorkspace()">双机并排演示</button>
   <button class="hint-btn" onclick="openLauncherForce()">显示控制台</button>
@@ -997,7 +997,7 @@ function demoDualWorkspace() {
   state.clipboardOwnerId = 'pixel';
   state.zCounter += 2; p.z = state.zCounter; x.z = state.zCounter - 1;
   renderAll();
-  toast('已切换双机演示：左主力展开工作台 · 右副机折叠纯净投屏');
+  toast('双机演示 · 左侧为工作台模式，右侧为精简模式');
 }
 
 function openWorkspace(devId, autoStream = true) {
@@ -1031,7 +1031,7 @@ function openWorkspace(devId, autoStream = true) {
   state.focusedId = d.id;
   if (d.streaming && !d.settings.readOnly && d.settings.clipboardSync) state.clipboardOwnerId = d.id;
   renderAll();
-  if (!wasOpen) toast(`已打开 ${d.name} 工作台 · 控制台已收起至菜单栏右上角`);
+  if (!wasOpen) toast(`已打开 ${d.name} 设备窗口 · 控制台已收起至菜单栏右上角`);
 }
 
 function requestCloseWorkspace(devId) {
@@ -1231,7 +1231,7 @@ function renderLauncherInner(isPopover = false) {
     <div class="launcher-body">
       ${!isPopover ? `
         <div class="launcher-tip">
-          <strong>新控制台理念：</strong>仅管理设备列表、无线添加与全局配置。点击任意设备打开一体化工作台后，本窗口自动收起至右上角菜单栏。
+          <strong>新控制台理念：</strong>仅管理设备列表、无线添加与全局配置。点击任意设备打开设备窗口后，本窗口自动收起至右上角菜单栏。
         </div>
       ` : ''}
 
@@ -2001,7 +2001,7 @@ function renderWorkspace(devId) {
       <div class="traffic-lights">
         <button class="tl tl-close" title="关闭设备窗口" onclick="event.stopPropagation();requestCloseWorkspace('${devId}')"></button>
         <button class="tl tl-min" title="收起" onclick="event.stopPropagation();toast('演示原型不支持最小化到 Dock')"></button>
-        <button class="tl tl-max" title="切换折叠/展开" onclick="event.stopPropagation();toggleCollapse('${devId}')"></button>
+        <button class="tl tl-max" title="切换到${d.collapsed ? '工作台模式' : '精简模式'}" onclick="event.stopPropagation();toggleCollapse('${devId}')"></button>
       </div>
       <span class="titlebar-title">${esc(d.name)}</span>
       ${d.collapsed ? '' : `<span class="titlebar-meta mono">${esc(d.conn)}${d.streaming ? ` · ${d.fpsLive}fps · ${d.mbpsLive} Mbps` : ''}</span>`}
@@ -2011,8 +2011,8 @@ function renderWorkspace(devId) {
       <span class="titlebar-spacer"></span>
       <div class="titlebar-actions">
         <button class="btn sm ghost" title="快速启动 (Ctrl/⌘+K)" onclick="event.stopPropagation();const d=getDev('${devId}');d.quickKOpen=!d.quickKOpen;renderWorkspace('${devId}');">⌘K</button>
-        <button class="btn sm ${d.collapsed ? 'active' : ''}" title="折叠/展开设备管理区 (Ctrl/⌘+])" onclick="event.stopPropagation();toggleCollapse('${devId}')">
-          ${d.collapsed ? '展开管理 ◨' : '◧'}
+        <button class="btn sm ${d.collapsed ? 'active' : ''}" title="切换到${d.collapsed ? '工作台模式' : '精简模式'} (Ctrl/⌘+])" onclick="event.stopPropagation();toggleCollapse('${devId}')">
+          ${d.collapsed ? '工作台模式 ◨' : '◧'}
         </button>
       </div>
     </div>

@@ -15,6 +15,10 @@ struct PreferencesViewTests {
         for term in ["截图", "⌘⇧S", "cmd+shift+s", " Command Shift S "] {
             #expect(titles(term) == ["截图"])
         }
+        for mode in ["工作台模式", "精简模式"] {
+            #expect(titles(mode) == ["切换工作台模式与精简模式"])
+        }
+        #expect(titles("沉浸模式") == ["进入或退出沉浸模式"])
         #expect(titles("esc") == ["返回"])
         #expect(titles("⌘/") == ["快捷键速查"])
         #expect(titles("控制中心") == ["偏好设置", "快捷键速查"])

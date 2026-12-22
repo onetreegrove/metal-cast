@@ -4,6 +4,7 @@ import MetalCastCore
 /// Immutable input for a settings change. Includes offline references and never writes sampled targets.
 struct ProjectionSnapshot: Equatable {
     var library: ProjectionLibrary
+    var muMuSerials: Set<String> = []
     var links: [String: ProjectionLink] = [:]
     var protection: [String: Bool] = [:]
     var labels: [String: String] = [:]
@@ -11,11 +12,11 @@ struct ProjectionSnapshot: Equatable {
     func protected(_ serial: String) -> Bool { protection[serial] ?? library.legacyProtection }
 
     func effective(_ serial: String, draft: ProjectionLink? = nil) -> ProjectionValues {
-        library.resolve(draft ?? links[serial] ?? .init())
+        library.resolve(draft ?? links[serial] ?? .init(), muMu: muMuSerials.contains(serial))
     }
 
     func profileID(_ serial: String) -> UUID? {
-        links[serial]?.profileID ?? library.defaultProfileID
+        library.selectedProfile(links[serial] ?? .init(), muMu: muMuSerials.contains(serial))?.id
     }
 
     func references(_ profile: ProjectionProfile, direct: Bool) -> [String] {
@@ -38,6 +39,7 @@ struct ProjectionSnapshot: Equatable {
             }
         }
         if library.defaultProfileID == profile.id { library.defaultProfileID = replacement }
+        if library.muMuDailyID == profile.id { library.muMuDailyID = nil }
         library.profiles.removeAll { $0.id == profile.id }
         return true
     }
@@ -50,25 +52,19 @@ extension MirrorPreferenceStore {
     static let protectionPrefix = "MetalCast.ProjectionProtection.v2."
 
     func library() -> ProjectionLibrary {
-        if let data = defaults.data(forKey: Self.libraryKey) {
-            guard let decoded = try? JSONDecoder().decode(ProjectionLibrary.self, from: data) else {
-                // An unreadable library must not silently enable input or be
-                // replaced by an empty one the next time an editor saves.
-                return ProjectionLibrary(legacyProtection: true, unreadable: true)
-            }
-            return decoded
+        let current = defaults.data(forKey: Self.libraryKey)
+        guard let data = current ?? defaults.data(forKey: Self.legacyLibraryKey) else { return migrateProfiles() }
+        // Never overwrite a damaged library or silently enable input.
+        guard var decoded = try? JSONDecoder().decode(ProjectionLibrary.self, from: data) else {
+            return ProjectionLibrary(legacyProtection: true, unreadable: true)
         }
-        if let legacyData = defaults.data(forKey: Self.legacyLibraryKey) {
-            guard let decoded = try? JSONDecoder().decode(ProjectionLibrary.self, from: legacyData) else {
-                return ProjectionLibrary(legacyProtection: true, unreadable: true)
-            }
-            // Copy full-device profiles into v3 so dev's v2 app profiles stay intact.
+        // Persist new IDs once in v3, leaving the original v2 app profiles intact.
+        if decoded.upgradePresets() || current == nil {
             if let encoded = try? JSONEncoder().encode(decoded) {
                 defaults.set(encoded, forKey: Self.libraryKey)
             }
-            return decoded
         }
-        return migrateProfiles()
+        return decoded
     }
 
     private func migrateProfiles() -> ProjectionLibrary {
@@ -149,9 +145,10 @@ extension MirrorPreferenceStore {
     func hasCustomOptions(for device: ADBDevice) -> Bool { !deviceLink(device.serial).isEmpty }
     func resetOptions(for device: ADBDevice) { saveLink(.init(), serial: device.serial) }
 
-    func load(for device: ADBDevice?) -> MirrorLaunchOptions {
+    func load(for device: ADBDevice?, ignoringOverrides: Bool = false) -> MirrorLaunchOptions {
         let library = library()
-        let values = library.resolve(device.map { deviceLink($0.serial) } ?? .init())
+        let link = ignoringOverrides ? ProjectionLink() : device.map { deviceLink($0.serial) } ?? .init()
+        let values = library.resolve(link, muMu: device.map { muMuDevices[$0.id] != nil } ?? false)
         return values.fullOptions(protected: device.map { protected($0.serial) } ?? false)
     }
 
@@ -174,7 +171,7 @@ extension MirrorPreferenceStore {
     }
 
     func snapshot() -> ProjectionSnapshot {
-        var state = ProjectionSnapshot(library: library())
+        var state = ProjectionSnapshot(library: library(), muMuSerials: Set(muMuDevices.values))
         let all = defaults.dictionaryRepresentation()
         let prefix = deviceKey("")
         for key in all.keys {

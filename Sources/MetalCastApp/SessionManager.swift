@@ -65,7 +65,7 @@ public final class SessionManager: ObservableObject {
     @Published public var groupControlLeaderID: UUID?
     @Published private(set) var clipboardOwnerID: UUID?
     private var loadingOptions = false
-    let preferences: MirrorPreferenceStore
+    private(set) var preferences: MirrorPreferenceStore
     let appService: ADBManager
     private let taskPanels = NSHashTable<TaskSwitcherModel>.weakObjects()
 
@@ -189,7 +189,7 @@ public final class SessionManager: ObservableObject {
     func updateFullOptions(_ override: MirrorLaunchOptions?, for device: ADBDevice,
                            confirm: ([MirrorSession]) -> Bool) -> Bool {
         guard selectedDevice?.id == device.id else { return false }
-        let target = override ?? globalDefaultFullOptions
+        let target = override ?? preferences.load(for: device, ignoringOverrides: true)
         let previous = options
         let expectedGeneration = generation
         func affected() -> [MirrorSession] {
@@ -198,7 +198,7 @@ public final class SessionManager: ObservableObject {
         let pending = affected()
         guard pending.isEmpty || confirm(pending),
               selectedDevice?.id == device.id, generation == expectedGeneration, options == previous,
-              target == (override ?? globalDefaultFullOptions),
+              target == (override ?? preferences.load(for: device, ignoringOverrides: true)),
               Set(pending.map(\.id)) == Set(affected().map(\.id)) else { return false }
         if let override {
             options = override
@@ -221,6 +221,31 @@ public final class SessionManager: ObservableObject {
         for mirror in orderedSessions where mirror.isCurrent {
             mirror.applyLiveOptions(preferences.load(for: mirror.device))
         }
+    }
+
+    func recognizeMuMu(_ device: ADBDevice) {
+        guard isOnline(device), preferences.muMuDevices[device.id] == nil else { return }
+        preferences.muMuDevices[device.id] = device.serial
+        if selectedDevice?.id == device.id {
+            loadingOptions = true
+            options = preferences.load(for: device)
+            loadingOptions = false
+        } else {
+            objectWillChange.send()
+        }
+        syncTaskPanels()
+    }
+
+    func identifyForSettings(_ device: ADBDevice) async {
+        guard session(for: device) == nil, canManageApps(on: device),
+              preferences.muMuDevices[device.id] == nil else { return }
+        let expected = generation
+        let scoped = appService.scoped { [weak self] target in
+            self?.generation == expected && self?.canManageApps(on: target) == true
+        }
+        guard (try? await scoped.hasMuMuCloner(device, timeout: 3)) == true,
+              !Task.isCancelled, generation == expected, session(for: device) == nil else { return }
+        recognizeMuMu(device)
     }
 
     /// Share one probe between settings and concurrent launches on the same transport.
@@ -419,6 +444,7 @@ public final class SessionManager: ObservableObject {
         }
         let updated = list.showingPausedCopies(from: appLists[device.id])
         appLists[device.id] = updated
+        if updated.profile == .muMu, session(for: device) == nil { recognizeMuMu(device) }
         objectWillChange.send()
         return updated
     }
@@ -683,7 +709,10 @@ public final class SessionManager: ObservableObject {
         }
         if self.generation != generation { appLists.removeAll() }
         let online = Set(list.filter { $0.state == .device }.map(\.id))
-        discardEncoderProbes(except: self.generation == generation ? online : [])
+        let retained = self.generation == generation ? online : []
+        discardEncoderProbes(except: retained)
+        let previousMuMu = preferences.muMuDevices
+        preferences.muMuDevices = previousMuMu.filter { retained.contains($0.key) }
         appLists = appLists.filter { online.contains($0.key) }
         self.generation = generation
         self.devices = list
@@ -704,6 +733,11 @@ public final class SessionManager: ObservableObject {
         if let current = selectedDevice {
             selectedDevice = list.first(where: { $0.id == current.id })
                 ?? list.first(where: { $0.serial == current.serial && $0.state == .device })
+            if selectedDevice?.id == current.id, previousMuMu[current.id] != preferences.muMuDevices[current.id] {
+                loadingOptions = true
+                options = preferences.load(for: current)
+                loadingOptions = false
+            }
         } else {
             selectedDevice = list.first(where: { $0.state == .device })
         }

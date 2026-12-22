@@ -9,6 +9,7 @@ struct ProjectionFieldsView: View {
     var source: String?
     var protected = false
     var encoders: VideoEncoders?
+    var usesMuMuPacing = false
     @State private var group = 0
     @ObservedObject private var keys = KeyMapManager.shared
 
@@ -126,7 +127,12 @@ struct ProjectionFieldsView: View {
             Divider()
             choices("视频编码", \.codec, ["auto", "h264", "h265"], name: VideoEncoders.name)
         }
-        note("长边或帧率填 0 表示不限。编码参数在下次投屏时生效，设备临时回退不会改写方案。")
+        if usesMuMuPacing {
+            let limits = ProjectionValues.full(values.fullOptions().muMuBudget)
+            note("按当前设置，下次 MuMu 投屏上限为 \(limits.fpsTitle) · \(limits.rateTitle)。负载过高时会自动降低，不会改写方案。")
+        } else {
+            note("长边或帧率填 0 表示不限。编码参数在下次投屏时生效，设备临时回退不会改写方案。")
+        }
         if let encoders, let hint = encoders.notice(for: values.codec ?? "auto") { note(hint, warning: true) }
     }
 
@@ -134,6 +140,8 @@ struct ProjectionFieldsView: View {
         card { choices("采集方向", \.orientation, MirrorCaptureOrientation.allCases, name: { $0.title }) }
         card {
             toggle("默认置顶", \.top)
+            Divider()
+            choices("初始窗口模式", \.windowMode, InitialWindowMode.allCases, name: { $0.rawValue })
             Divider()
             row("初始窗口大小", \.window) {
                 let selection = value(\.window, .remembered)
@@ -156,7 +164,7 @@ struct ProjectionFieldsView: View {
             Divider()
             choices("工具栏显示", \.toolbar, InitialToolbar.allCases, name: { $0.rawValue })
         }
-        note("下次开窗生效。窄窗口自动进入纯净模式。工具栏设置用于纯净模式，⌘T 可临时切换显示。")
+        note("下次开窗生效。「记忆上次」按设备保留上次使用的模式。沉浸模式会在投屏画面就绪后自动进入，按 ⌘⇧F 可退出。")
     }
 
     private var windowLabel: String {

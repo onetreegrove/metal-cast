@@ -31,6 +31,7 @@ final class AppManagerModel: ObservableObject {
     private var profileTask: Task<Void, Never>?
     @Published private(set) var pendingCopy: AndroidApp?
     @Published private(set) var catalog: AndroidAppCatalog?
+    @Published private(set) var openingAppID: AndroidApp.ID?
     @Published private(set) var loading = false
     @Published private(set) var mutatingPackage = false
     @Published private(set) var message = ""
@@ -51,7 +52,12 @@ final class AppManagerModel: ObservableObject {
 
     var isConnected: Bool { !invalidated && session.generation == generation && session.canManageApps(on: device) }
     var busy: Bool { loading || mutatingPackage }
-    var canChange: Bool { isConnected && !busy && !session.packageOperations.contains(device.id) && catalog != nil }
+    var canChange: Bool {
+        isConnected && !busy && openingAppID == nil && !session.packageOperations.contains(device.id) && catalog != nil
+    }
+    var isReadOnly: Bool {
+        session.session(for: device)?.options.readOnlyMode == true || session.preferences.load(for: device).readOnlyMode
+    }
 
     func cancelLoading() {
         loadTask?.cancel()
@@ -102,6 +108,32 @@ final class AppManagerModel: ObservableObject {
                 }
                 hasError = true
                 message = success + " " + error.localizedDescription
+            }
+        }
+    }
+
+    func open(_ app: AndroidApp) async {
+        guard canChange, !isReadOnly, let catalog, catalog.user == app.space.parent,
+              let entry = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
+              entry.canLaunch, !catalog.isUnavailable(entry) else { return }
+        openingAppID = entry.id
+        hasError = false
+        message = ""
+        defer { openingAppID = nil }
+        let service = session.appService.scoped { [weak self] device in
+            guard let self else { return false }
+            return self.isConnected && self.device.id == device.id && !self.isReadOnly &&
+                self.catalog?.user == entry.space.parent && !self.session.packageOperations.contains(device.id)
+        }
+        do {
+            try await service.openApp(entry, on: device)
+        } catch {
+            guard isConnected, !Task.isCancelled, !isReadOnly else { return }
+            if case ADBError.appUserChanged = error {
+                session.appUserChanged(on: device)
+            } else {
+                hasError = true
+                message = "无法打开「\(app.title)」：\(error.localizedDescription)"
             }
         }
     }

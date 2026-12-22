@@ -252,11 +252,11 @@ public struct DeviceLauncherView: View {
         )
         .onHover { hoveredID = $0 ? device.id : nil }
         .contextMenu {
-            Button(isOpen ? "显示工作台" : "打开工作台并投屏") {
+            Button(isOpen ? "显示设备窗口" : "打开设备窗口并投屏") {
                 onDismissPopover?()
                 coordinator.openOrFocus(device: device, autoStart: true)
             }
-            Button("打开管理区（不自动投屏）") {
+            Button("打开设备窗口（不自动投屏）") {
                 onDismissPopover?()
                 coordinator.openOrFocus(device: device, autoStart: false)
             }

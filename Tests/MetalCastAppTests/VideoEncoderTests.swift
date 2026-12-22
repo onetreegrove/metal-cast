@@ -55,6 +55,8 @@ struct VideoEncoderTests {
         shift 2
         echo "$*" >> commands
         case "$*" in
+          *get-serialno*) echo encoder-test ;;
+          *"pm path"*) if [ -e mumu ]; then echo package:/system/priv-app/nemu-cloner/nemu-cloner.apk; fi ;;
           *list_encoders=true)
             if [ -e slow ]; then sleep 0.2; fi
             if [ -e unknown ]; then echo "malformed output"; exit 0; fi
@@ -145,6 +147,35 @@ struct VideoEncoderTests {
             #expect(mirror.options.selectedResolution == 0 && mirror.options.selectedFps == 120)
             #expect(mirror.options.selectedBitrate == 32_000_000 && manager.options == original)
             #expect(mirror.codecNotice != nil)
+        }
+    }
+
+    @Test("MuMu detection resolves the first launch before codec fallback and preserves explicit choices")
+    func muMuPreflight() async throws {
+        try await withManager { manager, dir in
+            try Data().write(to: dir.appendingPathComponent("mumu"))
+            manager.globalDefaultFullOptions.applyPreset(.smooth)
+            manager.options.invertScroll = true
+            manager.startOrFocus(device: phone)
+            let first = try #require(manager.session(for: phone))
+            #expect(first.options.selectedCodec == "h265")
+            #expect(await first.prepareVideoCodec())
+            #expect(first.usesMuMuPacing && first.codecNotice == nil)
+            #expect(first.options.selectedCodec == "h264" && first.options.invertScroll)
+            #expect(manager.options.selectedFps == 30 && manager.globalDefaultFullOptions.selectedFps == 120)
+            first.stop()
+            await first.cleanupTask?.value
+
+            let multiple = try #require(manager.preferences.library().profiles.first { $0.name == "MuMu 多开" })
+            manager.preferences.saveLink(.init(profileID: multiple.id), serial: phone.serial)
+            manager.applyDeviceList([phone], generation: 2)
+            await manager.identifyForSettings(phone)
+            #expect(manager.options.selectedFps == 15)
+            manager.startOrFocus(device: phone)
+            let second = try #require(manager.session(for: phone))
+            #expect(await second.prepareVideoCodec())
+            #expect(second.options.selectedFps == 15 && !second.options.isAudioEnabled)
+            #expect(manager.preferences.deviceLink(phone.serial).profileID == multiple.id)
         }
     }
 

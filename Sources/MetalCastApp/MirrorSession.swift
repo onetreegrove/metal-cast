@@ -339,24 +339,36 @@ final class MirrorSession: ObservableObject, Identifiable {
         workspace.state.showingAutoClickEditor = true
     }
 
-    /// Resolve the codec before constructing the parser, decoder or scrcpy arguments.
-    /// Saved preferences and video dimensions remain untouched.
+    /// Probe in parallel, but choose the device's profile before negotiating its codec.
     func prepareVideoCodec() async -> Bool {
         guard isCurrent, let owner else { return false }
+        async let muMu = detectMuMu()
+        statusMessage = "正在检测设备视频编码器…"
+        let encoders = retryReason == nil ? await owner.detectVideoEncoders(for: device) : nil
+        let useMuMu = await muMu
+        guard isCurrent, !Task.isCancelled else { return false }
+        if useMuMu {
+            owner.recognizeMuMu(device)
+            if retryReason == nil {
+                options = owner.preferences.load(for: device)
+                liveOptions = options
+                playbackVolume = options.audioVolume
+                workspace?.mtkView.isReadOnly = options.readOnlyMode
+                workspace?.taskModel.syncPermissions()
+            }
+            displayFollower = MuMuDisplayFollower(session: self, adb: adb)
+            desktopCopyID = UUID()
+            options = options.muMuBudget
+        }
         if let retryReason {
             codecNotice = retryReason.fallbackNotice
-        } else {
-            statusMessage = "正在检测设备视频编码器…"
-            let encoders = await owner.detectVideoEncoders(for: device)
-            guard isCurrent, !Task.isCancelled else { return false }
-            if let encoders {
-                guard let resolved = encoders.resolved(options.selectedCodec) else {
-                    stop(failure: VideoEncoders.noCompatibleCodec)
-                    return false
-                }
-                codecNotice = encoders.notice(for: options.selectedCodec)
-                options.selectedCodec = resolved
+        } else if let encoders {
+            guard let resolved = encoders.resolved(options.selectedCodec) else {
+                stop(failure: VideoEncoders.noCompatibleCodec)
+                return false
             }
+            codecNotice = encoders.notice(for: options.selectedCodec)
+            options.selectedCodec = resolved
         }
         if options.selectedCodec == "auto" { options.selectedCodec = "h264" }
         liveOptions.selectedCodec = options.selectedCodec
@@ -399,24 +411,17 @@ final class MirrorSession: ObservableObject, Identifiable {
     func launch(presentWindow: Bool = true, powerOn: Bool = true, pushTimeout: TimeInterval = 15) async {
         self.presentWindow = presentWindow
         guard isCurrent, let clipboard = owner?.clipboard else { return }
-        let launchControl = !options.readOnlyMode
-        let launchClipboard = options.clipboardAllowed
-        audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
         startupTimeout = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(40))
             guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
             self.stop(failure: "准备投屏超时，请检查设备连接后重试")
         }
         // Resolve the protocol before uploading. Never send feedback to stock scrcpy.
-        async let muMu = detectMuMu()
         guard await prepareVideoCodec() else { return }
-        let useMuMu = await muMu
-        guard isCurrent, !Task.isCancelled else { return }
-        if useMuMu {
-            displayFollower = MuMuDisplayFollower(session: self, adb: adb)
-            desktopCopyID = UUID()
-            options = options.muMuBudget
-        }
+        let useMuMu = usesMuMuPacing
+        let launchControl = !options.readOnlyMode
+        let launchClipboard = options.clipboardAllowed
+        audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
 
         do {
             // 1. 推送 scrcpy-server.jar

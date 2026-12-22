@@ -4,15 +4,35 @@ import MetalCastCore
 enum InitialSize: Equatable, Codable, Hashable, Sendable {
     case remembered, adaptive, width(Int)
 }
+enum InitialWindowMode: String, CaseIterable, Codable, Sendable {
+    case remembered = "记忆上次"
+    case workspace = "工作台模式"
+    case compact = "精简模式"
+    case immersive = "沉浸模式"
+}
+
 enum InitialPosition: String, CaseIterable, Codable, Sendable { case remembered = "记忆上次", center = "居中" }
 enum InitialDock: String, CaseIterable, Codable, Sendable { case remembered = "记忆上次", right = "右侧", bottom = "底部" }
 enum InitialToolbar: String, CaseIterable, Codable, Sendable { case remembered = "记忆上次", shown = "展开", hidden = "收起" }
 
 struct WindowDefaults: Equatable, Codable, Sendable {
+    var mode: InitialWindowMode = .remembered
     var size: InitialSize = .remembered
     var position: InitialPosition = .remembered
     var dock: InitialDock = .remembered
     var toolbar: InitialToolbar = .remembered
+}
+
+// Older launch snapshots have a layout but no mode.
+extension WindowDefaults {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(InitialWindowMode.self, forKey: .mode) ?? .remembered
+        size = try c.decode(InitialSize.self, forKey: .size)
+        position = try c.decode(InitialPosition.self, forKey: .position)
+        dock = try c.decode(InitialDock.self, forKey: .dock)
+        toolbar = try c.decode(InitialToolbar.self, forKey: .toolbar)
+    }
 }
 
 /// Profiles have every field of full-device mirroring. A local patch uses the
@@ -23,6 +43,7 @@ struct ProjectionValues: Codable, Equatable, Sendable {
     var bitrate: UInt32?
     var codec: String?
     var top: Bool?
+    var windowMode: InitialWindowMode?
     var window: InitialSize?
     var position: InitialPosition?
     var dock: InitialDock?
@@ -66,6 +87,7 @@ struct ProjectionValues: Codable, Equatable, Sendable {
                 case let option as MirrorRightClickAction: return option.title
                 case let option as MirrorCaptureOrientation: return option.title
                 case let option as MirrorAudioSource: return option.title
+                case let option as InitialWindowMode: return option.rawValue
                 case let option as InitialToolbar: return option.rawValue
                 case let option as InitialDock: return option.rawValue
                 case let option as InitialPosition: return option.rawValue
@@ -89,7 +111,7 @@ struct ProjectionValues: Codable, Equatable, Sendable {
 
     static let fields: [Field] = [
         .init("编码长边", \.edge), .init("帧率", \.fps), .init("码率", \.bitrate), .init("编码", \.codec),
-        .init("置顶", \.top), .init("窗口大小", \.window), .init("位置", \.position),
+        .init("置顶", \.top), .init("初始窗口模式", \.windowMode), .init("窗口大小", \.window), .init("位置", \.position),
         .init("工具栏位置", \.dock), .init("工具栏显示", \.toolbar),
         .init("右键", \.right), .init("滚轮", \.invert),
         .init("采集方向", \.orientation), .init("只读", \.readOnly), .init("双向剪贴板", \.sync),
@@ -117,7 +139,8 @@ struct ProjectionValues: Codable, Equatable, Sendable {
     static func full(_ options: MirrorLaunchOptions) -> Self {
         let layout = options.layout ?? .init()
         return Self(edge: options.selectedResolution, fps: options.selectedFps, bitrate: options.selectedBitrate,
-                    codec: options.selectedCodec, top: options.alwaysOnTop, window: layout.size, position: layout.position,
+                    codec: options.selectedCodec, top: options.alwaysOnTop, windowMode: layout.mode,
+                    window: layout.size, position: layout.position,
                     dock: layout.dock, toolbar: layout.toolbar, right: options.rightClickAction, invert: options.invertScroll,
                     orientation: options.captureOrientation, readOnly: options.readOnlyMode, sync: options.clipboardSyncEnabled,
                     keyMap: options.keyMapEnabled, preset: options.presetID, audio: options.isAudioEnabled,
@@ -127,8 +150,8 @@ struct ProjectionValues: Codable, Equatable, Sendable {
     }
 
     var layout: WindowDefaults? {
-        let result = WindowDefaults(size: window ?? .remembered, position: position ?? .remembered,
-                                    dock: dock ?? .remembered, toolbar: toolbar ?? .remembered)
+        let result = WindowDefaults(mode: windowMode ?? .remembered, size: window ?? .remembered,
+                                    position: position ?? .remembered, dock: dock ?? .remembered, toolbar: toolbar ?? .remembered)
         return result == WindowDefaults() ? nil : result
     }
 
@@ -160,9 +183,11 @@ struct ProjectionValues: Codable, Equatable, Sendable {
 
 struct ProjectionLink: Codable, Equatable, Sendable {
     var profileID: UUID?
+    // Unset means automatic. Explicitly following the global star is a user choice.
+    var followsGlobal: Bool?
     var custom = ProjectionValues()
     var legacy = false
-    var isEmpty: Bool { profileID == nil && custom == ProjectionValues() }
+    var isEmpty: Bool { profileID == nil && followsGlobal != true && custom == ProjectionValues() }
 }
 
 struct ProjectionProfile: Identifiable, Codable, Equatable {
@@ -182,12 +207,15 @@ struct ProjectionProfile: Identifiable, Codable, Equatable {
 struct ProjectionLibrary: Codable, Equatable {
     var profiles: [ProjectionProfile] = []
     var defaultProfileID: UUID?
+    var muMuDailyID: UUID?
+    private static let currentPresetVersion = 2
+    private var presetVersion = Self.currentPresetVersion
     // Pre-v2 global read-only applied to unknown devices.
     var legacyProtection = false
     var unreadable: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case profiles, defaults, legacyProtection, unreadable
+        case profiles, defaults, legacyProtection, unreadable, presetVersion, muMuDailyID
     }
 
     init(profiles: [ProjectionProfile] = [], defaultProfileID: UUID? = nil,
@@ -233,11 +261,15 @@ struct ProjectionLibrary: Codable, Equatable {
         }
         legacyProtection = try c.decodeIfPresent(Bool.self, forKey: .legacyProtection) ?? false
         unreadable = try c.decodeIfPresent(Bool.self, forKey: .unreadable)
+        presetVersion = try c.decodeIfPresent(Int.self, forKey: .presetVersion) ?? 0
+        muMuDailyID = try c.decodeIfPresent(UUID.self, forKey: .muMuDailyID)
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(profiles, forKey: .profiles)
+        try c.encode(presetVersion, forKey: .presetVersion)
+        try c.encodeIfPresent(muMuDailyID, forKey: .muMuDailyID)
         let map = defaultProfileID.map { ["full": $0] } ?? [:]
         try c.encode(map, forKey: .defaults)
         try c.encode(legacyProtection, forKey: .legacyProtection)
@@ -248,8 +280,14 @@ struct ProjectionLibrary: Codable, Equatable {
         profiles.first { $0.id == (id ?? defaultProfileID) }
     }
 
-    func resolve(_ link: ProjectionLink) -> ProjectionValues {
-        let selected = profile(link.profileID) ?? profile(nil)
+    func selectedProfile(_ link: ProjectionLink, muMu: Bool) -> ProjectionProfile? {
+        if let id = link.profileID { return profile(id) ?? profile(nil) }
+        if muMu, link.followsGlobal != true, let id = muMuDailyID, let daily = profile(id) { return daily }
+        return profile(nil)
+    }
+
+    func resolve(_ link: ProjectionLink, muMu: Bool = false) -> ProjectionValues {
+        let selected = selectedProfile(link, muMu: muMu)
         return ProjectionValues.base.merging(selected?.values ?? .init()).merging(link.custom)
     }
 
@@ -279,6 +317,34 @@ struct ProjectionLibrary: Codable, Equatable {
         return true
     }
 
+    private static let muMuDailyName = "MuMu 日常"
+    private static func muMuPresets() -> [ProjectionProfile] {
+        let daily = ProjectionValues.full(MirrorLaunchOptions().muMuBudget)
+        let multiple = daily.merging(.init(edge: 1280, fps: 15, bitrate: 2_000_000, audio: false))
+        return [
+            .init(name: muMuDailyName, detail: "原分辨率 · 开启音频", values: daily),
+            .init(name: "MuMu 多开", detail: "多窗口 · 关闭音频", values: multiple)
+        ]
+    }
+
+    // Only offer new presets once. Keep empty libraries, custom names and device links intact.
+    mutating func upgradePresets() -> Bool {
+        guard presetVersion < Self.currentPresetVersion, unreadable != true else { return false }
+        if presetVersion == 0, !profiles.isEmpty {
+            for preset in Self.muMuPresets() where !profiles.contains(where: {
+                $0.name.caseInsensitiveCompare(preset.name) == .orderedSame
+            }) {
+                profiles.append(preset)
+                if preset.name == Self.muMuDailyName { muMuDailyID = preset.id }
+            }
+        } else if presetVersion == 1, let daily = Self.muMuPresets().first {
+            // v1 had no preset identity. Avoid adopting unrelated same-name custom profiles.
+            muMuDailyID = profiles.first { $0.name == daily.name && $0.detail == daily.detail }?.id
+        }
+        presetVersion = Self.currentPresetVersion
+        return true
+    }
+
     static func initial() -> [ProjectionProfile] {
         let base = ProjectionValues.base
         func plan(_ name: String, _ detail: String, _ patch: ProjectionValues) -> ProjectionProfile {
@@ -288,18 +354,22 @@ struct ProjectionLibrary: Codable, Equatable {
             plan("日常使用", "日常浏览与操作", .init(edge: 0, fps: 60, bitrate: 16_000_000)),
             plan("高清游戏", "高帧率 · 启动息屏", .init(fps: 120, bitrate: 32_000_000, codec: "h265", screenOff: true)),
             plan("低带宽", "无线网络 · 关闭音频", .init(edge: 1280, fps: 30, bitrate: 6_000_000, audio: false))
-        ]
+        ] + muMuPresets()
     }
 
     mutating func restore() {
         for var item in Self.initial() {
-            if profiles.contains(where: { saved in
+            let daily = item.name == Self.muMuDailyName && muMuDailyID == nil
+            if let existing = profiles.first(where: { saved in
                 let suffix = saved.name.dropFirst(item.name.count + 1)
                 let restored = saved.name.hasPrefix(item.name + " ") && Int(suffix) != nil
-                return saved.values == item.values && saved.detail == item.detail && (saved.name == item.name || restored)
-            }) { continue }
+                return ProjectionValues.base.merging(saved.values) == item.values && saved.detail == item.detail && (saved.name == item.name || restored)
+            }) {
+                if daily { muMuDailyID = existing.id }
+                continue
+            }
             item.name = uniqueName(item.name)
-            put(item)
+            if put(item), daily { muMuDailyID = item.id }
         }
     }
 }

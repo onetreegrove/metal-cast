@@ -24,6 +24,18 @@ struct AppManagerTests {
             if [ -e "\(dir.path)/changed-user" ]; then echo 11; else echo 0; fi ;;
           "-t 42 shell pm list packages "*"--user 11") echo 'package:com.other.client versionCode:4' ;;
           "-t 42 shell cmd package query-activities --components --user 11 "*) echo 'com.other.client/.Other' ;;
+          "-t 42 shell cmd user list -v")
+            echo '2 users:'
+            echo '0: id=0, name=Owner, type=full.SYSTEM, flags=FULL (running)'
+            echo '1: id=10, name=Copy, type=profile.CLONE, flags=PROFILE (parentId=0) (running)' ;;
+          "-t 42 shell dpm list-owners") echo 'no owners' ;;
+          "-t 42 shell pm list features") echo 'feature:android.software.managed_users' ;;
+          "-t 42 shell am get-started-user-state 10") echo RUNNING_UNLOCKED ;;
+          "-t 42 shell pm list packages -3 --show-versioncode --user 10") echo 'package:com.demo.notes versionCode:11' ;;
+          "-t 42 shell cmd package query-activities --components --user 10 "*) echo 'com.demo.notes/.Main' ;;
+          "-t 42 shell am start --user "*"-n com.demo.notes/.Main")
+            echo "$7" >> "\(dir.path)/opened"
+            echo 'Starting: Intent { cmp=com.demo.notes/.Main }' ;;
           "-t 42 shell getprop ro.build.version.sdk") echo 34 ;;
           "-t 42 push "*|"-t 42 shell rm "*) exit 0 ;;
           "-t 42 shell CLASSPATH="*"list_apps=true")
@@ -64,7 +76,18 @@ struct AppManagerTests {
         let catalog = try #require(model.catalog, "Catalog failed: \(model.message)")
         let notes = try #require(catalog.apps.first { $0.name == "Notes" })
         let hidden = try #require(catalog.apps.first { !$0.canLaunch })
-        #expect(!hidden.canLaunch)
+        let copy = try #require(catalog.apps.first { $0.space == .native(user: 10, parent: 0) })
+        let opened = dir.appendingPathComponent("opened")
+        await model.open(hidden)
+        manager.preferences.setProtection(true, serial: a.serial)
+        await model.open(notes)
+        #expect(!FileManager.default.fileExists(atPath: opened.path))
+        manager.preferences.setProtection(false, serial: a.serial)
+        await model.open(notes)
+        #expect(!model.hasError && model.openingAppID == nil)
+        await model.open(copy)
+        #expect(!model.hasError && model.openingAppID == nil)
+        #expect(try String(contentsOf: opened, encoding: .utf8) == "0\n10\n")
         manager.startOrFocus(device: a)
         let full = try #require(manager.session(for: a))
         #expect(full.isCurrent && manager.session(for: b)?.isCurrent == true)
@@ -101,7 +124,8 @@ struct AppManagerTests {
         #expect(!updated.apps.contains { $0.id == notes.id })
 
         try Data().write(to: dir.appendingPathComponent("changed-user"))
-        model.refresh(force: false)
+        await model.open(copy)
+        #expect(try String(contentsOf: opened, encoding: .utf8) == "0\n10\n")
         let end = ContinuousClock.now + .seconds(5)
         while model.loading && ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         #expect(model.catalog?.user == 11)
