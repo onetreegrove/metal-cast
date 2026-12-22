@@ -82,12 +82,16 @@ struct SessionDiagnosticsSheet: View {
         else if !mirror.canControl { control = ("已连接，等待输入就绪", .warning) }
         else { control = (mirror.ownsClipboard ? "已连接 · 剪贴板焦点" : "已连接", .success) }
 
+        let display = mirror.displayID == 0 ? "主屏幕" : "MuMu 应用屏"
+        let limits = mirror.usesMuMuPacing
+            ? " · 自适应上限 \(mirror.options.selectedFps) fps / \(Double(mirror.options.selectedBitrate) / 1_000_000) Mbps"
+            : ""
         let inactive = !active || flow == .idle
         let decoded = flow == .flowing || flow == .presenting
         return [
             .init(id: 1, title: "1. ADB 传输通道", detail: online ? transport : "连接已变化", tone: online ? .success : .danger),
             .init(id: 2, title: "2. Android 用户空间", detail: active ? spaceText : "已停止", tone: active ? spaceTone : .neutral),
-            .init(id: 3, title: "3. 目标显示屏幕", detail: active ? "主屏幕 (Display #0)" : "已停止", tone: active ? .neutral : .neutral),
+            .init(id: 3, title: "3. 目标显示屏幕", detail: active ? "\(display) #\(mirror.displayID)\(limits)" : "已停止", tone: .neutral),
             .init(id: 4, title: "4. VideoToolbox 解码", detail: "\(t.codecName) · 收包 \(age(progress.video)) · 解码 \(age(progress.decoded))",
                   tone: inactive ? .neutral : (decoded ? .success : .warning)),
             .init(id: 5, title: "5. Metal 画面呈现", detail: "最近呈现 \(age(progress.presented))",
@@ -143,7 +147,7 @@ struct SessionDiagnosticsSheet: View {
                     .frame(width: 38, height: 38)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(mirror.device.model ?? "Android") · 主屏")
+                        Text("\(mirror.device.model ?? "Android") · \(mirror.displayID == 0 ? "主屏" : "MuMu 应用屏")")
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(MCTheme.textPrimary)
                         Text("\(mirror.device.mirrorTitle) · \(mirror.device.serial)")

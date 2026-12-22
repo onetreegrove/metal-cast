@@ -5,6 +5,8 @@ public final class ScrcpyConnection: @unchecked Sendable {
     public let port: UInt16
     public let audioEnabled: Bool
     public let controlEnabled: Bool
+    private enum VideoFeedback: UInt8 { case received = 1, pause = 2, resume = 3 }
+    private let muMuFeedback: Bool
     public let playbackControl = PlaybackControl()
     public var inputAllowed: Bool { controlEnabled }
 
@@ -15,7 +17,23 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.macscrcpy.connection", qos: .userInteractive)
 
+    // Parsing and decoder backpressure must not stall control writes or audio.
+    private let videoQueue = DispatchQueue(label: "com.macscrcpy.video", qos: .userInteractive)
+    private var videoStopped = false
+
     private let callbackLock = NSLock()
+    private var lastControlWrite: ContinuousClock.Instant?
+
+    /// Bypass burst smoothing while the user is waiting for a response.
+    public var hasRecentMuMuInput: Bool {
+        guard muMuFeedback, let last = callbackLock.withLock({ lastControlWrite }) else { return false }
+        return last.duration(to: .now) < .milliseconds(350)
+    }
+
+    private func noteControlWrite() {
+        guard muMuFeedback else { return }
+        callbackLock.withLock { lastControlWrite = .now }
+    }
     private var _onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)?
     private var _onVideoPacket: (@Sendable (Data, Int64?) -> Void)?
     public var onVideoPacket: (@Sendable (Data, Int64?) -> Void)? {
@@ -77,7 +95,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private var isAudioDisabledByDevice = false
     private var hasDisconnected = false
 
-    public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true) {
+    public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true,
+                muMuFeedback: Bool = false) {
+        self.muMuFeedback = muMuFeedback
         self.port = port
         self.audioEnabled = audioEnabled
         self.controlEnabled = controlEnabled
@@ -188,6 +208,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                     guard let self, let connection, !self.hasDisconnected else { return }
                     if case .ready = state {
                         self.playbackControl.connected(write: { [weak self] data, done in
+                            self?.noteControlWrite()
                             connection.send(content: data, completion: .contentProcessed { error in
                                 if error != nil { self?.handleDisconnect() }
                                 done()
@@ -197,7 +218,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                     }
                 }
             }
-            connection.start(queue: self.queue)
+            connection.start(queue: index == 1 ? self.videoQueue : self.queue)
 
             if index == 1 {
                 self.videoConnection = connection
@@ -212,22 +233,43 @@ public final class ScrcpyConnection: @unchecked Sendable {
         }
     }
 
+    // The dedicated MuMu server reads feedback on the reverse direction of
+    // the video socket. This never opens or uses an Android input channel.
+    public func setMuMuCapturePaused(_ paused: Bool) {
+        guard muMuFeedback else { return }
+        queue.async { [weak self] in
+            guard let self, !self.hasDisconnected, let video = self.videoConnection else { return }
+            self.sendFeedback(paused ? .pause : .resume, on: video)
+        }
+    }
+
+    private func sendFeedback(_ message: VideoFeedback, on video: NWConnection) {
+        video.send(content: Data([message.rawValue]), completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.queue.async { [weak self] in self?.handleDisconnect() } }
+        })
+    }
+
     private func readVideoStream(_ connection: NWConnection) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
-            guard let self = self else { return }
+            guard let self, !self.videoStopped else { return }
 
             if let data = content, !data.isEmpty {
                 self.videoBuffer.append(data)
-                self.parseVideoBuffer()
+                self.parseVideoBuffer(connection)
             }
 
             if isComplete || error != nil {
                 print("[Video Socket #1] 连接关闭或出错: \(String(describing: error))")
-                self.handleDisconnect()
-            } else {
+                self.videoDisconnected()
+            } else if !self.videoStopped {
                 self.readVideoStream(connection)
             }
         }
+    }
+
+    private func videoDisconnected() {
+        videoStopped = true
+        queue.async { [weak self] in self?.handleDisconnect() }
     }
 
     private static func compactBufferIfNeeded(_ buffer: inout Data, offset: inout Int) {
@@ -244,7 +286,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
         }
     }
 
-    private func parseVideoBuffer() {
+    private func parseVideoBuffer(_ connection: NWConnection) {
         // 1. Initial 80-byte header: 64B DeviceName + 4B CodecID + 4B Flags + 4B Width + 4B Height
         if !isHeaderReceived {
             guard videoBuffer.count - videoReadOffset >= 80 else { return }
@@ -280,7 +322,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 print("❌ [ScrcpyConnection] 异常视频包长度: \(packetLen) 字节，断开连接以避免流失步")
                 videoBuffer.removeAll()
                 videoReadOffset = 0
-                handleDisconnect()
+                videoDisconnected()
                 return
             }
 
@@ -302,6 +344,9 @@ public final class ScrcpyConnection: @unchecked Sendable {
             videoReadOffset += 12 + packetLen
             onVideoPacket?(payload, Self.presentationTimeUs(ptsFlags))
             onVideoData?(payload)
+            if muMuFeedback && ptsFlags & (1 << 62) == 0 {
+                sendFeedback(.received, on: connection)
+            }
         }
 
         Self.compactBufferIfNeeded(&videoBuffer, offset: &videoReadOffset)
@@ -433,6 +478,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 completion?(false)
                 return
             }
+            self.noteControlWrite()
             control.send(content: data, completion: .contentProcessed { error in
                 if let error { print("[ScrcpyConnection] Send failed: \(error)") }
                 completion?(error == nil)
@@ -463,12 +509,15 @@ public final class ScrcpyConnection: @unchecked Sendable {
             controlConnection = nil
             incomingConnections.forEach { $0.cancel() }
             incomingConnections.removeAll()
-            videoBuffer.removeAll()
-            videoReadOffset = 0
+            videoQueue.async { [self] in
+                videoStopped = true
+                videoBuffer.removeAll()
+                videoReadOffset = 0
+                isHeaderReceived = false
+            }
             audioBuffer.removeAll()
             audioReadOffset = 0
             controlBuffer.removeAll()
-            isHeaderReceived = false
             isAudioHeaderReceived = false
             isAudioDisabledByDevice = false
             hasDisconnected = true

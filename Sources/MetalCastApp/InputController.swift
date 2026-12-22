@@ -20,7 +20,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
 
     private var homeAction: (() -> Void)?
 
-    public func setConnection(_ connection: ScrcpyConnection, homeAction: (() -> Void)? = nil) {
+    public func setConnection(_ connection: ScrcpyConnection?, homeAction: (() -> Void)? = nil) {
         self.homeAction = homeAction
         self.connection = connection
     }

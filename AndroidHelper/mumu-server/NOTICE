@@ -1,0 +1,10 @@
+MetalCast MuMu server, based on scrcpy v4.1
+https://github.com/Genymobile/scrcpy
+Copyright (C) 2018 Genymobile
+Copyright (C) 2018-2026 Romain Vimont
+Includes Android interfaces from the Android Open Source Project.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+MetalCast modifications: latest-frame pacing before encoding, video feedback,
+desktop capture suspension, adaptive bitrate and memory protection, silent
+audio suppression. Changes apply only to the dedicated MuMu build.

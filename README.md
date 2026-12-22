@@ -72,6 +72,7 @@
 - **安装与卸载**：在「应用管理」点击「安装 APK」或拖入单个 `.apk`（也可直接拖入整机投屏窗口），确认设备与 Android 用户后安装。覆盖同包名应用会同步更新其他空间共用的版本。卸载仅作用于目标用户并删除该用户下的应用数据，系统应用禁止卸载。
 - **工作资料分身**：点击「分身管理」或应用右侧「`…` → 创建分身」，确认安装并打开内置 `MetalCastHelper.apk`（不申请联网权限，也不接管已有单位工作资料）。在手机上完成工作资料设置后，可为个人应用创建分身、修改别名或删除分身，随后在整机投屏中单独登录使用。更多说明见 [AndroidHelper/README.md](AndroidHelper/README.md)。
 - **MuMu 多屏** 在支持独立应用屏的 MuMu 上，投屏会跟随前台应用，点击「主屏幕」可返回桌面。切屏时会结束当前录屏并停止自动操作，避免把后续手势发给另一个窗口。
+- **MuMu 性能保护** 识别到 MuMu 后使用独立服务，按当前方案和 30 fps、4 Mbps 中的较低值启动，保留原分辨率选项。接收变慢或模拟器内存紧张时自动降载。投应用时暂停桌面画面，保留原音频和剪贴板设置。运行上限可在「控制 → 完整诊断」查看，保存的方案不变。详见 [服务构建和验证](AndroidHelper/mumu-server/README.md)。
 - **MuMu 分身**：识别到 MuMu 自带分身工具后，可从「MuMu 分身管理」跳转到模拟器工具内创建或删除分身，完成后按 `⌘R` 刷新列表。
 
 ---
@@ -129,7 +130,8 @@ metal-cast/
 ├── build_app.sh                     # Release 原生应用一键打包脚本
 ├── Resources/                       # 内置二进制与资源
 │   ├── adb                          # Universal adb (x86_64 + arm64)
-│   ├── scrcpy-server                # scrcpy 服务端 JAR
+│   ├── scrcpy-server                # 通用 scrcpy 服务端
+│   ├── mumu-server.jar              # MuMu 专用服务端
 │   ├── MetalCastHelper.apk          # 工作资料分身辅助程序
 │   └── keymap/                      # 内置 JSON 键鼠映射预设
 ├── AndroidHelper/                   # 辅助程序源码、构建脚本与说明

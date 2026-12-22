@@ -588,11 +588,20 @@ public actor ADBManager {
         clipboardAutosync: Bool = true,
         captureOrientation: String? = nil,
         displayID: Int = 0,
+        serverCopy: (source: UUID, destination: UUID)? = nil,
         scid: UInt32? = nil
     ) -> [String] {
-        var args = Self.target(serial, transportId) + [
-            "shell",
-            "CLASSPATH=\(serverRemotePath)",
+        var args = Self.target(serial, transportId) + ["shell"]
+        // scrcpy unlinks its classpath. Only copy between session-owned UUID paths.
+        let classpath: String
+        if let serverCopy {
+            classpath = Self.mirrorServerPath(id: serverCopy.destination)
+            args += ["cp", Self.mirrorServerPath(id: serverCopy.source), classpath, "&&"]
+        } else {
+            classpath = serverRemotePath
+        }
+        args += [
+            "CLASSPATH=\(classpath)",
             "app_process", "/",
             "com.genymobile.scrcpy.Server",
             version,
@@ -673,6 +682,7 @@ public actor ADBManager {
         clipboardAutosync: Bool = true,
         captureOrientation: String? = nil,
         displayID: Int = 0,
+        serverCopy: (source: UUID, destination: UUID)? = nil,
         scid: UInt32? = nil,
         onExit: (@Sendable (Int32) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
@@ -700,6 +710,7 @@ public actor ADBManager {
             clipboardAutosync: clipboardAutosync,
             captureOrientation: captureOrientation,
             displayID: displayID,
+            serverCopy: serverCopy,
             scid: scid
         )
 

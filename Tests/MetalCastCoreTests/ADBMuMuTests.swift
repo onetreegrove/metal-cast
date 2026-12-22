@@ -59,6 +59,21 @@ extension ADBMuMuTests {
         #expect(MuMu.focusedDisplay(focused.replacingOccurrences(of: "state ON", with: "state OFF")) == 0)
     }
 
+    @Test("Each app launch copies a private classpath from the same session jar")
+    func stagedServer() {
+        let source = UUID()
+        let staged = ADBManager.mirrorServerPath(id: source)
+        for display in [84, 99] {
+            let instance = UUID()
+            let path = ADBManager.mirrorServerPath(id: instance)
+            let args = ADBManager.buildServerArgs(serial: "emulator", transportId: "33", displayID: display,
+                                                  serverCopy: (source, instance))
+            #expect(Array(args.prefix(9)) == ["-t", "33", "shell", "cp", staged, path, "&&", "CLASSPATH=\(path)", "app_process"])
+            #expect(args.contains("display_id=\(display)"))
+        }
+        #expect(!ADBManager.buildServerArgs(serial: "USB").contains("cp"))
+    }
+
     @Test("Secondary capture preserves transport and read-only mode without managing audio or power")
     func displayArgs() {
         let primary = ADBManager.buildServerArgs(serial: "emulator")

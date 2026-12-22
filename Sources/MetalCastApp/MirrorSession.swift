@@ -130,6 +130,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     @Published private(set) var isRecordingVideo = false
     private var desktopVideo: MirrorVideoStream?
     private var visibleVideo: MirrorVideoStream?
+    private var switchingDisplay = false
     private var displayFollower: MuMuDisplayFollower?
     private(set) var displayID = 0
     var frameProgress: FrameProgress {
@@ -148,6 +149,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var activeProcess: Process?
     private(set) var currentSocketName: String?
     private var didAttemptPush = false
+    private var desktopCopyID: UUID?
     private var presentWindow = true
     private var audioPlayer: AudioPlayer?
     private(set) var connection: ScrcpyConnection?
@@ -165,7 +167,8 @@ final class MirrorSession: ObservableObject, Identifiable {
     var restartPending: Bool { phase == .stopping && owner?.hasPendingRestart(self) == true }
     var canStop: Bool { phase != .stopping || restartPending }
     var isCurrent: Bool { phase != .stopping && owner?.isBound(self) == true }
-    var canControl: Bool { isStreaming && isCurrent && !options.readOnlyMode }
+    var canControl: Bool { isStreaming && isCurrent && !switchingDisplay && !options.readOnlyMode }
+    var usesMuMuPacing: Bool { displayFollower != nil }
     var isAudioAvailable: Bool { options.isAudioEnabled && audioPlayer != nil }
     var isAlwaysOnTopActive: Bool { workspace?.state.isAlwaysOnTop ?? liveOptions.alwaysOnTop }
     var activeKeyMapName: String? {
@@ -222,15 +225,16 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     func focusChanged(isKey: Bool) { owner?.focusChanged(self, isKey: isKey) }
 
-    static func resolveServerPath() -> String? {
+    static func resolveServerPath(muMu: Bool = false) -> String? {
+        let resource = muMu ? "mumu-server.jar" : "scrcpy-server"
         let candidates: [String?] = [
-            Bundle.main.resourcePath.map { "\($0)/scrcpy-server" },
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/scrcpy-server").path,
+            Bundle.main.resourcePath.map { "\($0)/\(resource)" },
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/\(resource)").path,
             URL(fileURLWithPath: #file)
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
-                .appendingPathComponent("Resources/scrcpy-server").path
+                .appendingPathComponent("Resources/\(resource)").path
         ]
 
         for path in candidates.compactMap({ $0 }) {
@@ -384,6 +388,14 @@ final class MirrorSession: ObservableObject, Identifiable {
         stop(failure: prefix + (failure?.message(codec: options.selectedCodec) ?? detail))
     }
 
+    private func detectMuMu() async -> Bool {
+        guard device.transportId != nil else { return false }
+        let scoped = adb.scoped { [weak self] device in
+            self?.isCurrent == true && self?.device.id == device.id
+        }
+        return (try? await scoped.hasMuMuCloner(device, timeout: 3)) == true
+    }
+
     func launch(presentWindow: Bool = true, powerOn: Bool = true, pushTimeout: TimeInterval = 15) async {
         self.presentWindow = presentWindow
         guard isCurrent, let clipboard = owner?.clipboard else { return }
@@ -395,11 +407,20 @@ final class MirrorSession: ObservableObject, Identifiable {
             guard !Task.isCancelled, let self, self.isCurrent, !self.isStreaming else { return }
             self.stop(failure: "准备投屏超时，请检查设备连接后重试")
         }
+        // Resolve the protocol before uploading. Never send feedback to stock scrcpy.
+        async let muMu = detectMuMu()
         guard await prepareVideoCodec() else { return }
+        let useMuMu = await muMu
+        guard isCurrent, !Task.isCancelled else { return }
+        if useMuMu {
+            displayFollower = MuMuDisplayFollower(session: self, adb: adb)
+            desktopCopyID = UUID()
+            options = options.muMuBudget
+        }
 
         do {
             // 1. 推送 scrcpy-server.jar
-            guard let serverLocalPath = Self.resolveServerPath() else {
+            guard let serverLocalPath = Self.resolveServerPath(muMu: useMuMu) else {
                 stop(failure: "未找到 scrcpy-server 资源文件")
                 return
             }
@@ -426,7 +447,8 @@ final class MirrorSession: ObservableObject, Identifiable {
             let connection = ScrcpyConnection(
                 port: 0,
                 audioEnabled: options.isAudioEnabled,
-                controlEnabled: launchControl
+                controlEnabled: launchControl,
+                muMuFeedback: useMuMu
             )
             if let audioP = localAudioPlayer {
                 connection.onAudioData = { chunk in
@@ -546,6 +568,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                 showTouches: options.showTouches,
                 clipboardAutosync: launchClipboard,
                 captureOrientation: options.captureOrientation.serverArg,
+                serverCopy: desktopCopyID.map { (id, $0) },
                 scid: scid,
                 onExit: { [weak self] code in
                     DispatchQueue.main.async { [weak self] in
@@ -602,9 +625,7 @@ final class MirrorSession: ObservableObject, Identifiable {
         startupTimeout?.cancel()
         startupTimeout = nil
         phase = .streaming
-        if device.transportId != nil {
-            displayFollower = MuMuDisplayFollower(session: self, adb: adb)
-        }
+        displayFollower?.desktopReady()
         updateStreamingStatus()
         if presentWindow, let owner {
             if owner.mayTakeFocus(self) {
@@ -625,16 +646,28 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
     }
 
-    func showMuMuDisplay(_ video: MirrorVideoStream?, connection appConnection: ScrcpyConnection?, displayID: Int) {
-        guard isCurrent, isStreaming, let workspace, let desktopVideo, let connection else { return }
-        let next = video ?? desktopVideo
-        guard next !== visibleVideo else { return }
+    /// Hold the last frame during app-to-app handoff. Do not flash the launcher
+    /// or route input to it while the new encoder is still starting.
+    func beginMuMuSwitch() {
+        guard isCurrent, isStreaming, !switchingDisplay, let workspace else { return }
+        switchingDisplay = true
         // A script or partial gesture must never continue on another display.
         workspace.state.autoClickModel?.endPicking(commit: false)
         workspace.state.autoClickModel?.stop("MuMu 屏幕已切换", promptName: false)
         workspace.mtkView.releaseInputFocus()
         finishRecording()
         visibleVideo?.setVisible(false)
+        workspace.mtkView.inputController.setConnection(nil)
+        statusMessage = "正在切换 MuMu 画面…"
+    }
+
+    func showMuMuDisplay(_ video: MirrorVideoStream?, connection appConnection: ScrcpyConnection?, displayID: Int) {
+        guard isCurrent, isStreaming, let workspace, let desktopVideo, let connection else { return }
+        let next = video ?? desktopVideo
+        guard switchingDisplay || next !== visibleVideo else { return }
+        if switchingDisplay { workspace.mtkView.releaseInputFocus() }
+        else { beginMuMuSwitch() }
+        switchingDisplay = false
         visibleVideo = next
         self.displayID = displayID
         if !options.readOnlyMode {
@@ -716,6 +749,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                 } else {
                     print("[Mirror] 设备绑定已失效，跳过清理 \(socket)")
                 }
+            }
+            if let desktopCopyID, owner?.isBound(self) == true {
+                try? await adb.removeMirrorServer(from: device, id: desktopCopyID)
             }
             if didAttemptPush, owner?.isBound(self) == true {
                 do { try await adb.removeMirrorServer(from: device, id: id) }

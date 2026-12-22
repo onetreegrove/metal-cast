@@ -23,9 +23,9 @@ enum MuMu {
 }
 
 extension ADBManager {
-    public func hasMuMuCloner(_ device: ADBDevice) async throws -> Bool {
+    public func hasMuMuCloner(_ device: ADBDevice, timeout: TimeInterval = 15) async throws -> Bool {
         let path = try await appCommand(device, ["shell", "pm", "path", "--user", "0", MuMu.cloner],
-                                        allowMissingPackage: true)
+                                        timeout: timeout, allowMissingPackage: true)
         return path == MuMu.clonerPath
     }
 
@@ -62,8 +62,12 @@ extension MuMu {
     // The launcher stays resumed on display 0 even while an app has focus on a
     // separate MuMu monitor. Never choose the first external or resumed display.
     static let displayQuery = """
-    dumpsys window windows | grep 'mTopFocusedDisplayId='
-    dumpsys display | grep 'mBaseDisplayInfo=DisplayInfo'
+    focus=$(dumpsys window windows | grep 'mTopFocusedDisplayId=')
+    echo "$focus"
+    case "$focus" in
+        *mTopFocusedDisplayId=0|"") ;;
+        *) dumpsys display | grep 'mBaseDisplayInfo=DisplayInfo' ;;
+    esac
     """
 
     static func focusedDisplay(_ snapshot: String) -> Int? {

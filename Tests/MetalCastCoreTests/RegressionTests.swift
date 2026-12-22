@@ -103,6 +103,66 @@ struct RegressionTests {
         #expect(try await sockets[4].readExact(back.serialize().count, timeout: 2) == back.serialize())
     }
 
+    @Test("MuMu feedback is video-only and excludes session and codec configuration packets")
+    func readOnlyFeedback() async throws {
+        let mirror = ScrcpyConnection(port: 0, audioEnabled: false, controlEnabled: false, muMuFeedback: true)
+        defer { mirror.stop() }
+        let port = try await mirror.startListening()
+        let peer = ADBSocketConnection(endpoint: try ADBServerEndpoint(host: "127.0.0.1", port: port))
+        defer { peer.close() }
+        try await peer.connect(timeout: 2)
+        var packets = Data(repeating: 0, count: 80)
+        for type: UInt8 in [0x80, 0x40, 0x20, 0x00] {
+            packets.append(type)
+            packets.append(Data(repeating: 0, count: 10))
+            packets.append(1)
+            if type != 0x80 { packets.append(42) }
+        }
+        try await peer.writeAll(packets)
+        #expect(try await peer.readExact(2, timeout: 2) == Data([1, 1]))
+        mirror.setMuMuCapturePaused(true)
+        mirror.setMuMuCapturePaused(false)
+        #expect(try await peer.readExact(2, timeout: 2) == Data([2, 3]))
+        #expect(!mirror.inputAllowed && !mirror.playbackControl.ready)
+    }
+
+    @Test("Control reaches the loopback peer while video processing is blocked")
+    func videoBackpressure() async throws {
+        let mirror = ScrcpyConnection(port: 0, audioEnabled: false)
+        defer { mirror.stop() }
+        let port = try await mirror.startListening()
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: port)
+        let video = ADBSocketConnection(endpoint: endpoint)
+        let control = ADBSocketConnection(endpoint: endpoint)
+        defer { video.close(); control.close() }
+        let entered = AsyncStream<Void>.makeStream()
+        let resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        mirror.onVideoPacket = { _, _ in
+            entered.continuation.yield(())
+            _ = resume.wait(timeout: .now() + 4)
+        }
+        try await video.connect(timeout: 2)
+        try await control.connect(timeout: 2)
+        for _ in 0..<100 where !mirror.playbackControl.ready {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(mirror.playbackControl.ready)
+        // 80-byte header, 8-byte PTS, big-endian length 1, one payload byte.
+        try await video.writeAll(Data(repeating: 0, count: 91) + Data([1, 42]))
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(2))
+            entered.continuation.finish()
+        }
+        defer { timeout.cancel() }
+        var frames = entered.stream.makeAsyncIterator()
+        let blocked = await frames.next() != nil
+        try #require(blocked)
+        let back = ControlMessage.injectKeycode(action: .down, keycode: 4)
+        mirror.sendControlMessage(back)
+        #expect(try await control.readExact(back.serialize().count, timeout: 1) == back.serialize())
+    }
+
     @Test("Local listener keeps video and control working when the device refuses audio")
     func audioFallback() async throws {
         let port = UInt16.random(in: 32000...48000)
