@@ -2,26 +2,118 @@ import AppKit
 import MetalCastCore
 import SwiftUI
 
-// The menu panel has no close button and may lose key status to a context menu.
-// Resolve its window from the launcher content at the time of the action.
+/// Keep SwiftUI's status button and transient window in sync, including on reopen.
 @MainActor
-final class MenuBarPopover: ObservableObject {
+final class MenuBarPopover {
     private weak var anchor: NSView?
+    private var pendingShow: Task<Void, Never>?
+
+    func show() {
+        guard pendingShow == nil, anchor?.window?.isVisible != true else { return }
+        // At launch AppKit briefly parks the status item at the edge of the screen
+        // before moving it into the menu bar. Wait for a stable, on-screen frame.
+        pendingShow = Task { @MainActor [weak self] in
+            defer { self?.pendingShow = nil }
+            var previous: NSRect?
+            let deadline = ContinuousClock.now + .seconds(1)
+            while true {
+                guard let self, !Task.isCancelled, self.anchor?.window?.isVisible != true,
+                      NSApp.modalWindow == nil else { return }
+                let timedOut = ContinuousClock.now >= deadline
+                if let button = self.statusButton, let frame = button.window?.frame {
+                    let ready = frame == previous && Self.menuScreen(for: frame, screens: NSScreen.screens.map(\.frame)) != nil
+                    if ready || timedOut {
+                        button.performClick(nil)
+                        self.align()
+                        return
+                    }
+                    previous = frame
+                }
+                if timedOut { return }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+    }
+
+    private var statusButton: NSStatusBarButton? {
+        NSApp.windows.lazy.filter { $0.level == .statusBar }
+            .compactMap { $0.contentView?.statusButton }.first
+    }
+
+    // On a secondary display the status item's backing window can sit above
+    // the display, so window.screen may be nil even with a valid horizontal position.
+    static func menuScreen(for item: NSRect, screens: [NSRect]) -> NSRect? {
+        guard !item.isEmpty else { return nil }
+        return screens.filter {
+            $0.minX <= item.midX && item.midX < $0.maxX && abs($0.maxY - item.maxY) <= item.height * 3
+        }.min { abs($0.maxY - item.maxY) < abs($1.maxY - item.maxY) }
+    }
+
+    static func topLeft(item: NSRect, width: CGFloat, screen: NSRect) -> NSPoint {
+        let x = min(max(item.midX - width / 2, screen.minX + 6), screen.maxX - width - 6)
+        return NSPoint(x: x.rounded(), y: screen.maxY - item.height - 2)
+    }
+
+    private func align() {
+        guard let panel = anchor?.window, panel.isVisible, let item = statusButton?.window?.frame,
+              let screen = Self.menuScreen(for: item, screens: NSScreen.screens.map(\.frame)) else { return }
+        let target = Self.topLeft(item: item, width: panel.frame.width, screen: screen)
+        guard abs(panel.frame.minX - target.x) >= 1 || abs(panel.frame.maxY - target.y) >= 1 else { return }
+        panel.setFrameTopLeftPoint(target)
+    }
 
     func dismiss() {
-        anchor?.window?.close()
+        pendingShow?.cancel()
+        guard let window = anchor?.window else { return }
+        // Closing only the window can leave the button selected and swallow the next click.
+        if window.isVisible, let button = statusButton, button.state == .on {
+            button.performClick(nil)
+        } else {
+            window.close()
+        }
     }
 
     struct Anchor: NSViewRepresentable {
         let popover: MenuBarPopover
 
-        func makeNSView(context: Context) -> NSView {
-            let view = NSView()
+        final class PanelAnchor: NSView {
+            weak var popover: MenuBarPopover?
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                let center = NotificationCenter.default
+                center.removeObserver(self)
+                guard let window else { return }
+                // MenuBarExtra repositions its panel when the device list changes height.
+                for name in [NSWindow.didBecomeKeyNotification, NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
+                    center.addObserver(self, selector: #selector(realign), name: name, object: window)
+                }
+                if let bar = popover?.statusButton?.window {
+                    center.addObserver(self, selector: #selector(realign), name: NSWindow.didMoveNotification, object: bar)
+                }
+                realign()
+            }
+
+            @objc private func realign() {
+                DispatchQueue.main.async { [weak self] in self?.popover?.align() }
+            }
+        }
+
+        func makeNSView(context: Context) -> PanelAnchor {
+            let view = PanelAnchor()
+            view.popover = popover
             popover.anchor = view
             return view
         }
 
-        func updateNSView(_ nsView: NSView, context: Context) {}
+        func updateNSView(_ nsView: PanelAnchor, context: Context) {}
+    }
+}
+
+private extension NSView {
+    var statusButton: NSStatusBarButton? {
+        if let button = self as? NSStatusBarButton { return button }
+        return subviews.lazy.compactMap(\.statusButton).first
     }
 }
 
@@ -42,7 +134,7 @@ struct DeviceLauncherView: View {
     @ObservedObject private var session = SessionManager.shared
     @ObservedObject private var coordinator = DeviceWorkspaceCoordinator.shared
 
-    @StateObject private var popover = MenuBarPopover()
+    let popover: MenuBarPopover
     let openDeviceWindow: (Destination) -> Void
     @State private var hoveredID: String?
 

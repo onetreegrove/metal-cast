@@ -21,7 +21,7 @@ struct MetalCastApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            DeviceLauncherView(openDeviceWindow: appDelegate.openDeviceWindow)
+            DeviceLauncherView(popover: appDelegate.controlCenter, openDeviceWindow: appDelegate.openDeviceWindow)
         } label: {
             MenuBarStatusLabel()
         }
@@ -135,6 +135,7 @@ final class DeviceDialogWindow: DialogWindow {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor let controlCenter = MenuBarPopover()
     private var isCompletingTermination = false
     private var deviceWindows: [String: DeviceDialogWindow] = [:]
     private var windowObservers: [NSObjectProtocol] = []
@@ -194,6 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if CommandLine.arguments.contains("--preferences") {
             DispatchQueue.main.async { PreferencesWindow.show(.general) }
+        } else {
+            controlCenter.show()
         }
     }
 
@@ -266,19 +269,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if flag {
-            ensureRegularPolicy()
-            return true
-        }
-
-        if let miniaturized = NSApp.windows.first(where: { isUserWindow($0) && $0.isMiniaturized }) {
+        if !flag, let miniaturized = sender.windows.first(where: { isUserWindow($0) && $0.isMiniaturized }) {
             ensureRegularPolicy()
             miniaturized.deminiaturize(nil)
             miniaturized.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return false
         }
-
+        controlCenter.show()
         return false
     }
 

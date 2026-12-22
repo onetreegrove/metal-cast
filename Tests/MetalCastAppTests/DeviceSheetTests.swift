@@ -6,6 +6,30 @@ import Testing
 
 @MainActor
 struct DeviceSheetTests {
+    @Test("The control center follows the status item across displays and stays inside both edges")
+    func menuBarAlignment() {
+        let primary = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        let secondary = NSRect(x: 1920, y: -116, width: 1920, height: 1080)
+        let screens = [primary, secondary]
+        let parked = NSRect(x: 3840, y: 934, width: 37, height: 30)
+        #expect(MenuBarPopover.menuScreen(for: parked, screens: screens) == nil)
+        #expect(MenuBarPopover.menuScreen(for: .zero, screens: screens) == nil)
+        for screen in screens {
+            // AppKit can place the secondary status window 62 points above its visible position.
+            let y = screen == primary ? 1050.0 : 996.0
+            let item = NSRect(x: screen.minX + 1148, y: y, width: 37, height: 30)
+            #expect(MenuBarPopover.menuScreen(for: item, screens: screens) == screen)
+            let origin = MenuBarPopover.topLeft(item: item, width: 356, screen: screen)
+            #expect(abs(origin.x + 178 - item.midX) <= 0.5)
+            #expect(origin.y == screen.maxY - 32)
+            for x in [screen.minX, screen.maxX - item.width] {
+                let edge = NSRect(x: x, y: y, width: item.width, height: item.height)
+                let left = MenuBarPopover.topLeft(item: edge, width: 356, screen: screen).x
+                #expect(left >= screen.minX + 6 && left + 356 <= screen.maxX - 6)
+            }
+        }
+    }
+
     @Test("Dismissing the launcher closes only its current borderless menu panel")
     func dismissMenuBarPopover() {
         _ = NSApplication.shared
