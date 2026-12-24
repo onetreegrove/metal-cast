@@ -110,3 +110,72 @@ extension ProjectionSettingsTests {
         }
     }
 }
+
+extension ProjectionSettingsTests {
+    @Test("Last online records survive restart, preserve model, and ignore pending devices")
+    func historyTransitions() async throws {
+        try await withDevice { manager, _ in
+            let model = ADBDevice(serial: offline.serial, state: .device, model: "Demo", transportId: "12")
+            let history = manager.deviceHistory
+            let start = Date(timeIntervalSince1970: 1_800_000_000)
+            history.update(from: [], to: [offline], now: start)
+            #expect(history.record(for: offline.serial) == nil)
+            history.update(from: [offline], to: [model], now: start)
+            history.update(from: [model], to: [model], now: start.addingTimeInterval(20))
+            #expect(history.record(for: offline.serial)?.lastOnline == start)
+            let end = start.addingTimeInterval(90)
+            history.update(from: [model], to: [offline], now: end)
+            let restored = DeviceHistoryStore(defaults: manager.preferences.defaults)
+            #expect(restored.record(for: offline.serial) == .init(model: "Demo", lastOnline: end))
+            let plan = try await manager.scanProjectionSettings()
+            #expect(plan.items.map(\.title) == ["Demo"])
+            #expect(plan.items.first?.detail == "设备历史")
+            #expect(try await manager.cleanProjectionSettings(plan.items) == 1)
+            #expect(restored.record(for: offline.serial) == nil)
+        }
+    }
+
+    @Test("Age filters exclude unknown timestamps and respect strict day boundaries")
+    func filterHistory() async throws {
+        try await withDevice { manager, _ in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            for days in [7, 8, 30, 31, 90, 91] {
+                let device = ADBDevice(serial: "age-\(days)", state: .device)
+                manager.deviceHistory.update(from: [], to: [device], now: now.addingTimeInterval(-Double(days) * 86400))
+            }
+            manager.preferences.save(.init(), for: offline)
+            let plan = try await manager.scanProjectionSettings()
+            #expect(plan.filtered(days: 0, now: now).count == 7)
+            #expect(plan.filtered(days: 7, now: now).count == 5)
+            #expect(plan.filtered(days: 30, now: now).map(\.id) == ["age-91", "age-90", "age-31"])
+            let chosen = plan.filtered(days: 90, now: now)
+            #expect(chosen.map(\.id) == ["age-91"])
+            #expect(try await manager.cleanProjectionSettings(chosen) == 1)
+            #expect(manager.preferences.hasCustomOptions(for: offline))
+            #expect(manager.deviceHistory.record(for: "age-90") != nil)
+        }
+    }
+
+    @Test("Preview lists actual categories and a late history or layout change protects the whole record")
+    func changedSnapshot() async throws {
+        try await withDevice { manager, _ in
+            let store = manager.preferences
+            let pinnedKey = MirrorLayoutKey.pinnedApps + "." + offline.serial
+            store.defaults.set(["demo"], forKey: pinnedKey)
+            store.setProtection(true, serial: offline.serial)
+            let plan = try await manager.scanProjectionSettings()
+            #expect(plan.items.first?.detail == "只读设置 · 置顶应用")
+            manager.deviceHistory.update(from: [], to: [ADBDevice(serial: offline.serial, state: .device)])
+            #expect(try await manager.cleanProjectionSettings(plan.items) == 0)
+            let fresh = try await manager.scanProjectionSettings()
+            store.defaults.set(["other"], forKey: pinnedKey)
+            #expect(try await manager.cleanProjectionSettings(fresh.items) == 0)
+            #expect(store.protected(offline.serial))
+            let final = try await manager.scanProjectionSettings()
+            #expect(try await manager.cleanProjectionSettings(final.items) == 1)
+            #expect(store.defaults.object(forKey: pinnedKey) == nil)
+            #expect(manager.deviceHistory.record(for: offline.serial) == nil)
+            #expect(manager.deviceHistory.record(for: phone.serial) != nil)
+        }
+    }
+}

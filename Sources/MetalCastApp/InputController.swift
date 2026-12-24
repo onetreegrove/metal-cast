@@ -41,7 +41,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         for message in messages {
             if case .injectTouch(.down, _, _, _) = message, source == .user { onManualPress?() }
             recorder?.capture(message, source: source, at: Int(ScriptRunner.monotonicMS()))
-            connection.sendControlMessage(message)
+            connection.sendControlMessage(message, coalesceMove: source == .user)
         }
         return .sent
     }

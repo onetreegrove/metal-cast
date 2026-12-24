@@ -3,11 +3,14 @@ package com.genymobile.scrcpy.video;
 /**
  * One per MuMu video socket. Only submit a texture to MediaCodec if the
  * client has room for it. Dropping raw textures preserves inter-frame references.
- * All external times are monotonic milliseconds.
+ * Use monotonic milliseconds for scheduling and microseconds for codec PTS.
  */
 public final class FramePacer {
     private static final int MAX_PENDING = 5;
-    private static final int PROBE_MS = 1000;
+    private static final int ENCODE_TIMEOUT_MS = 500;
+    private final long[] inputPts = new long[MAX_PENDING];
+    private final long[] inputTimes = new long[MAX_PENDING];
+    private int inputs;
     private final long[] pending = new long[MAX_PENDING];
     private final int fps;
     private final int window;
@@ -26,7 +29,7 @@ public final class FramePacer {
     public synchronized void setPaused(boolean value) {
         paused = value;
         if (value) {
-            head = count = 0;
+            resetEncoder();
             nextFrameUs = nextAdjustment = 0;
             resetSamples();
         }
@@ -37,7 +40,7 @@ public final class FramePacer {
     }
 
     // A positive result means retry the latest texture, without queueing another.
-    public synchronized long reserve(long now) {
+    public synchronized long reserve(long now, long ptsUs) {
         if (paused) {
             return 100;
         }
@@ -45,20 +48,23 @@ public final class FramePacer {
         if (nowUs < nextFrameUs) {
             return (nextFrameUs - nowUs + 999) / 1000;
         }
-        if (count == window) {
-            // A vendor codec can discard an input during reconfiguration.
-            // A stalled client gets one probe a second, never a fresh window.
-            long age = now - pending[(head + count - 1) % window];
-            if (age < PROBE_MS) {
-                return age < 160 ? 4 : 20;
+        for (int i = inputs - 1; i >= 0; --i) {
+            if (now - inputTimes[i] >= ENCODE_TIMEOUT_MS) {
+                removeInput(i);
             }
-            head = (head + 1) % window;
-            count--;
-            percent = 20;
-            nextAdjustment = now + 1000;
-            resetSamples();
         }
-        pending[(head + count++) % window] = now;
+        if (count + inputs >= window) {
+            // Only unsent codec inputs expire. Never add probes to a blocked ADB stream.
+            long age = count == 0 ? 0 : now - pending[head];
+            if (age >= 1000) {
+                percent = 20;
+                nextAdjustment = now + 600;
+                resetSamples();
+            }
+            return age < 160 ? 4 : 20;
+        }
+        inputPts[inputs] = ptsUs;
+        inputTimes[inputs++] = now;
         // Shed bitrate first. Preserve motion through a temporary burst of slow ACKs.
         int limit = pressure ? 8 : percent <= 20 ? 15 : percent <= 35 ? 24 : 30;
         long periodUs = 1000000 / Math.min(fps, limit);
@@ -68,6 +74,41 @@ public final class FramePacer {
         return 0;
     }
 
+    private void removeInput(int index) {
+        --inputs;
+        inputPts[index] = inputPts[inputs];
+        inputTimes[index] = inputTimes[inputs];
+    }
+
+    public synchronized void resetEncoder() {
+        inputs = 0;
+    }
+
+    // MuMu uses one-byte ACKs. Enqueue in actual socket write order, so
+    // a skipped or reordered codec input cannot shift later delay samples.
+    public synchronized void encoded(long ptsUs, long now) {
+        long start = now;
+        int oldest = -1;
+        for (int i = 0; i < inputs; ++i) {
+            if (inputPts[i] == ptsUs) {
+                start = inputTimes[i];
+                removeInput(i);
+                oldest = -1;
+                break;
+            }
+            if (oldest < 0 || inputTimes[i] < inputTimes[oldest]) {
+                oldest = i;
+            }
+        }
+        // A device may rewrite timestamps. Use output time if no input matches.
+        if (oldest >= 0) {
+            removeInput(oldest);
+        }
+        if (count < window) {
+            pending[(head + count++) % window] = start;
+        }
+    }
+
     public synchronized void received(long now) {
         if (count == 0) {
             return;
@@ -75,7 +116,7 @@ public final class FramePacer {
         long delay = now - pending[head];
         head = (head + 1) % window;
         count--;
-        if (pressure || now < nextAdjustment) {
+        if (paused || pressure || now < nextAdjustment) {
             return;
         }
 
@@ -88,7 +129,7 @@ public final class FramePacer {
         if (delay >= 250) {
             severe++;
         }
-        if (severe >= 3 || delay >= PROBE_MS) {
+        if (severe >= 3 || delay >= 1000) {
             percent = Math.max(20, percent / 2);
         } else if (samples < Math.min(12, Math.max(6, fps))) {
             return;

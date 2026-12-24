@@ -146,6 +146,36 @@ struct DeviceLauncherView: View {
         session.devices.filter { $0.state != .device }
     }
 
+    private var removableDevices: [ADBDevice] {
+        pendingDevices.filter { session.canRemoveConnection($0) }
+    }
+
+    private func removeConnections(_ devices: [ADBDevice]) {
+        let generation = session.generation
+        Task { await session.removeOfflineConnections(devices, generation: generation) }
+    }
+
+    @ViewBuilder
+    private var cleanupFeedback: some View {
+        if session.cleanupOperation == .connections {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("正在核对并移除离线连接…")
+                Spacer()
+            }
+        } else if let message = session.connectionCleanupMessage {
+            HStack {
+                Text(message).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button { session.connectionCleanupMessage = nil } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
+                .help("关闭提示")
+            }
+        }
+    }
+
     private var streamingSessions: [MirrorSession] {
         session.orderedSessions.filter(\.isStreaming)
     }
@@ -178,8 +208,16 @@ struct DeviceLauncherView: View {
                     }
 
                     if !pendingDevices.isEmpty {
-                        sectionHeader("待处理 (\(pendingDevices.count))") { EmptyView() }
-                            .padding(.top, 4)
+                        let candidates = removableDevices
+                        sectionHeader("待处理 (\(pendingDevices.count))") {
+                            if !candidates.isEmpty {
+                                Button("清理无效设备 (\(candidates.count))") { removeConnections(candidates) }
+                                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                                    .disabled(!session.canStartCleanup)
+                                    .help("仅移除离线的网络连接，保留设备配置和配对信息")
+                            }
+                        }
+                        .padding(.top, 4)
                         ForEach(pendingDevices) { device in
                             pendingDeviceRow(device)
                         }
@@ -205,6 +243,11 @@ struct DeviceLauncherView: View {
 
             Rectangle().fill(MCTheme.border).frame(height: 1)
 
+            cleanupFeedback
+                .font(.system(size: 11.5))
+                .foregroundStyle(MCTheme.textSecondary)
+                .padding(.horizontal, 12)
+                .background(MCTheme.cardSurface)
             footerBar
         }
         .frame(width: 356, height: min(540, max(320, CGFloat(onlineDevices.count * 64 + pendingDevices.count * 58 + 250))))
@@ -376,20 +419,30 @@ struct DeviceLauncherView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(device.model ?? device.serial)
+                    Text(device.model ?? (device.offlineEndpoint != nil ? "网络设备" : "Android 设备"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(MCTheme.textPrimary)
                         .lineLimit(1)
-                    MCPillBadge(device.state == .unauthorized ? "待授权" : device.state.rawValue, tone: .warning)
+                    MCPillBadge(device.state == .offline ? "离线" : device.state == .unauthorized ? "待授权" : device.state.rawValue, tone: .warning)
+                        .fixedSize()
                 }
                 Text(device.serial)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(MCTheme.textTertiary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(device.serial)
             }
 
             Spacer(minLength: 4)
 
+            if session.canRemoveConnection(device) {
+                Button("移除") { removeConnections([device]) }
+                    .buttonStyle(MCButtonStyle(.destructiveOutline, compact: true))
+                    .fixedSize()
+                    .disabled(!session.canStartCleanup)
+                    .help("仅移除此离线连接，保留设备配置和配对信息")
+            }
             Button("详情") {
                 showWindow(.details(device))
             }

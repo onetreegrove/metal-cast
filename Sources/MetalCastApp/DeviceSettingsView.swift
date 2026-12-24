@@ -151,7 +151,7 @@ struct ProjectionTargetEditor: View {
             ProjectionFieldsView(base: baseline, patch: Binding(get: { draft.link.custom }, set: { value in
                 edit { $0.link.custom = value }
             }), source: "方案", protected: draft.protected, encoders: session.videoEncoders[device.id],
-                usesMuMuPacing: isMuMu)
+                usesMuMuPacing: isMuMu, wireless: device.isRemoteVideoTransport)
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(MCTheme.warning) }
             if !validTarget { Text("设备状态已变化，请刷新后重新打开设置。").font(.caption).foregroundStyle(MCTheme.warning) }
             Divider()

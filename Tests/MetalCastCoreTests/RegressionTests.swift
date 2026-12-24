@@ -126,6 +126,121 @@ struct RegressionTests {
         #expect(!mirror.inputAllowed && !mirror.playbackControl.ready)
     }
 
+    @Test("Wireless mode acknowledges audio and video separately and excludes fragmented reports")
+    func wirelessFeedback() async throws {
+        let mirror = ScrcpyConnection(port: 0, audioEnabled: true, controlEnabled: false, feedback: .wireless)
+        defer { mirror.stop() }
+        let port = try await mirror.startListening()
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: port)
+        let video = ADBSocketConnection(endpoint: endpoint)
+        let audio = ADBSocketConnection(endpoint: endpoint)
+        defer { video.close(); audio.close() }
+        try await video.connect(timeout: 2)
+        try await audio.connect(timeout: 2)
+        try await video.writeAll(Data(repeating: 0, count: 80) + Data([0x80, 0x4d, 0x43, 1, 1]))
+        try await video.writeAll(Data([24, 1, 24, 0, 0x16, 0xe3, 0x60]))
+        mirror.setMuMuCapturePaused(true)
+        try await video.writeAll(Data([0x40]) + Data(repeating: 0, count: 10) + Data([1, 42]))
+        try await video.writeAll(Data([0x21, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 1, 42]))
+        #expect(try await video.readExact(9, timeout: 2) == Data([1, 1, 2, 3, 4, 5, 6, 7, 8]))
+        let report = try #require(mirror.wirelessReport)
+        #expect(report.peakAckMs == 280 && report.outstanding == 1)
+        #expect(report.fpsLimit == 24 && report.bitrate == 1_500_000)
+        mirror.onAudioData = { data in #expect(data == Data([1, 2, 3, 4])) }
+        mirror.onOpusData = { _ in Issue.record("PCM forwarded to Opus decoder") }
+        try await audio.writeAll(Data([0, 114, 97, 119]) + Data(repeating: 0, count: 11) + Data([4, 1, 2, 3, 4]))
+        #expect(try await video.readExact(1, timeout: 2) == Data([4]))
+        #expect(mirror.audioCodec == .pcm)
+        #expect(!mirror.inputAllowed && !mirror.playbackControl.ready)
+    }
+
+    @Test("Wireless audio routes only complete Opus media packets to the decoder")
+    func wirelessOpus() async throws {
+        let mirror = ScrcpyConnection(port: 0, audioEnabled: true, controlEnabled: false, feedback: .wireless)
+        defer { mirror.stop() }
+        let port = try await mirror.startListening()
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: port)
+        let video = ADBSocketConnection(endpoint: endpoint)
+        let audio = ADBSocketConnection(endpoint: endpoint)
+        defer { video.close(); audio.close() }
+        try await confirmation("Exactly one compressed packet") { received in
+            mirror.onAudioData = { _ in Issue.record("Opus forwarded to PCM player") }
+            mirror.onOpusData = { data in
+                #expect(data == Data([0xfc, 0xff, 0xfe]))
+                received()
+            }
+            try await video.connect(timeout: 2)
+            try await audio.connect(timeout: 2)
+            try await audio.writeAll(Data("op".utf8))
+            try await audio.writeAll(Data("us".utf8) + Data([0x40]) + Data(repeating: 0, count: 10) + Data([1, 42]))
+            try await audio.writeAll(Data(repeating: 0, count: 11) + Data([3, 0xfc, 0xff]))
+            try await audio.writeAll(Data([0xfe]))
+            #expect(try await video.readExact(1, timeout: 2) == Data([4]))
+        }
+        #expect(mirror.audioCodec == .opus)
+    }
+
+    @Test("Wireless drag coalescing preserves final coordinates, contacts and gesture boundaries")
+    func wirelessDrag() {
+        func touch(_ x: Int32, _ action: ControlMessage.TouchAction = .move, id: UInt64 = 1,
+                   width: UInt16 = 720) -> ControlMessage {
+            .injectTouch(action: action, pointerId: id, position: .init(x: x, y: 20),
+                         resolution: .init(width: width, height: 1600))
+        }
+        var buffer = WirelessDragBuffer()
+        let now = DispatchTime.now()
+        func offer(_ message: ControlMessage, manual: Bool = true) -> Data? {
+            buffer.offer(message, manual: manual, now: now, congested: true)
+        }
+        #expect(offer(touch(0, .down)) == touch(0, .down).serialize())
+        #expect(offer(touch(1)) == touch(1).serialize())
+        for x: Int32 in 2...500 { #expect(offer(touch(x)) == nil) }
+        #expect(offer(touch(501, .up)) == touch(500).serialize() + touch(501, .up).serialize())
+        #expect(buffer.deadline == nil)
+        #expect(offer(touch(1)) == touch(1).serialize())
+        #expect(offer(touch(2)) == nil)
+        #expect(offer(touch(3, id: 2)) == touch(2).serialize() + touch(3, id: 2).serialize())
+        #expect(offer(touch(4, id: 2)) == nil)
+        #expect(offer(touch(5, id: 2, width: 800)) == touch(4, id: 2).serialize() + touch(5, id: 2, width: 800).serialize())
+        #expect(offer(touch(6, id: 2, width: 800)) == nil)
+        #expect(offer(.getClipboard) == touch(6, id: 2, width: 800).serialize() + ControlMessage.getClipboard.serialize())
+        for x: Int32 in 1...5 { #expect(offer(touch(x), manual: false) == touch(x).serialize()) }
+        #expect(offer(touch(7)) == touch(7).serialize())
+        #expect(offer(touch(8)) == nil)
+        #expect(buffer.drain(now: now + .milliseconds(20), congested: true) == nil)
+        #expect(buffer.drain(now: now + .milliseconds(34), congested: true) == touch(8).serialize())
+        #expect(buffer.drain(now: now + .milliseconds(70), congested: true) == nil)
+    }
+
+    @Test("Wireless drag delivers its last move over the socket even before finger up",
+          arguments: [ScrcpyConnection.Feedback.wireless, .muMu])
+    func wirelessDragSocket(_ mode: ScrcpyConnection.Feedback) async throws {
+        let mirror = ScrcpyConnection(port: 0, audioEnabled: false, feedback: mode)
+        defer { mirror.stop() }
+        let port = try await mirror.startListening()
+        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: port)
+        let video = ADBSocketConnection(endpoint: endpoint)
+        let control = ADBSocketConnection(endpoint: endpoint)
+        defer { video.close(); control.close() }
+        try await video.connect(timeout: 2)
+        try await control.connect(timeout: 2)
+        for _ in 0..<100 where !mirror.playbackControl.ready {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(mirror.playbackControl.ready)
+        func touch(_ action: ControlMessage.TouchAction, _ x: Int32) -> ControlMessage {
+            .injectTouch(action: action, pointerId: 1, position: .init(x: x, y: 20),
+                         resolution: .init(width: 720, height: 1600))
+        }
+        let first = [touch(.down, 1), touch(.move, 2), touch(.move, 3)]
+        for event in first { mirror.sendControlMessage(event, coalesceMove: true) }
+        let expected = first.reduce(into: Data()) { $0.append($1.serialize()) }
+        #expect(try await control.readExact(expected.count, timeout: 2) == expected)
+        let up = touch(.up, 3)
+        mirror.sendControlMessage(up, coalesceMove: true)
+        #expect(try await control.readExact(up.serialize().count, timeout: 2) == up.serialize())
+    }
+
     @Test("Control reaches the loopback peer while video processing is blocked")
     func videoBackpressure() async throws {
         let mirror = ScrcpyConnection(port: 0, audioEnabled: false)

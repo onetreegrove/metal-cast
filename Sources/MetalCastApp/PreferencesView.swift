@@ -288,8 +288,8 @@ public struct PreferencesView: View {
         MCCard(padding: 14) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    sectionTitle("投屏配置清理")
-                    note("检查已离线或不再使用的设备，仅清理本机保存的配置。")
+                    sectionTitle("清理历史设备配置")
+                    note("按最后在线时间筛选未连接设备，清理本机历史和投屏配置。")
                 }
                 Spacer(minLength: 0)
                 Button("检查并清理…") { showingCleanup = true }

@@ -287,11 +287,15 @@ public actor ADBManager {
     /// Disconnects a Wi-Fi device
     public func disconnectWifi(ip: String, port: Int = 5555) async throws {
         let target = Self.formatEndpointTarget(ip: ip, port: port)
-        _ = try await runCommand(
+        let result = try await runCommand(
             args: ["disconnect", target],
             timeout: 3.0,
             timeoutMessage: "断开无线设备 \(target) 超时"
         )
+        guard result.exitCode == 0 else {
+            let detail = result.stderr.isEmpty ? result.stdout : result.stderr
+            throw ADBError.commandFailed("断开 \(target) 失败，\(detail)")
+        }
     }
 
     /// Discovers nearby wireless ADB devices via mDNS services

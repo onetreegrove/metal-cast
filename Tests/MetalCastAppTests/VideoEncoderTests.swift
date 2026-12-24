@@ -55,7 +55,8 @@ struct VideoEncoderTests {
         shift 2
         echo "$*" >> commands
         case "$*" in
-          *get-serialno*) echo encoder-test ;;
+          *get-serialno*) if [ -f wifi ]; then echo 192.0.2.17:5555; else echo encoder-test; fi ;;
+          *ro.build.version.sdk*) cat sdk ;;
           *"pm path"*) if [ -e mumu ]; then echo package:/system/priv-app/nemu-cloner/nemu-cloner.apk; fi ;;
           *list_encoders=true)
             if [ -e slow ]; then sleep 0.2; fi
@@ -64,8 +65,10 @@ struct VideoEncoderTests {
             echo '    --video-codec=h264 --video-encoder=OMX.google.h264.encoder'
             if [ "$2" = 8 ]; then echo '    --video-codec=h265 --video-encoder=c2.android.hevc.encoder'; fi
             ;;
+          *"reverse localabstract:"*)
+            for arg do case "$arg" in tcp:*) echo "${arg#tcp:}" >> ports ;; esac; done ;;
           *video_codec=h265*) echo '[server] ERROR: Capture/encoding error: java.lang.IllegalArgumentException: null' >&2; exit 1 ;;
-          *video_codec=h264*) echo '[server] ERROR: MediaCodec$CodecException: ERROR_INSUFFICIENT_RESOURCE' >&2; exit 1 ;;
+          *video_codec=h264*) if [ -f stream ]; then exec sleep 30; fi; echo '[server] ERROR: MediaCodec$CodecException: ERROR_INSUFFICIENT_RESOURCE' >&2; exit 1 ;;
           *" push "*) if [ -f stalled ]; then exec /bin/sleep 4; fi; exit 0 ;;
           *" shell rm "*|*" reverse "*) exit 0 ;;
           *) exit 1 ;;
@@ -179,6 +182,48 @@ struct VideoEncoderTests {
         }
     }
 
+    @Test("Wireless preflight keeps settings, prioritizes MuMu, and only retries stock once")
+    func wirelessPreflight() async throws {
+        try await withManager { manager, dir in
+            let wifi = ADBDevice(serial: "192.0.2.17:5555", state: .device, transportId: "7")
+            try Data().write(to: dir.appendingPathComponent("wifi"))
+            let sdk = dir.appendingPathComponent("sdk")
+            try Data("28".utf8).write(to: sdk)
+            manager.applyDeviceList([wifi], generation: 2)
+            manager.selectedDevice = wifi
+            manager.options.applyPreset(.smooth)
+            let original = manager.options
+            manager.startOrFocus(device: wifi)
+            let legacy = try #require(manager.session(for: wifi))
+            #expect(await legacy.prepareVideoCodec())
+            #expect(legacy.feedback == .none && legacy.options.selectedFps == 120)
+            legacy.stop()
+            await legacy.cleanupTask?.value
+
+            try Data("33".utf8).write(to: sdk)
+            manager.startOrFocus(device: wifi)
+            let first = try #require(manager.session(for: wifi))
+            #expect(await first.prepareVideoCodec())
+            #expect(first.usesWirelessPacing && !first.usesMuMuPacing)
+            #expect(first.options.selectedFps == 60 && first.options.selectedBitrate == 8_000_000)
+            #expect(first.options.selectedResolution == original.selectedResolution && manager.options == original)
+            first.serverFailed("GL capture unavailable")
+            await first.cleanupTask?.value
+            let retry = try #require(manager.session(for: wifi))
+            #expect(await retry.prepareVideoCodec())
+            #expect(retry.wirelessFallback && retry.feedback == .none)
+            #expect(retry.options == first.options)
+            retry.serverFailed("failed")
+            await retry.cleanupTask?.value
+            #expect(manager.sessions.isEmpty)
+            try Data().write(to: dir.appendingPathComponent("mumu"))
+            manager.startOrFocus(device: wifi)
+            let emulator = try #require(manager.session(for: wifi))
+            #expect(await emulator.prepareVideoCodec())
+            #expect(emulator.feedback == .muMu && !emulator.usesWirelessPacing)
+        }
+    }
+
     @Test("Unknown inventory allows the requested codec and does not poison subsequent probes")
     func unknownInventory() async throws {
         try await withManager { manager, dir in
@@ -240,6 +285,84 @@ struct VideoEncoderTests {
         #expect(VideoEncoderFailure.classify("[server] ERROR: Video encoder failed") == .encoding)
         #expect(VideoEncoderFailure.classify("[server] ERROR: Audio encoding failed\nandroid.media.MediaCodec$CodecException: ERROR_INSUFFICIENT_RESOURCE") == nil)
         #expect(VideoEncoderFailure.classify("[server] INFO: Applying video encoder constraints") == nil)
+    }
+
+    @Test("A lost Wi-Fi stream reopens once on its original transport with bounded settings",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"),
+          arguments: ["wireless", "muMu", "stop", "generation", "automation", "permissions"])
+    func streamRecovery(_ scenario: String) async throws {
+        _ = NSApplication.shared
+        try await withManager(render: true) { manager, dir in
+            let wifi = ADBDevice(serial: "192.0.2.17:5555", state: .device, transportId: "7")
+            for flag in ["wifi", "stream"] + (scenario == "muMu" ? ["mumu"] : []) {
+                try Data().write(to: dir.appendingPathComponent(flag))
+            }
+            try Data("33".utf8).write(to: dir.appendingPathComponent("sdk"))
+            manager.applyDeviceList([wifi], generation: 3)
+            let profile = MirrorLaunchOptions(selectedFps: 60, selectedBitrate: 8_000_000,
+                isAudioEnabled: false, stayAwake: false, clipboardSyncEnabled: false, keyMapEnabled: false)
+            manager.preferences.save(profile, for: wifi)
+            var sockets = [ADBSocketConnection]()
+            defer { sockets.forEach { $0.close() } }
+            @MainActor func wait(_ ready: @MainActor () -> Bool) async throws {
+                let deadline = ContinuousClock.now + .seconds(8)
+                while !ready(), .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+                try #require(ready(), "Session state: \(manager.failures)")
+            }
+            func ports() -> [UInt16] {
+                let list = try? String(contentsOf: dir.appendingPathComponent("ports"), encoding: .utf8)
+                return list?.split(separator: "\n").compactMap { UInt16($0) } ?? []
+            }
+            @MainActor func start(_ index: Int) async throws -> MirrorSession {
+                try await wait { ports().count > index }
+                let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: ports()[index])
+                let video = ADBSocketConnection(endpoint: endpoint)
+                let control = ADBSocketConnection(endpoint: endpoint)
+                sockets += [video, control]
+                try await video.connect(timeout: 2)
+                try await control.connect(timeout: 2)
+                let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                    .appendingPathComponent("MetalCastMediaTests/Fixtures/1.h264")
+                let frame = try Data(contentsOf: fixture)
+                var packet = Data(repeating: 0, count: 88)
+                withUnsafeBytes(of: UInt32(frame.count).bigEndian) { packet.append(contentsOf: $0) }
+                try await video.writeAll(packet + frame)
+                let mirror = try #require(manager.session(for: wifi))
+                try await wait { mirror.canControl }
+                return mirror
+            }
+            manager.startOrFocus(device: wifi)
+            let first = try await start(0)
+            #expect(first.recoveryScreenOff == nil)
+            if scenario == "automation" {
+                first.setAutoClickActive(true)
+                sockets[0].close()
+                try await wait { manager.sessions.isEmpty }
+                #expect(ports().count == 1)
+                return
+            }
+            if ["generation", "stop", "permissions"].contains(scenario) {
+                try #require(manager.recoverStream(first))
+                if scenario == "generation" { manager.applyDeviceList([wifi], generation: 4) }
+                else if scenario == "permissions" { manager.preferences.setProtection(true, serial: wifi.serial) }
+                else { first.requestUserStop() }
+                await first.cleanupTask?.value
+                #expect(manager.sessions.isEmpty && ports().count == 1)
+                return
+            }
+            let original = try #require(first.connection)
+            sockets[0].close()
+            let second = try await start(1)
+            #expect(original.disconnectReason == .video)
+            #expect(second.id != first.id && second.feedback == first.feedback)
+            #expect(second.recoveryScreenOff == false)
+            #expect(second.options.selectedFps == 30 && second.options.selectedBitrate == 2_000_000)
+            #expect(manager.preferences.load(for: wifi) == profile)
+            sockets[3].close()
+            try await wait { manager.sessions.isEmpty }
+            #expect(manager.failures[wifi.id]?.contains("控制通道") == true)
+            #expect(ports().count == 2)
+        }
     }
 
     @Test("A recovered scrcpy warning cannot override a later disconnect or restart the session")

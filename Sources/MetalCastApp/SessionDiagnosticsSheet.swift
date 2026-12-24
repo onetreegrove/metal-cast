@@ -83,15 +83,19 @@ struct SessionDiagnosticsSheet: View {
         else { control = (mirror.ownsClipboard ? "已连接 · 剪贴板焦点" : "已连接", .success) }
 
         let display = mirror.displayID == 0 ? "主屏幕" : "MuMu 应用屏"
-        let limits = mirror.usesMuMuPacing
+        let limits = mirror.usesMuMuPacing || mirror.usesWirelessPacing
             ? " · 自适应上限 \(mirror.options.selectedFps) fps / \(Double(mirror.options.selectedBitrate) / 1_000_000) Mbps"
             : ""
+        let wireless = mirror.usesWirelessPacing ? mirror.connection?.wirelessReport : nil
+        let delay = wireless.map { " · 回执峰值 \($0.peakAckMs) ms · 待确认 \($0.outstanding) 帧" } ?? ""
+        let target = wireless.map { " · 无线自适应 \($0.fpsLimit) fps / \(ProjectionValues(bitrate: UInt32($0.bitrate)).rateTitle)" } ?? limits
         let inactive = !active || flow == .idle
         let decoded = flow == .flowing || flow == .presenting
         return [
-            .init(id: 1, title: "1. ADB 传输通道", detail: online ? transport : "连接已变化", tone: online ? .success : .danger),
+            .init(id: 1, title: "1. ADB 传输通道", detail: online ? transport + delay : "连接已变化",
+                  tone: !online ? .danger : (!inactive && (wireless?.peakAckMs ?? 0) >= 250 ? .warning : .success)),
             .init(id: 2, title: "2. Android 用户空间", detail: active ? spaceText : "已停止", tone: active ? spaceTone : .neutral),
-            .init(id: 3, title: "3. 目标显示屏幕", detail: active ? "\(display) #\(mirror.displayID)\(limits)" : "已停止", tone: .neutral),
+            .init(id: 3, title: "3. 目标显示屏幕", detail: active ? "\(display) #\(mirror.displayID)\(target)" : "已停止", tone: .neutral),
             .init(id: 4, title: "4. VideoToolbox 解码", detail: "\(t.codecName) · 收包 \(age(progress.video)) · 解码 \(age(progress.decoded))",
                   tone: inactive ? .neutral : (decoded ? .success : .warning)),
             .init(id: 5, title: "5. Metal 画面呈现", detail: "最近呈现 \(age(progress.presented))",
@@ -108,6 +112,12 @@ struct SessionDiagnosticsSheet: View {
         case .decoding: return "近期收到视频数据，尚未检测到对应解码输出。可尝试降低画质或更换编码。"
         case .presenting: return "近期有解码输出，尚未检测到画面呈现。请先确认窗口可见且未最小化。"
         case .flowing: break
+        }
+        if let report = mirror.connection?.wirelessReport {
+            let rate = mirror.liveTelemetry.bitrateMbps.formatted(.number.precision(.fractionLength(2)))
+            let audio = mirror.connection?.audioCodec.map { " · 音频 " + $0.rawValue } ?? ""
+            return "视频实收 \(rate) Mbps\(audio)。帧回执包含采集、编码、传输和客户端处理。" +
+                (report.peakAckMs >= 250 ? " 当前延迟较高，建议靠近路由器或改用 USB。" : "")
         }
         if mirror.options.readOnlyMode { return "画面正在更新。只读模式已关闭输入，如需控制请修改设备设置。" }
         if !mirror.canControl { return "画面正在更新，控制通道尚未就绪。" }

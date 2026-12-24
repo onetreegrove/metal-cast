@@ -19,6 +19,13 @@ public final class SessionManager: ObservableObject {
     @Published public var discoveredWirelessDevices: [DiscoveredWirelessDevice] = []
     @Published public var isScanningWireless = false
     @Published public var isPairingWireless = false
+    @Published private(set) var wirelessConnectionCount = 0
+    enum CleanupOperation { case connections, history }
+    @Published var cleanupOperation: CleanupOperation?
+    @Published var connectionCleanupMessage: String?
+    var canStartCleanup: Bool {
+        !terminating && cleanupOperation == nil && wirelessConnectionCount == 0 && !isPairingWireless && !isSwitchingWireless
+    }
     var isSwitchingWireless: Bool { switchingSerial != nil }
     @Published private(set) var wirelessScanFailed = false
     private var wirelessScan: Task<[DiscoveredWirelessDevice], Never>?
@@ -83,6 +90,8 @@ public final class SessionManager: ObservableObject {
     private enum PendingRestartTarget {
         case fullDevice
         case retryH264(VideoEncoderFailure)
+        case retryStockServer
+        case recoverStream
     }
     private var pendingRestarts: [UUID: PendingRestartTarget] = [:]
     @Published private(set) var videoEncoders: [ADBDevice.ID: VideoEncoders] = [:]
@@ -139,6 +148,7 @@ public final class SessionManager: ObservableObject {
         return (trimmed as NSString).abbreviatingWithTildeInPath
     }
 
+    let deviceHistory: DeviceHistoryStore
     private let wirelessEndpointStore: WirelessEndpointStore
     private var deviceTracker: ADBDeviceTracker?
     private var trackingTask: Task<Void, Never>?
@@ -147,6 +157,7 @@ public final class SessionManager: ObservableObject {
     init(defaults: UserDefaults = .standard, clipboard: ClipboardManager? = nil, appService: ADBManager = .shared,
          workspaces: DeviceWorkspaceCoordinator? = nil,
          launcher: @escaping @MainActor (MirrorSession) async -> Void = { await $0.launch() }) {
+        self.deviceHistory = DeviceHistoryStore(defaults: defaults)
         self.preferences = MirrorPreferenceStore(defaults: defaults)
         self.appService = appService
         self.workspaces = workspaces ?? DeviceWorkspaceCoordinator()
@@ -326,6 +337,30 @@ public final class SessionManager: ObservableObject {
         return true
     }
 
+    func retryWithStockServer(_ mirror: MirrorSession) -> Bool {
+        guard mirror.isCurrent, mirror.phase == .starting, !mirror.hasReceivedFirstFrame,
+              mirror.usesWirelessPacing, !mirror.wirelessFallback, !terminating else { return false }
+        mirror.stop()
+        pendingRestarts[mirror.id] = .retryStockServer
+        mirror.objectWillChange.send()
+        objectWillChange.send()
+        return true
+    }
+
+    /// Reuse the existing cleanup and cancellation path. The transport must
+    /// remain online continuously. Never resume a recording, script or mic.
+    func recoverStream(_ mirror: MirrorSession) -> Bool {
+        guard !terminating, mirror.isCurrent, mirror.isStreaming,
+              mirror.device.isRemoteVideoTransport, mirror.device.transportId != nil,
+              mirror.recoveryScreenOff == nil, !mirror.isRecordingVideo, !mirror.autoClickActive,
+              !mirror.options.isAudioEnabled || mirror.options.audioSource != .mic else { return false }
+        mirror.stop()
+        pendingRestarts[mirror.id] = .recoverStream
+        mirror.objectWillChange.send()
+        objectWillChange.send()
+        return true
+    }
+
     func hasPendingRestart(_ mirror: MirrorSession) -> Bool { pendingRestarts[mirror.id] != nil }
 
     func cancelRestart(_ mirror: MirrorSession) {
@@ -500,7 +535,8 @@ public final class SessionManager: ObservableObject {
     }
 
     private func startOrFocus(device: ADBDevice,
-                              retry: (previous: MirrorSession, reason: VideoEncoderFailure)?) {
+                              retry: (previous: MirrorSession, reason: VideoEncoderFailure?, stock: Bool)?,
+                              recovering: Bool = false) {
         guard !terminating else { return }
         if let existing = sessions[device.id] {
             latestFocusRequest = existing.id
@@ -520,11 +556,13 @@ public final class SessionManager: ObservableObject {
         if let previous = retry?.previous {
             guard !needsStop(previous, for: settings) else { return }
             settings = previous.options
-            settings.selectedCodec = "h264"
+            if retry?.reason != nil { settings.selectedCodec = "h264" }
         }
+        let recoveryScreenOff = recovering ? retry?.previous.isScreenOffState : retry?.previous.recoveryScreenOff
         let mirror = MirrorSession(device: device, generation: generation, options: settings,
                                    initiallyMuted: retry?.previous.isAudioMuted ?? (autoMuteAdditionalWindows && !sessions.isEmpty),
-                                   owner: self, retryReason: retry?.reason)
+                                   owner: self, retryReason: retry?.reason, wirelessFallback: retry?.stock ?? false,
+                                   recoveryScreenOff: recoveryScreenOff)
         failures[device.id] = nil
         if retry == nil || latestFocusRequest == retry?.previous.id { latestFocusRequest = mirror.id }
         sessions[device.id] = mirror
@@ -604,7 +642,16 @@ public final class SessionManager: ObservableObject {
                     startOrFocus(device: mirror.device)
                 }
             case .retryH264(let reason):
-                startOrFocus(device: mirror.device, retry: (mirror, reason))
+                startOrFocus(device: mirror.device, retry: (mirror, reason, mirror.wirelessFallback))
+            case .retryStockServer:
+                startOrFocus(device: mirror.device, retry: (mirror, mirror.retryReason, true))
+            case .recoverStream:
+                let current = preferences.load(for: mirror.device)
+                guard isOnline(mirror.device), !needsStop(mirror, for: current),
+                      current.isAudioEnabled == mirror.options.isAudioEnabled,
+                      current.audioSource == mirror.options.audioSource else { return }
+                startOrFocus(device: mirror.device, retry: (mirror, mirror.retryReason, mirror.wirelessFallback),
+                             recovering: true)
             }
         }
     }
@@ -623,6 +670,7 @@ public final class SessionManager: ObservableObject {
 
     func stopAllAndAwaitCleanup(timeout: TimeInterval = 2) async {
         terminating = true
+        deviceHistory.update(from: devices, to: [])
         discardEncoderProbes(except: [])
         clipboard.setOwner(nil)
         let deadline = ContinuousClock.now + .seconds(timeout)
@@ -659,6 +707,16 @@ public final class SessionManager: ObservableObject {
             }
         } catch {
             self.statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Keep tracker revisions authoritative. Without a tracker, accept the verified CLI list.
+    func refreshAfterDisconnect(_ verified: [ADBDevice], generation expected: UInt64?) async throws {
+        if let tracker = deviceTracker {
+            _ = try await tracker.refreshOnce()
+            _ = applySnapshot(await tracker.snapshot)
+        } else if generation == expected {
+            applyDeviceList(verified, generation: expected)
         }
     }
 
@@ -720,6 +778,7 @@ public final class SessionManager: ObservableObject {
         preferences.muMuDevices = previousMuMu.filter { retained.contains($0.key) }
         appLists = appLists.filter { online.contains($0.key) }
         self.generation = generation
+        deviceHistory.update(from: devices, to: list)
         self.devices = list
         syncTaskPanels()
         workspaces.syncConnectedDevices(list)
@@ -848,6 +907,9 @@ public final class SessionManager: ObservableObject {
 
     func connectWireless(_ endpoint: WirelessEndpoint, tls: Bool = false) async -> WirelessConnectionResult {
         guard !Task.isCancelled else { return .failed("已取消连接") }
+        guard cleanupOperation == nil else { return .failed("正在清理设备，请稍后再试") }
+        wirelessConnectionCount += 1
+        defer { wirelessConnectionCount -= 1 }
         let target = ADBManager.formatEndpointTarget(ip: endpoint.ip, port: endpoint.port)
         statusMessage = "正在通过 Wi-Fi 连接 \(target) ..."
         do {
@@ -879,6 +941,7 @@ public final class SessionManager: ObservableObject {
 
     public func pairAndConnectWirelessDevice(address: String, code: String) async -> WirelessPairOutcome {
         guard !Task.isCancelled else { return .failed("已取消无线配对") }
+        guard cleanupOperation == nil else { return .failed("正在清理设备，请稍后再试") }
         guard !isPairingWireless else {
             return .failed("当前已有无线配对任务正在进行中，请稍候")
         }
@@ -1009,10 +1072,11 @@ public final class SessionManager: ObservableObject {
 
     /// A cancelled confirmation or a changed transport produces no feedback.
     func switchToWireless(_ device: ADBDevice, confirm: ([MirrorSession]) -> Bool) async -> WirelessConnectionResult? {
+        guard cleanupOperation == nil else { return .failed("正在清理设备，请稍后再试") }
         let mirrors = sessions(for: device)
         let expectedGeneration = generation
         func canSwitch() -> Bool {
-            !Task.isCancelled && !terminating && !isSwitchingWireless && !device.isWifi && isOnline(device)
+            !Task.isCancelled && !terminating && cleanupOperation == nil && !isSwitchingWireless && !device.isWifi && isOnline(device)
                 && !packageOperations.contains(device.id) && generation == expectedGeneration
                 && !mirrors.contains(where: { $0.phase == .stopping })
         }

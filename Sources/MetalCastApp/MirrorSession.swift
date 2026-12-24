@@ -2,6 +2,7 @@ import AppKit
 import CoreMedia
 import MetalCastCore
 import MetalCastMedia
+import OSLog
 
 public struct LiveStreamTelemetry: Equatable, Sendable {
     public var fps: Double = 0
@@ -139,6 +140,12 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     private var startupLog = ServerStartupLog()
     let retryReason: VideoEncoderFailure?
+    let wirelessFallback: Bool
+    /// Nil on normal launches. Recovery keeps the live physical display state.
+    let recoveryScreenOff: Bool?
+    private static let networkLog = Logger(subsystem: "com.justonetree.MetalCast", category: "MirrorTransport")
+    private(set) var feedback = ScrcpyConnection.Feedback.none
+    var usesWirelessPacing: Bool { feedback == .wireless }
     private(set) var codecNotice: String?
     private let adb: ADBManager
     private var audioStatus = "关闭"
@@ -178,7 +185,9 @@ final class MirrorSession: ObservableObject, Identifiable {
 
     init(device: ADBDevice, generation: UInt64?, options: MirrorLaunchOptions,
          initiallyMuted: Bool, owner: SessionManager,
-         retryReason: VideoEncoderFailure? = nil) {
+         retryReason: VideoEncoderFailure? = nil, wirelessFallback: Bool = false, recoveryScreenOff: Bool? = nil) {
+        self.recoveryScreenOff = recoveryScreenOff
+        self.wirelessFallback = wirelessFallback
         self.adb = owner.appService
         self.retryReason = retryReason
         self.device = device
@@ -226,7 +235,11 @@ final class MirrorSession: ObservableObject, Identifiable {
     func focusChanged(isKey: Bool) { owner?.focusChanged(self, isKey: isKey) }
 
     static func resolveServerPath(muMu: Bool = false) -> String? {
-        let resource = muMu ? "mumu-server.jar" : "scrcpy-server"
+        resolveServerPath(feedback: muMu ? .muMu : .none)
+    }
+
+    static func resolveServerPath(feedback: ScrcpyConnection.Feedback) -> String? {
+        let resource = feedback.serverResource
         let candidates: [String?] = [
             Bundle.main.resourcePath.map { "\($0)/\(resource)" },
             Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/\(resource)").path,
@@ -342,14 +355,19 @@ final class MirrorSession: ObservableObject, Identifiable {
     /// Probe in parallel, but choose the device's profile before negotiating its codec.
     func prepareVideoCodec() async -> Bool {
         guard isCurrent, let owner else { return false }
-        async let muMu = detectMuMu()
-        statusMessage = "正在检测设备视频编码器…"
+        async let mode = detectFeedback()
+        statusMessage = recoveryScreenOff == nil ? "正在检测设备视频编码器…" : "投屏连接已中断，正在重新连接…"
         let encoders = retryReason == nil ? await owner.detectVideoEncoders(for: device) : nil
-        let useMuMu = await muMu
+        let selectedMode = await mode
         guard isCurrent, !Task.isCancelled else { return false }
-        if useMuMu {
+        guard let selectedMode else {
+            stop(failure: "无线 ADB 未响应，自动重连失败，请检查网络")
+            return false
+        }
+        feedback = selectedMode
+        if selectedMode == .muMu {
             owner.recognizeMuMu(device)
-            if retryReason == nil {
+            if retryReason == nil && recoveryScreenOff == nil {
                 options = owner.preferences.load(for: device)
                 liveOptions = options
                 playbackVolume = options.audioVolume
@@ -359,6 +377,13 @@ final class MirrorSession: ObservableObject, Identifiable {
             displayFollower = MuMuDisplayFollower(session: self, adb: adb)
             desktopCopyID = UUID()
             options = options.muMuBudget
+        } else if usesWirelessPacing {
+            options = options.wirelessBudget
+        }
+        if recoveryScreenOff != nil {
+            // Reconnect at a conservative rate, without editing the saved profile.
+            options.selectedBitrate = min(options.selectedBitrate, 2_000_000)
+            options.selectedFps = min(options.selectedFps == 0 ? 30 : options.selectedFps, 30)
         }
         if let retryReason {
             codecNotice = retryReason.fallbackNotice
@@ -371,6 +396,12 @@ final class MirrorSession: ObservableObject, Identifiable {
             options.selectedCodec = resolved
         }
         if options.selectedCodec == "auto" { options.selectedCodec = "h264" }
+        if wirelessFallback {
+            codecNotice = [codecNotice, "无线自适应服务启动失败，已切换到兼容模式。"].compactMap { $0 }.joined(separator: " ")
+        }
+        if recoveryScreenOff != nil {
+            codecNotice = ["投屏连接曾中断，已临时降低传输上限。", codecNotice].compactMap { $0 }.joined(separator: " ")
+        }
         liveOptions.selectedCodec = options.selectedCodec
         liveTelemetry = LiveStreamTelemetry(codecName: VideoEncoders.name(options.selectedCodec))
         statusMessage = codecNotice ?? "正在初始化投屏服务…"
@@ -392,20 +423,48 @@ final class MirrorSession: ObservableObject, Identifiable {
         finishStartupIfReady()
     }
 
+    private func streamInterrupted(_ detail: String, recoverable: Bool = true) {
+        guard isCurrent else { return }
+        guard isStreaming else { serverFailed(detail); return }
+        let age = liveTelemetry.elapsedSeconds
+        let fps = Int(liveTelemetry.fps.rounded())
+        let peak = connection?.wirelessReport?.peakAckMs ?? -1
+        let mode = String(describing: feedback)
+        // Only transport metadata. Do not log device IDs, screen data or input.
+        Self.networkLog.error("Stream ended mode=\(mode, privacy: .public) age=\(age) fps=\(fps) peakAckMs=\(peak) reason=\(detail, privacy: .public)")
+        if recoverable, owner?.recoverStream(self) == true { return }
+        let suffix = recoveryScreenOff == nil ? "" : "，自动重连后再次中断"
+        stop(failure: detail + suffix)
+    }
+
     func serverFailed(_ detail: String) {
         guard isCurrent else { return }
         let failure = hasReceivedFirstFrame ? nil : startupLog.videoFailure
         if let failure, owner?.retryWithH264(self, reason: failure) == true { return }
+        if owner?.retryWithStockServer(self) == true { return }
         let prefix = hasReceivedFirstFrame ? "" : (retryReason?.fallbackNotice ?? "")
         stop(failure: prefix + (failure?.message(codec: options.selectedCodec) ?? detail))
     }
 
-    private func detectMuMu() async -> Bool {
-        guard device.transportId != nil else { return false }
+    private func detectFeedback() async -> ScrcpyConnection.Feedback? {
+        guard device.transportId != nil else { return ScrcpyConnection.Feedback.none }
+        if wirelessFallback && recoveryScreenOff == nil { return ScrcpyConnection.Feedback.none }
         let scoped = adb.scoped { [weak self] device in
             self?.isCurrent == true && self?.device.id == device.id
         }
-        return (try? await scoped.hasMuMuCloner(device, timeout: 3)) == true
+        // After a broken stream require a round trip to Android. A device may
+        // still appear online in adb while Wi-Fi has stopped passing packets.
+        let delays = recoveryScreenOff == nil ? [0] : [300, 900, 1800]
+        for delay in delays {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard isCurrent, !Task.isCancelled else { return nil }
+            guard let muMu = try? await scoped.hasMuMuCloner(device, timeout: 3) else { continue }
+            if muMu { return .muMu }
+            guard !wirelessFallback, (try? await scoped.supportsWirelessVideo(device)) == true,
+                  Self.resolveServerPath(feedback: .wireless) != nil else { return ScrcpyConnection.Feedback.none }
+            return .wireless
+        }
+        return recoveryScreenOff == nil ? ScrcpyConnection.Feedback.none : nil
     }
 
     func launch(presentWindow: Bool = true, powerOn: Bool = true, pushTimeout: TimeInterval = 15) async {
@@ -418,14 +477,13 @@ final class MirrorSession: ObservableObject, Identifiable {
         }
         // Resolve the protocol before uploading. Never send feedback to stock scrcpy.
         guard await prepareVideoCodec() else { return }
-        let useMuMu = usesMuMuPacing
         let launchControl = !options.readOnlyMode
         let launchClipboard = options.clipboardAllowed
         audioStatus = options.isAudioEnabled ? (initiallyMuted ? "静音" : "开启") : "关闭"
 
         do {
             // 1. 推送 scrcpy-server.jar
-            guard let serverLocalPath = Self.resolveServerPath(muMu: useMuMu) else {
+            guard let serverLocalPath = Self.resolveServerPath(feedback: feedback) else {
                 stop(failure: "未找到 scrcpy-server 资源文件")
                 return
             }
@@ -440,9 +498,10 @@ final class MirrorSession: ObservableObject, Identifiable {
             let socketName = String(format: "scrcpy_%08x", scid)
 
             // 2. 构建解码流水线与音频输出
+            let opus = usesWirelessPacing && options.isAudioEnabled ? OpusDecoder() : nil
             var localAudioPlayer: AudioPlayer?
             if options.isAudioEnabled {
-                let player = AudioPlayer()
+                let player = AudioPlayer(lowLatency: usesWirelessPacing)
                 player.volume = playbackVolume
                 player.isMuted = initiallyMuted
                 localAudioPlayer = player
@@ -453,9 +512,14 @@ final class MirrorSession: ObservableObject, Identifiable {
                 port: 0,
                 audioEnabled: options.isAudioEnabled,
                 controlEnabled: launchControl,
-                muMuFeedback: useMuMu
+                feedback: feedback
             )
             if let audioP = localAudioPlayer {
+                if let opus {
+                    connection.onOpusData = { chunk in
+                        opus.enqueue(chunk) { pcm in audioP.enqueue(data: pcm) }
+                    }
+                }
                 connection.onAudioData = { chunk in
                     audioP.enqueue(data: chunk)
                 }
@@ -480,7 +544,8 @@ final class MirrorSession: ObservableObject, Identifiable {
                     if !self.hasReceivedFirstFrame {
                         try? await Task.sleep(for: .milliseconds(350))
                     }
-                    self.serverFailed("连接已中断")
+                    let reason = self.connection?.disconnectReason
+                    self.streamInterrupted(reason?.rawValue ?? "连接已中断", recoverable: reason != .malformedVideo)
                 }
             }
 
@@ -562,9 +627,9 @@ final class MirrorSession: ObservableObject, Identifiable {
                 bitRate: options.selectedBitrate,
                 maxFps: options.selectedFps,
                 control: launchControl,
-                powerOn: powerOn,
+                powerOn: powerOn && recoveryScreenOff == nil,
                 audio: options.isAudioEnabled,
-                audioCodec: "raw",
+                audioCodec: opus == nil ? "raw" : "opus",
                 audioSource: options.audioSource.rawValue,
                 audioDup: options.audioDuplicate && options.audioSource == .output,
                 videoCodec: options.selectedCodec,
@@ -579,7 +644,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.isCurrent else { return }
                         let reason = self.isStreaming ? "投屏服务已退出" : "投屏服务启动失败"
-                        self.serverFailed("\(reason)（退出码 \(code)）")
+                        self.streamInterrupted("\(reason)（退出码 \(code)）")
                     }
                 },
                 onLog: { [weak self] log in
@@ -640,7 +705,7 @@ final class MirrorSession: ObservableObject, Identifiable {
             }
         }
         guard canControl, let connection else { return }
-        if options.screenOffOnStart {
+        if recoveryScreenOff ?? options.screenOffOnStart {
             connection.sendControlMessage(.setScreenPower(on: false)) { [weak self] sent in
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrent else { return }

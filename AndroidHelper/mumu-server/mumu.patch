@@ -88,13 +88,13 @@
  package com.genymobile.scrcpy.opengl;
 
  import com.genymobile.scrcpy.model.Size;
-@@ -36,7 +37,26 @@
+@@ -36,6 +37,27 @@
      private int textureId;
 
      private boolean stopped;
 +    private boolean scheduled;
 +    private com.genymobile.scrcpy.video.FramePacer pacer;
-
++
 +    public void setPacer(com.genymobile.scrcpy.video.FramePacer pacer) {
 +        this.pacer = pacer;
 +    }
@@ -103,30 +103,45 @@
 +        if (stopped) {
 +            return;
 +        }
-+        long delay = pacer.reserve(android.os.SystemClock.elapsedRealtime());
++        // Use a unique monotonic microsecond timestamp through EGL, MediaCodec and the ACK.
++        long ptsUs = System.nanoTime() / 1000;
++        long delay = pacer.reserve(android.os.SystemClock.elapsedRealtime(), ptsUs);
 +        if (delay > 0) {
 +            handler.postDelayed(() -> sample(size), delay);
 +            return;
 +        }
 +        scheduled = false;
-+        render(size);
++        render(size, ptsUs);
 +    }
-+
+
      public OpenGLRunner(OpenGLFilter filter, float[] overrideTransformMatrix) {
          this.filter = filter;
-         this.overrideTransformMatrix = overrideTransformMatrix;
-@@ -173,7 +193,12 @@
+@@ -173,11 +195,16 @@
                  return;
              }
 
 -            render(outputSize);
 +            if (pacer == null) {
-+                render(outputSize);
++                render(outputSize, 0);
 +            } else if (!scheduled) {
 +                scheduled = true;
 +                sample(outputSize);
 +            }
          }, handler);
+     }
+
+-    private void render(Size outputSize) {
++    private void render(Size outputSize, long ptsUs) {
+         GLES20.glViewport(0, 0, outputSize.getWidth(), outputSize.getHeight());
+         GLUtils.checkGlError();
+
+@@ -193,7 +220,7 @@
+
+         filter.draw(textureId, matrix);
+
+-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, surfaceTexture.getTimestamp());
++        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, pacer == null ? surfaceTexture.getTimestamp() : ptsUs * 1000);
+         EGL14.eglSwapBuffers(eglDisplay, eglSurface);
      }
 
 --- a/server/src/main/java/com/genymobile/scrcpy/video/ScreenCapture.java
@@ -217,13 +232,14 @@
      private final CaptureControl captureControl = new CaptureControl();
 
      private VideoConstraints videoConstraints;
+-
+-    public SurfaceEncoder(SurfaceCapture capture, Streamer streamer, Options options) {
 +    private final FramePacer pacer;
 +    private final InputStream feedback;
 +    private long lastSample;
 +    private boolean supportsRate = true;
 +    private int appliedRate;
-
--    public SurfaceEncoder(SurfaceCapture capture, Streamer streamer, Options options) {
++
 +    // Feedback is independent of Android input. Read-only sessions use exactly
 +    // the same flow control without opening a scrcpy control socket.
 +    private void listen() {
@@ -321,16 +337,24 @@
                  int resetReasons = captureControl.consumeReset();
                  if ((resetReasons & CaptureControl.RESET_REASON_TERMINATED) != 0) {
                      break;
-@@ -124,6 +210,8 @@
+@@ -124,6 +210,9 @@
                  boolean mediaCodecStarted = false;
                  boolean captureStarted = false;
                  try {
++                    pacer.resetEncoder();
 +                    appliedRate = pacer.bitrate(videoBitRate);
 +                    format.setInteger(MediaFormat.KEY_BIT_RATE, appliedRate);
                      mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                      surface = mediaCodec.createInputSurface();
 
-@@ -268,6 +356,9 @@
+@@ -262,12 +351,16 @@
+                     boolean isConfig = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                     if (!isConfig) {
+                         // If this is not a config packet, then it contains a frame
++                        pacer.encoded(bufferInfo.presentationTimeUs, SystemClock.elapsedRealtime());
+                         firstFrameSent = true;
+                         consecutiveErrors = 0;
+                     }
 
                      ByteBuffer codecBuffer = codec.getOutputBuffer(outputBufferId);
                      streamer.writePacket(codecBuffer, bufferInfo);
@@ -340,7 +364,7 @@
                  }
              } finally {
                  if (outputBufferId >= 0) {
-@@ -312,14 +403,13 @@
+@@ -312,14 +405,13 @@
          format.setString(MediaFormat.KEY_MIME, videoMimeType);
          format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
          // must be present to configure the encoder, but does not impact the actual frame rate, which is variable
@@ -357,7 +381,7 @@
          if (Build.VERSION.SDK_INT >= AndroidVersions.API_23_ANDROID_6_0) {
              // real-time priority
              format.setInteger(MediaFormat.KEY_PRIORITY, 0);
-@@ -328,13 +418,6 @@
+@@ -328,13 +420,6 @@
              // output 1 frame as soon as 1 frame is queued
              format.setInteger(MediaFormat.KEY_LATENCY, 1);
          }
@@ -371,7 +395,7 @@
          if (codecOptions != null) {
              for (CodecOption option : codecOptions) {
                  String key = option.getKey();
-@@ -374,7 +457,12 @@
+@@ -374,7 +459,12 @@
      @Override
      public void stop() {
          if (thread != null) {

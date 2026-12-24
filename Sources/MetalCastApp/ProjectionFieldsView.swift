@@ -10,6 +10,7 @@ struct ProjectionFieldsView: View {
     var protected = false
     var encoders: VideoEncoders?
     var usesMuMuPacing = false
+    var wireless = false
     @State private var group = 0
     @ObservedObject private var keys = KeyMapManager.shared
 
@@ -130,6 +131,9 @@ struct ProjectionFieldsView: View {
         if usesMuMuPacing {
             let limits = ProjectionValues.full(values.fullOptions().muMuBudget)
             note("按当前设置，下次 MuMu 投屏上限为 \(limits.fpsTitle) · \(limits.rateTitle)。负载过高时会自动降低，不会改写方案。")
+        } else if wireless {
+            let limits = ProjectionValues.full(values.fullOptions().wirelessBudget)
+            note("Android 10 及以上的无线投屏会根据帧回执调整画质，上限为 \(limits.fpsTitle) · \(limits.rateTitle)。下次投屏生效，兼容模式除外。")
         } else {
             note("长边或帧率填 0 表示不限。编码参数在下次投屏时生效，设备临时回退不会改写方案。")
         }

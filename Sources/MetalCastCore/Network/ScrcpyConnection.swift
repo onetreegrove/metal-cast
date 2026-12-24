@@ -5,8 +5,27 @@ public final class ScrcpyConnection: @unchecked Sendable {
     public let port: UInt16
     public let audioEnabled: Bool
     public let controlEnabled: Bool
-    private enum VideoFeedback: UInt8 { case received = 1, pause = 2, resume = 3 }
-    private let muMuFeedback: Bool
+    public enum Feedback: Sendable { case none, muMu, wireless }
+    public enum DisconnectReason: String, Sendable {
+        case video = "视频通道已关闭"
+        case control = "控制通道已关闭"
+        case feedback = "画面回执发送失败"
+        case handshake = "等待投屏通道超时"
+        case malformedVideo = "视频包长度异常"
+    }
+    private var firstDisconnect: DisconnectReason?
+    public var disconnectReason: DisconnectReason? { callbackLock.withLock { firstDisconnect } }
+
+    public struct WirelessReport: Equatable, Sendable {
+        public let peakAckMs: Int
+        public let outstanding: Int
+        public let fpsLimit: Int
+        public let bitrate: Int
+    }
+    private enum VideoFeedback: UInt8 { case received = 1, pause = 2, resume = 3, audioReceived = 4 }
+    private let feedback: Feedback
+    private var lastReport: WirelessReport?
+    public var wirelessReport: WirelessReport? { callbackLock.withLock { lastReport } }
     public let playbackControl = PlaybackControl()
     public var inputAllowed: Bool { controlEnabled }
 
@@ -26,12 +45,12 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
     /// Bypass burst smoothing while the user is waiting for a response.
     public var hasRecentMuMuInput: Bool {
-        guard muMuFeedback, let last = callbackLock.withLock({ lastControlWrite }) else { return false }
+        guard feedback == .muMu, let last = callbackLock.withLock({ lastControlWrite }) else { return false }
         return last.duration(to: .now) < .milliseconds(350)
     }
 
     private func noteControlWrite() {
-        guard muMuFeedback else { return }
+        guard feedback == .muMu else { return }
         callbackLock.withLock { lastControlWrite = .now }
     }
     private var _onDeviceName: (@Sendable (_ name: String, _ codec: String, _ width: Int, _ height: Int) -> Void)?
@@ -47,6 +66,14 @@ public final class ScrcpyConnection: @unchecked Sendable {
     }
 
     private var _onVideoData: (@Sendable (Data) -> Void)?
+    public enum AudioCodec: String, Sendable { case opus = "Opus", pcm = "PCM" }
+    private var _audioCodec: AudioCodec?
+    public var audioCodec: AudioCodec? { callbackLock.withLock { _audioCodec } }
+    private var _onOpusData: (@Sendable (Data) -> Void)?
+    public var onOpusData: (@Sendable (Data) -> Void)? {
+        get { callbackLock.withLock { _onOpusData } }
+        set { callbackLock.withLock { _onOpusData = newValue } }
+    }
     private var _onAudioData: (@Sendable (Data) -> Void)?
     private var _onDeviceMessage: (@Sendable (DeviceMessage) -> Void)?
     private var _onControlReady: (@Sendable () -> Void)?
@@ -95,9 +122,15 @@ public final class ScrcpyConnection: @unchecked Sendable {
     private var isAudioDisabledByDevice = false
     private var hasDisconnected = false
 
+    public convenience init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true,
+                            muMuFeedback: Bool) {
+        self.init(port: port, audioEnabled: audioEnabled, controlEnabled: controlEnabled,
+                  feedback: muMuFeedback ? .muMu : .none)
+    }
+
     public init(port: UInt16 = 27183, audioEnabled: Bool = true, controlEnabled: Bool = true,
-                muMuFeedback: Bool = false) {
-        self.muMuFeedback = muMuFeedback
+                feedback: Feedback = .none) {
+        self.feedback = feedback
         self.port = port
         self.audioEnabled = audioEnabled
         self.controlEnabled = controlEnabled
@@ -180,7 +213,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             self.channelTimeout?.cancel()
             let timeout = DispatchWorkItem { [weak self] in
                 guard let self, self.incomingConnections.count < self.expectedConnections else { return }
-                self.handleDisconnect()
+                self.handleDisconnect(.handshake)
                 self.stop()
             }
             self.channelTimeout = timeout
@@ -210,7 +243,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
                         self.playbackControl.connected(write: { [weak self] data, done in
                             self?.noteControlWrite()
                             connection.send(content: data, completion: .contentProcessed { error in
-                                if error != nil { self?.handleDisconnect() }
+                                if error != nil { self?.handleDisconnect(.control) }
                                 done()
                             })
                         })
@@ -236,16 +269,21 @@ public final class ScrcpyConnection: @unchecked Sendable {
     // The dedicated MuMu server reads feedback on the reverse direction of
     // the video socket. This never opens or uses an Android input channel.
     public func setMuMuCapturePaused(_ paused: Bool) {
-        guard muMuFeedback else { return }
+        guard feedback == .muMu else { return }
         queue.async { [weak self] in
             guard let self, !self.hasDisconnected, let video = self.videoConnection else { return }
             self.sendFeedback(paused ? .pause : .resume, on: video)
         }
     }
 
-    private func sendFeedback(_ message: VideoFeedback, on video: NWConnection) {
-        video.send(content: Data([message.rawValue]), completion: .contentProcessed { [weak self] error in
-            if error != nil { self?.queue.async { [weak self] in self?.handleDisconnect() } }
+    private func sendFeedback(_ message: VideoFeedback, pts: Int64? = nil, on video: NWConnection) {
+        // Keep command and timestamp in a single write, even with concurrent audio ACKs.
+        var data = Data([message.rawValue])
+        if let pts {
+            withUnsafeBytes(of: pts.bigEndian) { data.append(contentsOf: $0) }
+        }
+        video.send(content: data, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.queue.async { [weak self] in self?.handleDisconnect(.feedback) } }
         })
     }
 
@@ -260,16 +298,16 @@ public final class ScrcpyConnection: @unchecked Sendable {
 
             if isComplete || error != nil {
                 print("[Video Socket #1] 连接关闭或出错: \(String(describing: error))")
-                self.videoDisconnected()
+                self.videoDisconnected(.video)
             } else if !self.videoStopped {
                 self.readVideoStream(connection)
             }
         }
     }
 
-    private func videoDisconnected() {
+    private func videoDisconnected(_ reason: DisconnectReason) {
         videoStopped = true
-        queue.async { [weak self] in self?.handleDisconnect() }
+        queue.async { [weak self] in self?.handleDisconnect(reason) }
     }
 
     private static func compactBufferIfNeeded(_ buffer: inout Data, offset: inout Int) {
@@ -317,12 +355,23 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 return (pts, len)
             }
 
+            // The wireless server reserves a fixed-size session record. Its final
+            // word is bitrate, not a payload length. Never deliver or acknowledge it.
+            if feedback == .wireless && ptsFlags >> 32 == 0x804d4301 {
+                videoReadOffset += 12
+                let report = WirelessReport(peakAckMs: Int(ptsFlags >> 16 & 0xffff),
+                                            outstanding: Int(ptsFlags >> 8 & 0xff),
+                                            fpsLimit: Int(ptsFlags & 0xff), bitrate: packetLen)
+                callbackLock.withLock { lastReport = report }
+                continue
+            }
+
             // Sanity check: Video packet payload length must be reasonable (e.g. <= 8MB)
             guard packetLen >= 0 && packetLen <= 8 * 1024 * 1024 else {
                 print("❌ [ScrcpyConnection] 异常视频包长度: \(packetLen) 字节，断开连接以避免流失步")
                 videoBuffer.removeAll()
                 videoReadOffset = 0
-                videoDisconnected()
+                videoDisconnected(.malformedVideo)
                 return
             }
 
@@ -342,10 +391,11 @@ public final class ScrcpyConnection: @unchecked Sendable {
             let payloadEnd = payloadStart + packetLen
             let payload = Data(videoBuffer[payloadStart..<payloadEnd])
             videoReadOffset += 12 + packetLen
-            onVideoPacket?(payload, Self.presentationTimeUs(ptsFlags))
+            let pts = Self.presentationTimeUs(ptsFlags)
+            onVideoPacket?(payload, pts)
             onVideoData?(payload)
-            if muMuFeedback && ptsFlags & (1 << 62) == 0 {
-                sendFeedback(.received, on: connection)
+            if feedback != .none, let pts {
+                sendFeedback(.received, pts: feedback == .wireless ? pts : nil, on: connection)
             }
         }
 
@@ -391,8 +441,18 @@ public final class ScrcpyConnection: @unchecked Sendable {
                 audioReadOffset = 0
                 return
             }
-            let codecStr = String(data: codecRaw, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "unknown"
-            print("🎵 [ScrcpyConnection] 接收到音频流 Codec 标识: '\(codecStr)'")
+            let codec: AudioCodec
+            if codecRaw.elementsEqual([0, 114, 97, 119]) {
+                codec = .pcm
+            } else if codecRaw.elementsEqual("opus".utf8), onOpusData != nil {
+                codec = .opus
+            } else {
+                // Never play compressed bytes as PCM.
+                isAudioDisabledByDevice = true
+                return
+            }
+            callbackLock.withLock { _audioCodec = codec }
+            print("[ScrcpyConnection] Audio: \(codec.rawValue)")
         }
 
         // 2. Framed audio packets: 12B Header (8B PTS/flags + 4B Length) + Payload
@@ -432,7 +492,14 @@ public final class ScrcpyConnection: @unchecked Sendable {
             let payloadEnd = payloadStart + packetLen
             let payload = Data(audioBuffer[payloadStart..<payloadEnd])
             audioReadOffset += 12 + packetLen
-            onAudioData?(payload)
+            if audioCodec == .opus {
+                onOpusData?(payload)
+            } else {
+                onAudioData?(payload)
+            }
+            if feedback == .wireless, let videoConnection {
+                sendFeedback(.audioReceived, on: videoConnection)
+            }
         }
 
         Self.compactBufferIfNeeded(&audioBuffer, offset: &audioReadOffset)
@@ -448,7 +515,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             }
 
             if isComplete || error != nil {
-                self.handleDisconnect()
+                self.handleDisconnect(.control)
             } else {
                 self.readControlStream(connection)
             }
@@ -469,26 +536,66 @@ public final class ScrcpyConnection: @unchecked Sendable {
         }
     }
 
-    /// Sends a control message to the Android device
-    public func sendControlMessage(_ message: ControlMessage, completion: (@Sendable (Bool) -> Void)? = nil) {
-        let data = message.serialize()
-        guard !data.isEmpty else { completion?(false); return }
+    private var dragBuffer = WirelessDragBuffer()
+    private var dragTimer: DispatchTime?
+    private var congested: Bool { (wirelessReport?.peakAckMs ?? 0) >= 200 }
+
+    /// Only manual moves without individual delivery callbacks can be coalesced.
+    public func sendControlMessage(_ message: ControlMessage, coalesceMove: Bool = false,
+                                   completion: (@Sendable (Bool) -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self, !self.hasDisconnected, let control = self.controlConnection else {
                 completion?(false)
                 return
             }
-            self.noteControlWrite()
-            control.send(content: data, completion: .contentProcessed { error in
-                if let error { print("[ScrcpyConnection] Send failed: \(error)") }
-                completion?(error == nil)
-            })
+            let data: Data
+            if self.feedback == .wireless || self.feedback == .muMu {
+                let bytes = self.dragBuffer.offer(message, manual: coalesceMove && completion == nil,
+                                                  now: .now(), congested: self.congested)
+                self.scheduleDrag()
+                guard let bytes else { return }
+                data = bytes
+            } else {
+                data = message.serialize()
+            }
+            self.writeControl(data, to: control, completion: completion)
         }
     }
 
-    private func handleDisconnect() {
+    private func scheduleDrag() {
+        guard let deadline = dragBuffer.deadline else { dragTimer = nil; return }
+        guard dragTimer != deadline else { return }
+        dragTimer = deadline
+        queue.asyncAfter(deadline: deadline) { [weak self] in
+            guard let self, self.dragTimer == deadline, !self.hasDisconnected,
+                  let control = self.controlConnection else { return }
+            self.dragTimer = nil
+            if let data = self.dragBuffer.drain(now: .now(), congested: self.congested) {
+                self.writeControl(data, to: control)
+            }
+            self.scheduleDrag()
+        }
+    }
+
+    private func writeControl(_ data: Data, to control: NWConnection,
+                              completion: (@Sendable (Bool) -> Void)? = nil) {
+        guard !data.isEmpty else { completion?(false); return }
+        noteControlWrite()
+        control.send(content: data, completion: .contentProcessed { [weak self] error in
+            if let error {
+                print("[ScrcpyConnection] Send failed: \(error)")
+                self?.handleDisconnect(.control)
+            }
+            completion?(error == nil)
+        })
+    }
+
+    private func handleDisconnect(_ reason: DisconnectReason) {
         guard !hasDisconnected else { return }
+        callbackLock.withLock { firstDisconnect = reason }
         hasDisconnected = true
+        dragBuffer = WirelessDragBuffer()
+        dragTimer = nil
         playbackControl.disconnected()
         onDisconnected?()
     }
@@ -505,6 +612,8 @@ public final class ScrcpyConnection: @unchecked Sendable {
             videoConnection = nil
             audioConnection?.cancel()
             audioConnection = nil
+            dragBuffer = WirelessDragBuffer()
+            dragTimer = nil
             controlConnection?.cancel()
             controlConnection = nil
             incomingConnections.forEach { $0.cancel() }
@@ -526,6 +635,7 @@ public final class ScrcpyConnection: @unchecked Sendable {
             onVideoPacket = nil
             onVideoData = nil
             onAudioData = nil
+            onOpusData = nil
             onDeviceName = nil
             onDisconnected = nil
             onDeviceMessage = nil

@@ -1,0 +1,371 @@
+--- a/server/src/main/java/com/genymobile/scrcpy/Server.java
++++ b/server/src/main/java/com/genymobile/scrcpy/Server.java
+@@ -1,4 +1,4 @@
+-// Modified by MetalCast for MuMu capture. See NOTICE.
++// Modified by MetalCast for wireless capture. See NOTICE.
+ package com.genymobile.scrcpy;
+
+ import com.genymobile.scrcpy.audio.AudioCapture;
+@@ -22,6 +22,7 @@
+ import com.genymobile.scrcpy.video.NewDisplayCapture;
+ import com.genymobile.scrcpy.video.ScreenCapture;
+ import com.genymobile.scrcpy.video.SurfaceCapture;
++import com.genymobile.scrcpy.video.FramePacer;
+ import com.genymobile.scrcpy.video.SurfaceEncoder;
+ import com.genymobile.scrcpy.video.VideoSource;
+
+@@ -117,6 +118,7 @@
+                 asyncProcessors.add(controller);
+             }
+
++            FramePacer pacer = new FramePacer(options.getMaxFps(), options.getVideoBitRate());
+             if (audio) {
+                 AudioCodec audioCodec = options.getAudioCodec();
+                 AudioSource audioSource = options.getAudioSource();
+@@ -130,9 +132,9 @@
+                 Streamer audioStreamer = new Streamer(connection.getAudioFd(), audioCodec, options.getSendStreamMeta(), options.getSendFrameMeta());
+                 AsyncProcessor audioRecorder;
+                 if (audioCodec == AudioCodec.RAW) {
+-                    audioRecorder = new AudioRawRecorder(audioCapture, audioStreamer);
++                    audioRecorder = new AudioRawRecorder(audioCapture, audioStreamer, pacer);
+                 } else {
+-                    audioRecorder = new AudioEncoder(audioCapture, audioStreamer, options);
++                    audioRecorder = new AudioEncoder(audioCapture, audioStreamer, options, pacer);
+                 }
+                 asyncProcessors.add(audioRecorder);
+             }
+@@ -152,7 +154,7 @@
+                 } else {
+                     surfaceCapture = new CameraCapture(options);
+                 }
+-                SurfaceEncoder surfaceEncoder = new SurfaceEncoder(surfaceCapture, videoStreamer, options, connection.videoFeedback());
++                SurfaceEncoder surfaceEncoder = new SurfaceEncoder(surfaceCapture, videoStreamer, options, connection.videoFeedback(), pacer);
+                 asyncProcessors.add(surfaceEncoder);
+
+                 if (controller != null) {
+--- a/server/src/main/java/com/genymobile/scrcpy/audio/AudioRawRecorder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/audio/AudioRawRecorder.java
+@@ -1,4 +1,4 @@
+-// Modified by MetalCast for MuMu capture. See NOTICE.
++// Modified by MetalCast for wireless capture. See NOTICE.
+ package com.genymobile.scrcpy.audio;
+
+ import com.genymobile.scrcpy.AndroidVersions;
+@@ -6,6 +6,7 @@
+ import com.genymobile.scrcpy.device.Streamer;
+ import com.genymobile.scrcpy.util.IO;
+ import com.genymobile.scrcpy.util.Ln;
++import com.genymobile.scrcpy.video.FramePacer;
+
+ import android.media.MediaCodec;
+ import android.os.Build;
+@@ -18,9 +19,11 @@
+     private final AudioCapture capture;
+     private final Streamer streamer;
+
++    private final FramePacer pacer;
+     private Thread thread;
+
+-    public AudioRawRecorder(AudioCapture capture, Streamer streamer) {
++    public AudioRawRecorder(AudioCapture capture, Streamer streamer, FramePacer pacer) {
++        this.pacer = pacer;
+         this.capture = capture;
+         this.streamer = streamer;
+     }
+@@ -40,7 +43,7 @@
+         return true;
+     }
+
+-    private void record() throws IOException, AudioCaptureException {
++    void record() throws IOException, AudioCaptureException {
+         if (Build.VERSION.SDK_INT < AndroidVersions.API_30_ANDROID_11) {
+             Ln.w("Audio disabled: it is not supported before Android 11");
+             streamer.writeDisableStream(false);
+@@ -68,8 +71,8 @@
+                 }
+                 buffer.limit(r);
+
+-                // Keep real samples intact. Idle PCM otherwise consumes 1.536 Mbps.
+-                if (!silent(buffer)) {
++                // Drain capture continuously even when the desktop has no room for more PCM.
++                if (!silent(buffer) && pacer.reserveAudio(false)) {
+                     streamer.writePacket(buffer, bufferInfo);
+                 }
+             }
+--- a/server/src/main/java/com/genymobile/scrcpy/audio/AudioEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/audio/AudioEncoder.java
+@@ -1,3 +1,4 @@
++// Modified by MetalCast for wireless capture. See NOTICE.
+ package com.genymobile.scrcpy.audio;
+
+ import com.genymobile.scrcpy.AndroidVersions;
+@@ -11,6 +12,7 @@
+ import com.genymobile.scrcpy.util.IO;
+ import com.genymobile.scrcpy.util.Ln;
+ import com.genymobile.scrcpy.util.LogUtils;
++import com.genymobile.scrcpy.video.FramePacer;
+
+ import android.annotation.TargetApi;
+ import android.media.MediaCodec;
+@@ -69,9 +71,12 @@
+     private Thread inputThread;
+     private Thread outputThread;
+
++    private final FramePacer pacer;
++    private boolean rawFallback;
+     private boolean ended;
+
+-    public AudioEncoder(AudioCapture capture, Streamer streamer, Options options) {
++    public AudioEncoder(AudioCapture capture, Streamer streamer, Options options, FramePacer pacer) {
++        this.pacer = pacer;
+         this.capture = capture;
+         this.streamer = streamer;
+         this.bitRate = options.getAudioBitRate();
+@@ -124,7 +129,11 @@
+                 if (recreatePts) {
+                     fixTimestamp(task.bufferInfo);
+                 }
+-                streamer.writePacket(buffer, task.bufferInfo);
++                // No config packet is needed for the fixed 48 kHz stereo Opus stream.
++                if (task.bufferInfo.size > 0 && (task.bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
++                        && pacer.reserveAudio(true)) {
++                    streamer.writePacket(buffer, task.bufferInfo);
++                }
+             } finally {
+                 mediaCodec.releaseOutputBuffer(task.index, false);
+             }
+@@ -188,6 +197,9 @@
+     }
+
+     private synchronized void end() {
++        if (rawFallback) {
++            thread.interrupt();
++        }
+         ended = true;
+         notify();
+     }
+@@ -266,14 +278,18 @@
+             outputThread.start();
+
+             waitEnded();
++            return;
+         } catch (AudioCaptureException e) {
+             // Notify the client that the audio could not be captured
+             streamer.writeDisableStream(false);
+             throw e;
+         } catch (Throwable e) {
+-            // Notify the error to make scrcpy exit
+-            streamer.writeDisableStream(true);
+-            throw e;
++            // The audio header has not been sent yet. Release the failed codec first.
++            if (mediaCodecStarted || streamer.getCodec() != AudioCodec.OPUS || e instanceof Error) {
++                streamer.writeDisableStream(true);
++                throw e;
++            }
++            Ln.w("Opus initialization failed, using PCM: " + e);
+         } finally {
+             // Cleanup everything (either at the end or on error at any step of the initialization)
+             if (mediaCodecThread != null) {
+@@ -314,6 +330,13 @@
+                 capture.stop();
+             }
+         }
++        synchronized (this) {
++            if (ended) {
++                return;
++            }
++            rawFallback = true;
++        }
++        new AudioRawRecorder(capture, streamer.rawAudio(), pacer).record();
+     }
+
+     private static MediaCodec createMediaCodec(Codec codec, String encoderName) throws IOException, ConfigurationException {
+--- a/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
++++ b/server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
+@@ -1,4 +1,4 @@
+-// Modified by MetalCast for MuMu capture. See NOTICE.
++// Modified by MetalCast for wireless capture. See NOTICE.
+ package com.genymobile.scrcpy.device;
+
+ import com.genymobile.scrcpy.audio.AudioCodec;
+@@ -33,6 +33,10 @@
+         this.codec = codec;
+         this.sendStreamMeta = sendCodecMeta;
+         this.sendFrameMeta = sendFrameMeta;
++    }
++
++    public Streamer rawAudio() {
++        return new Streamer(fd, AudioCodec.RAW, sendStreamMeta, sendFrameMeta);
+     }
+
+     public Codec getCodec() {
+@@ -90,6 +94,14 @@
+         boolean config = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+         boolean keyFrame = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+         writePacket(codecBuffer, pts, config, keyFrame);
++    }
++
++    public void writePacingReport(long report, int bitrate) throws IOException {
++        headerBuffer.clear();
++        headerBuffer.putLong(report);
++        headerBuffer.putInt(bitrate);
++        headerBuffer.flip();
++        IO.writeFully(fd, headerBuffer);
+     }
+
+     public void writeSessionMeta(int width, int height, boolean isClientResize) throws IOException {
+--- a/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
++++ b/server/src/main/java/com/genymobile/scrcpy/opengl/OpenGLRunner.java
+@@ -1,4 +1,4 @@
+-// Modified by MetalCast for MuMu capture. See NOTICE.
++// Modified by MetalCast for wireless capture. See NOTICE.
+ package com.genymobile.scrcpy.opengl;
+
+ import com.genymobile.scrcpy.model.Size;
+--- a/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
++++ b/server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+@@ -1,4 +1,4 @@
+-// Modified by MetalCast for MuMu capture. See NOTICE.
++// Modified by MetalCast for wireless capture. See NOTICE.
+ package com.genymobile.scrcpy.video;
+
+ import com.genymobile.scrcpy.AndroidVersions;
+@@ -23,6 +23,7 @@
+ import android.view.Surface;
+
+ import java.io.BufferedReader;
++import java.io.DataInputStream;
+ import java.io.FileReader;
+ import java.io.InputStream;
+ import java.io.IOException;
+@@ -59,7 +60,7 @@
+
+     private VideoConstraints videoConstraints;
+     private final FramePacer pacer;
+-    private final InputStream feedback;
++    private final DataInputStream feedback;
+     private long lastSample;
+     private boolean supportsRate = true;
+     private int appliedRate;
+@@ -71,15 +72,10 @@
+             int command;
+             while ((command = feedback.read()) != -1) {
+                 if (command == 1) {
+-                    pacer.received(SystemClock.elapsedRealtime());
+-                } else if (command == 2 && !pacer.paused()) {
+-                    pacer.setPaused(true);
+-                    captureControl.reset(CaptureControl.RESET_REASON_CLIENT_RESET);
+-                } else if (command == 3) {
+-                    synchronized (pacer) {
+-                        pacer.setPaused(false);
+-                        pacer.notifyAll();
+-                    }
++                    long ptsUs = feedback.readLong();
++                    pacer.received(ptsUs, SystemClock.elapsedRealtime());
++                } else if (command == 4) {
++                    pacer.receivedAudio();
+                 }
+             }
+         } catch (IOException ignored) {
+@@ -89,23 +85,13 @@
+         }
+     }
+
+-    private boolean awaitActive() {
+-        synchronized (pacer) {
+-            while (pacer.paused() && !stopped.get()) {
+-                try {
+-                    pacer.wait();
+-                } catch (InterruptedException e) {
+-                    Thread.currentThread().interrupt();
+-                    return false;
+-                }
+-            }
+-            return !stopped.get();
+-        }
+-    }
+-
+-    private void adapt(MediaCodec codec) {
++    private void adapt(MediaCodec codec) throws IOException {
+         long now = SystemClock.elapsedRealtime();
++        // Apply cuts promptly without polling memory or emitting reports on every frame.
+         if (now - lastSample < 1000) {
++            if (pacer.bitrate() < appliedRate) {
++                updateBitrate(codec);
++            }
+             return;
+         }
+         lastSample = now;
+@@ -120,7 +106,12 @@
+         } catch (IOException | RuntimeException ignored) {
+             // The frame window still bounds capture on restricted builds.
+         }
+-        int target = pacer.bitrate(videoBitRate);
++        updateBitrate(codec);
++        streamer.writePacingReport(pacer.report(), appliedRate);
++    }
++
++    private void updateBitrate(MediaCodec codec) {
++        int target = pacer.bitrate();
+         if (supportsRate && appliedRate != target) {
+             android.os.Bundle parameters = new android.os.Bundle();
+             parameters.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target);
+@@ -134,9 +125,9 @@
+         }
+     }
+
+-    public SurfaceEncoder(SurfaceCapture capture, Streamer streamer, Options options, InputStream feedback) {
+-        this.feedback = feedback;
+-        pacer = new FramePacer(options.getMaxFps());
++    public SurfaceEncoder(SurfaceCapture capture, Streamer streamer, Options options, InputStream feedback, FramePacer pacer) {
++        this.feedback = new DataInputStream(feedback);
++        this.pacer = pacer;
+         ((ScreenCapture) capture).setPacer(pacer);
+         this.capture = capture;
+         this.streamer = streamer;
+@@ -175,7 +166,7 @@
+         videoConstraints = new VideoConstraints(maxSize, alignment, null);
+
+         capture.init(captureControl, videoConstraints);
+-        Thread reader = new Thread(this::listen, "mumu-feedback");
++        Thread reader = new Thread(this::listen, "wireless-feedback");
+         reader.setDaemon(true);
+         reader.start();
+
+@@ -187,7 +178,7 @@
+             int retainedResetReasons = 0;
+
+             do {
+-                if (!awaitActive()) {
++                if (stopped.get()) {
+                     break;
+                 }
+                 int resetReasons = captureControl.consumeReset();
+@@ -211,7 +202,7 @@
+                 boolean captureStarted = false;
+                 try {
+                     pacer.resetEncoder();
+-                    appliedRate = pacer.bitrate(videoBitRate);
++                    appliedRate = pacer.bitrate();
+                     format.setInteger(MediaFormat.KEY_BIT_RATE, appliedRate);
+                     mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                     surface = mediaCodec.createInputSurface();
+@@ -405,7 +396,7 @@
+         format.setString(MediaFormat.KEY_MIME, videoMimeType);
+         format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
+         // must be present to configure the encoder, but does not impact the actual frame rate, which is variable
+-        format.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps > 0 ? Math.min(30, Math.round(maxFps)) : 30);
++        format.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps > 0 ? Math.min(60, Math.round(maxFps)) : 60);
+         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+         if (Build.VERSION.SDK_INT >= AndroidVersions.API_24_ANDROID_7_0) {
+             format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+@@ -462,9 +453,6 @@
+             if (!stopped.compareAndSet(false, true)) {
+                 return;
+             }
+-            synchronized (pacer) {
+-                pacer.notifyAll();
+-            }
+             captureControl.reset(CaptureControl.RESET_REASON_TERMINATED);
+         }
+     }

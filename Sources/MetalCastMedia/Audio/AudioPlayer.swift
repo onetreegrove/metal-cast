@@ -8,7 +8,7 @@ public final class AudioPlayer: @unchecked Sendable {
     private let lock = NSLock()
     private var bufferPool: [AudioQueueBufferRef] = []
     private var allocatedBufferCount = 0
-    private let maxBuffers = 16
+    private let maxBuffers: Int
     private let bufferSize: UInt32 = 32768 // 32KB per buffer
     private var _isMuted: Bool = false
     private var _volume: Float = 1.0
@@ -39,7 +39,8 @@ public final class AudioPlayer: @unchecked Sendable {
         }
     }
 
-    public init() {
+    public init(lowLatency: Bool = false) {
+        maxBuffers = lowLatency ? 6 : 16
         setupAudioQueue()
     }
 
