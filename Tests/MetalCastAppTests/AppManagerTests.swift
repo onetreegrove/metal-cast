@@ -275,4 +275,52 @@ struct AppManagerTests {
             #expect(sheet.targets.map(\.remoteEntry) == [entry])
         }
     }
+
+    @Test("File conflicts and delete confirmations are scoped to the original session and directory")
+    func staleFileConfirmations() async throws {
+        let endpoint = try ADBServerEndpoint(port: 1)
+        let panel = FileManagerViewModel(device: a)
+        func snapshot(_ generation: UInt64) -> ADBFileSessionSnapshot {
+            let id = ADBFileSessionID(endpoint: endpoint, serverGeneration: generation, transportId: "42", serial: a.serial)
+            return ADBFileSessionSnapshot(sessionId: id, deviceName: a.serial, isWifi: false, physicalRoot: "/sdcard",
+                capabilities: .init(features: ["shell_v2"], commitMode: .mvNoClobberNoTarget), initialComponents: [])
+        }
+        let first = snapshot(1)
+        panel.sessionSnapshot = first
+        panel.viewState = .normal
+        let entry = ADBRemoteEntry(rawNameBytes: Data("sample.bin".utf8), displayName: "sample.bin",
+            isLosslessUTF8: true, kind: .regular, size: 3, isSizeReliable: true, mtime: nil)
+        panel.rawEntries = [entry]
+        await panel.waitForSorting()
+        panel.selectedEntryIds = [entry.id]
+        panel.beginDelete()
+        try #require(panel.activeSheet != nil)
+        panel.sessionSnapshot = snapshot(2)
+        await panel.confirmDelete()
+        #expect(panel.activeSheet == nil && panel.bannerMessage?.contains("重新确认") == true)
+
+        typealias Direction = FileManagerViewModel.ConflictDirection
+        let download = Direction.download(sourceComponents: [], localDirectory: FileManager.default.temporaryDirectory)
+        let upload = Direction.upload(targetComponents: [], parentPhysicalPath: "/sdcard", rejectedSummary: nil)
+        func present(_ direction: Direction) {
+            panel.bannerMessage = nil
+            panel.activeSheet = .conflict(.init(session: first.sessionId, direction: direction, destinationDisplayPath: "",
+                nonConflictUploads: [], nonConflictDownloads: [], rows: []))
+        }
+        for direction in [upload, download] {
+            present(direction)
+            await panel.confirmConflictSheet(globalResolution: .keepBoth)
+            #expect(panel.activeSheet == nil && panel.bannerMessage?.contains("会话") == true)
+        }
+        panel.sessionSnapshot = first
+        panel.currentComponents = [Data("other".utf8)]
+        present(download)
+        await panel.confirmConflictSheet(globalResolution: .keepBoth)
+        #expect(panel.bannerMessage?.contains("目录") == true)
+        panel.currentComponents = []
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        present(.download(sourceComponents: [], localDirectory: missing))
+        await panel.confirmConflictSheet(globalResolution: .keepBoth)
+        #expect(panel.bannerMessage?.contains("目标目录") == true)
+    }
 }

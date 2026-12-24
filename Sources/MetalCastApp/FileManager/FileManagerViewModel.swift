@@ -49,6 +49,7 @@ public final class FileManagerViewModel: ObservableObject {
 
     public struct ConflictSheetState: Identifiable {
         public let id = UUID()
+        let session: ADBFileSessionID
         public let direction: ConflictDirection
         public let destinationDisplayPath: String
         public let nonConflictUploads: [ADBUploadPlanItem]
@@ -59,6 +60,7 @@ public final class FileManagerViewModel: ObservableObject {
 
     public struct DeleteConfirmSheetState: Identifiable {
         public let id = UUID()
+        let session: ADBFileSessionID
         public let deviceName: String
         public let physicalDirectory: String
         public let directoryComponents: [Data]
@@ -751,7 +753,9 @@ public final class FileManagerViewModel: ObservableObject {
         panel.resolvesAliases = false
 
         let destination = currentComponents
-        guard panel.runModal() == .OK, !panel.urls.isEmpty, destination == currentComponents, canUpload else { return }
+        let session = sessionSnapshot?.sessionId
+        guard panel.runModal() == .OK, !panel.urls.isEmpty, destination == currentComponents,
+              session == sessionSnapshot?.sessionId, canUpload else { return }
         await prepareUpload(panel.urls, destination: destination, canContinue: { true })
     }
 
@@ -836,6 +840,7 @@ public final class FileManagerViewModel: ObservableObject {
                 )
             }
             activeSheet = .conflict(ConflictSheetState(
+                session: snap.sessionId,
                 direction: .upload(
                     targetComponents: currentComponents,
                     parentPhysicalPath: parentPhysical,
@@ -905,6 +910,7 @@ public final class FileManagerViewModel: ObservableObject {
                     )
                 }
                 activeSheet = .conflict(ConflictSheetState(
+                    session: snap.sessionId,
                     direction: .download(sourceComponents: currentComponents, localDirectory: destURL),
                     destinationDisplayPath: destURL.path,
                     nonConflictUploads: [],
@@ -927,9 +933,12 @@ public final class FileManagerViewModel: ObservableObject {
         } else {
             resolvedSheet = nil
         }
-        guard let sheet = resolvedSheet, let snap = sessionSnapshot,
-              case .conflict(let active) = activeSheet, active.id == sheet.id else { return }
+        guard let sheet = resolvedSheet, case .conflict(let active) = activeSheet, active.id == sheet.id else { return }
         activeSheet = nil
+        guard let snap = sessionSnapshot, !isSessionBlocked, snap.sessionId == sheet.session else {
+            bannerMessage = "设备会话已变化，请重新选择文件。"
+            return
+        }
 
         switch sheet.direction {
         case .upload(let targetComponents, let parentPhysicalPath, _):
@@ -983,8 +992,18 @@ public final class FileManagerViewModel: ObservableObject {
             }
 
         case .download(let sourceComponents, let localDirectory):
+            guard currentComponents == sourceComponents else {
+                bannerMessage = "下载目录已发生变化，请重新选择文件。"
+                return
+            }
             var finalItems = sheet.nonConflictDownloads
-            let existing = (try? FileManager.default.contentsOfDirectory(atPath: localDirectory.path)) ?? []
+            let existing: [String]
+            do {
+                existing = try FileManager.default.contentsOfDirectory(atPath: localDirectory.path)
+            } catch {
+                bannerMessage = "无法检查下载目标目录：\(error.localizedDescription)"
+                return
+            }
             var occupied = Set(existing.map(ADBTransferPlanner.normalizeMacAPFSName))
             for item in finalItems {
                 occupied.insert(ADBTransferPlanner.normalizeMacAPFSName(item.targetFileName))
@@ -1033,10 +1052,11 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public func beginDelete() {
-        guard canDownloadOrDeleteSelection else { return }
+        guard canDownloadOrDeleteSelection, let session = sessionSnapshot?.sessionId else { return }
         let targets = operableSelectedEntries.map { ADBDeleteTarget(remoteEntry: $0) }
         guard !targets.isEmpty else { return }
         activeSheet = .deleteConfirm(DeleteConfirmSheetState(
+            session: session,
             deviceName: boundDevice.model ?? boundDevice.serial,
             physicalDirectory: currentPhysicalDirectory,
             directoryComponents: currentComponents,
@@ -1045,10 +1065,11 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public func confirmDelete() async {
-        guard case .deleteConfirm(let sheet) = activeSheet, let snap = sessionSnapshot else { return }
+        guard case .deleteConfirm(let sheet) = activeSheet else { return }
         activeSheet = nil
         let current = operableSelectedEntries.map { ADBDeleteTarget(remoteEntry: $0) }
-        guard sheet.directoryComponents == currentComponents, sheet.physicalDirectory == currentPhysicalDirectory,
+        guard let snap = sessionSnapshot, !isSessionBlocked, sheet.session == snap.sessionId,
+              sheet.directoryComponents == currentComponents, sheet.physicalDirectory == currentPhysicalDirectory,
               !current.isEmpty, sheet.targets == current else {
             bannerMessage = "当前目录或选择已变化，请重新确认要删除的文件。"
             return

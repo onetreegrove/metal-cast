@@ -227,6 +227,13 @@ public enum ADBFileTaskState: String, Sendable, Codable, Equatable {
     case cancelled
     case failed
     case pendingConfirmation
+
+    public var isTerminal: Bool {
+        switch self {
+        case .queued, .transferring, .committing: return false
+        case .completed, .skipped, .cancelled, .failed, .pendingConfirmation: return true
+        }
+    }
 }
 
 public enum ADBFileTaskKind: String, Sendable, Codable, Equatable {

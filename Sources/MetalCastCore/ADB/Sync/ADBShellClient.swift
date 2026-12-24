@@ -353,28 +353,8 @@ public struct ADBShellClient: Sendable {
             throw ADBFileError.unsupportedDevice("设备不支持 mv -n 安全提交")
         }
 
-        let escapedParent = try ADBPathUtils.escapeShellSingleQuoted(parentPhysicalPath)
-        let escapedExpected = try ADBPathUtils.escapeShellSingleQuoted(parentPhysicalPath + "\nx")
-        let escapedTmpPayload = try ADBPathUtils.escapeShellSingleQuoted("\(tempDirName)/\(tempPayloadName)")
-        let escapedTmpDir = try ADBPathUtils.escapeShellSingleQuoted(tempDirName)
-        let escapedDst = try ADBPathUtils.escapeShellSingleQuoted(destinationName)
-
-        let moveCmd = commitMode == .mvNoClobberNoTarget
-            ? "mv -nT -- \(escapedTmpPayload) \(escapedDst) || exit 23"
-            : "mv -n -- \(escapedTmpPayload) \(escapedDst) || exit 23"
-
-        let script = """
-        cd -P -- \(escapedParent) 2>/dev/null || exit 20
-        p=$(pwd -P && echo x) || exit 20
-        [ "$p" = \(escapedExpected) ] || exit 20
-        [ -f \(escapedTmpPayload) ] && [ ! -L \(escapedTmpPayload) ] || exit 21
-        [ ! -e \(escapedDst) ] && [ ! -L \(escapedDst) ] || exit 22
-        \(moveCmd)
-        [ ! -e \(escapedTmpPayload) ] && [ ! -L \(escapedTmpPayload) ] || exit 24
-        [ -f \(escapedDst) ] && [ ! -L \(escapedDst) ] || exit 24
-        rmdir -- \(escapedTmpDir) 2>/dev/null || exit 27
-        """
-
+        let script = try Self.commitScript(parentPhysicalPath: parentPhysicalPath, tempDirName: tempDirName,
+            tempPayloadName: tempPayloadName, destinationName: destinationName, commitMode: commitMode)
         let result = try await execute(connection: connection, transportId: transportId, command: script, timeout: timeout)
         switch result.exitCode {
         case 0:
@@ -399,6 +379,38 @@ public struct ADBShellClient: Sendable {
         }
     }
 
+    // mv -n can leave the source intact and return success if a competing writer won the race.
+    static func commitScript(parentPhysicalPath: String, tempDirName: String, tempPayloadName: String,
+                             destinationName: String, commitMode: ADBCommitMode) throws -> String {
+        let escapedParent = try ADBPathUtils.escapeShellSingleQuoted(parentPhysicalPath)
+        let escapedExpected = try ADBPathUtils.escapeShellSingleQuoted(parentPhysicalPath + "\nx")
+        let escapedTmpPayload = try ADBPathUtils.escapeShellSingleQuoted("\(tempDirName)/\(tempPayloadName)")
+        let escapedTmpDir = try ADBPathUtils.escapeShellSingleQuoted(tempDirName)
+        let escapedDst = try ADBPathUtils.escapeShellSingleQuoted(destinationName)
+
+        let moveCmd = commitMode == .mvNoClobberNoTarget
+            ? "mv -nT -- \(escapedTmpPayload) \(escapedDst)"
+            : "mv -n -- \(escapedTmpPayload) \(escapedDst)"
+
+        return """
+        cd -P -- \(escapedParent) 2>/dev/null || exit 20
+        p=$(pwd -P && echo x) || exit 20
+        [ "$p" = \(escapedExpected) ] || exit 20
+        [ -d \(escapedTmpDir) ] && [ ! -L \(escapedTmpDir) ] || exit 21
+        [ -f \(escapedTmpPayload) ] && [ ! -L \(escapedTmpPayload) ] || exit 21
+        [ ! -e \(escapedDst) ] && [ ! -L \(escapedDst) ] || exit 22
+        \(moveCmd)
+        status=$?
+        if [ -f \(escapedTmpPayload) ] && [ ! -L \(escapedTmpPayload) ]; then
+          if [ -e \(escapedDst) ] || [ -L \(escapedDst) ]; then exit 22; fi
+        fi
+        [ "$status" -eq 0 ] || exit 23
+        [ ! -e \(escapedTmpPayload) ] && [ ! -L \(escapedTmpPayload) ] || exit 24
+        [ -f \(escapedDst) ] && [ ! -L \(escapedDst) ] || exit 24
+        rmdir -- \(escapedTmpDir) 2>/dev/null || exit 27
+        """
+    }
+
     /// Removes a specific staging payload and its `.metalcast-tmp-*` directory without `rm -rf`.
     public func cleanupTempUploadDirectory(
         connection: ADBSocketConnection,
@@ -417,7 +429,8 @@ public struct ADBShellClient: Sendable {
         cd -P -- \(escapedParent) 2>/dev/null || exit 20
         p=$(pwd -P && echo x) || exit 20
         [ "$p" = \(escapedExpected) ] || exit 20
-        [ -d \(escapedTmpDir) ] && [ ! -L \(escapedTmpDir) ] || exit 25
+        if [ ! -e \(escapedTmpDir) ] && [ ! -L \(escapedTmpDir) ]; then exit 25; fi
+        [ -d \(escapedTmpDir) ] && [ ! -L \(escapedTmpDir) ] || exit 28
         if [ -f \(escapedTmpPayload) ] && [ ! -L \(escapedTmpPayload) ]; then
           rm -- \(escapedTmpPayload) || exit 26
         fi
@@ -433,6 +446,8 @@ public struct ADBShellClient: Sendable {
             return
         case 20:
             throw ADBFileError.pathChanged("清理暂存时物理父目录发生变化")
+        case 28:
+            throw ADBFileError.pathChanged("远端暂存目录已被替换，已停止清理")
         case 26, 27:
             throw ADBFileError.permissionDenied("清理暂存目录失败（退出码 \(result.exitCode)）: \(result.stderr)")
         default:

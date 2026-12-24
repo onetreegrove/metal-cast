@@ -197,4 +197,30 @@ struct ADBShellClientTests {
 
         #expect(results == [.accessibleEmpty, .notFound, .notDirectoryOrSymlink, .pathChanged, .permissionDenied])
     }
+
+    @Test("A destination appearing during mv -n is a conflict even when mv exits successfully")
+    func noClobberRace() throws {
+        let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let stage = dir.appendingPathComponent(".metalcast-tmp-test")
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let physical = try #require(realpath(dir.path, nil))
+        defer { free(physical) }
+        let source = stage.appendingPathComponent("payload")
+        try Data([1, 2, 3]).write(to: source)
+        for (mode, status) in [(ADBCommitMode.mvNoClobberNoTarget, 0), (.mvNoClobberWithGuard, 1)] {
+            let target = "file-\(status)"
+            let script = try ADBShellClient.commitScript(parentPhysicalPath: String(cString: physical), tempDirName: stage.lastPathComponent,
+                tempPayloadName: "payload", destinationName: target, commitMode: mode)
+            // Simulate a competitor after the script's first existence check, at the exact point of mv.
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.arguments = ["-c", "mv() { printf other > \"$4\"; return \(status); }\n" + script]
+            try shell.run()
+            shell.waitUntilExit()
+            #expect(shell.terminationStatus == 22)
+            #expect(try Data(contentsOf: source) == Data([1, 2, 3]))
+            #expect(try Data(contentsOf: dir.appendingPathComponent(target)) == Data("other".utf8))
+        }
+    }
 }

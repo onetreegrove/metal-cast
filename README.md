@@ -38,6 +38,7 @@
 - **应用管理、分身管理与文件管理**
   - 控制中心内嵌或独立窗口管理设备应用：按「用户应用 / 应用分身 / 系统应用 / 全部应用」筛选、搜索、安装/拖入 `.apk`、卸载用户应用，以及通过工作资料（`MetalCastHelper.apk`）或 MuMu 分身工具管理应用分身与别名。
   - 内置共享存储文件管理：浏览、搜索当前目录、面包屑与常用目录跳转、新建文件夹、重命名、上传、批量下载/删除普通文件，以及底部传输记录与清理账本抽屉。
+  - 传输遇到同名文件可选「保留两份」或「跳过」。文件收发按 30 秒 I/O 空闲超时处理，持续传输的大文件没有总时长限制。提交回执丢失时，请先在清理账本中核对结果。下载中断后会清理本任务的临时文件，异常退出后下次启动文件服务时根据恢复记录核对并清理。
   - 支持将文件直接拖入投屏窗口：`.apk` 弹窗核对目标设备与当前 Android 用户后安装；普通文件自动跳转至对应设备的「文件管理」并上传到 `/sdcard/Download/`。
 
 - **只读保护、双向剪贴板与菜单栏常驻**
@@ -251,7 +252,18 @@ swift run MetalCast
 
 `bash scripts/test-offline.sh` 依次运行 Debug 和 Release 测试，关闭真机测试开关并禁止使用默认 ADB。脚本会核对 Swift Testing 的执行摘要，防止测试入口异常时误报成功。可传入 `--filter` 或 `--no-parallel`。设置 `METALCAST_MOCK_RENDERER=1` 还可运行本地模拟渲染和窗口用例。
 
-### 4. 命令行烟测与渲染自检
+### 4. 指定设备验证文件传输
+
+先用 `adb devices -l` 确认同一行的序列号和 `transport_id`，把它们分别填入 `DEVICE_SERIAL` 和 `TRANSPORT_ID`。两者都必须匹配当前在线设备，重新连接后需重新核对。仅在允许写入的测试设备上运行。
+
+```bash
+METALCAST_REAL_DEVICE_TEST=1 METALCAST_FILE_SERIAL="$DEVICE_SERIAL" METALCAST_FILE_TRANSPORT="$TRANSPORT_ID" \
+  swift test --filter ADBRealDeviceSmokeTests/endToEndRealDeviceSmoke
+```
+
+测试在共享存储的 Download 目录中用随机前缀创建文件，实际触发双向同名保留和跳过，逐字节校验两份下载内容。每个任务最多等待 90 秒，失败时也会尝试清理已确认由本次测试创建的文件。若断线导致无法核实结果，请根据日志中的前缀和独立账本路径核对残留。
+
+### 5. 命令行烟测与渲染自检
 
 ```bash
 # 向显式指定的 Android 设备采集视频流并验证首帧与采样（无音频/控制/剪贴板）

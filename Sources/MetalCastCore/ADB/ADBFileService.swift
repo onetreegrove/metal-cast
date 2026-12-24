@@ -49,6 +49,7 @@ public actor ADBFileService: ADBFileServicing {
 
     private let endpointOverride: ADBServerEndpoint?
     private let starter: ADBServerStarter
+    private let transferIdleTimeout: TimeInterval
     private let syncClient: ADBSyncClient
     private let shellClient: ADBShellClient
     private let browser: ADBDirectoryBrowser
@@ -70,14 +71,18 @@ public actor ADBFileService: ADBFileServicing {
     public init(
         endpoint: ADBServerEndpoint? = nil,
         ledgerURL: URL = ADBLedgerStore.defaultLedgerURL(),
-        starter: ADBServerStarter = .shared
+        starter: ADBServerStarter = .shared,
+        transferIdleTimeout: TimeInterval = ADBSyncClient.transferIdleTimeout
     ) {
+        precondition(transferIdleTimeout.isFinite && transferIdleTimeout > 0)
+        self.transferIdleTimeout = transferIdleTimeout
         self.endpointOverride = endpoint
         self.starter = starter
         self.syncClient = ADBSyncClient()
         self.shellClient = ADBShellClient()
         self.browser = ADBDirectoryBrowser(syncClient: self.syncClient, shellClient: self.shellClient)
         self.ledgerStore = ADBLedgerStore(fileURL: ledgerURL)
+        Task.detached(priority: .utility) { ADBDownloadReceipt.recover(ledgerURL: ledgerURL) }
     }
 
     private final class StreamBox: @unchecked Sendable {
@@ -170,10 +175,6 @@ public actor ADBFileService: ADBFileServicing {
         }
     }
 
-    private func isTerminal(_ state: ADBFileTaskState) -> Bool {
-        [.completed, .skipped, .cancelled, .failed, .pendingConfirmation].contains(state)
-    }
-
     private func handleTrackingEvent(_ event: ADBDeviceTrackingEvent) async {
         switch event {
         case .disconnected(let gen, let reason):
@@ -202,7 +203,7 @@ public actor ADBFileService: ADBFileServicing {
             if let running = managed.runningTask {
                 if managed.snapshot.state == .queued ||
                     managed.snapshot.state == .transferring ||
-                    (managed.snapshot.kind == .delete && managed.snapshot.state == .committing) {
+                    (managed.snapshot.kind != .upload && managed.snapshot.state == .committing) {
                     running.cancel()
                 }
             } else if activeDeviceHeadTasks[qKey] == taskId {
@@ -443,6 +444,9 @@ public actor ADBFileService: ADBFileServicing {
         for item in items {
             try ADBPathUtils.validateUploadFileName(item.targetFileName)
             try ADBPathUtils.validateUploadFileName(item.originalBaseName)
+            _ = try ADBPathUtils.buildSyncPathBytes(
+                physicalRoot: bound.physicalRoot, components: targetComponents + [Data(item.targetFileName.utf8)]
+            )
         }
 
         var taskIds: [UUID] = []
@@ -580,7 +584,7 @@ public actor ADBFileService: ADBFileServicing {
         if let running = managed.runningTask {
             if managed.snapshot.state == .queued ||
                 managed.snapshot.state == .transferring ||
-                (managed.snapshot.kind == .delete && managed.snapshot.state == .committing) {
+                (managed.snapshot.kind != .upload && managed.snapshot.state == .committing) {
                 running.cancel()
             }
             return
@@ -681,6 +685,36 @@ public actor ADBFileService: ADBFileServicing {
         emit(.ledgerUpdated(await actionableLedgerEntries()))
     }
 
+    private func recoverySession(for entry: ADBLedgerEntry) throws -> BoundSession {
+        let matches = sessions.values.filter {
+            $0.sessionId.endpoint == entry.endpoint && $0.sessionId.serial == entry.serial
+        }
+        guard matches.count == 1, let bound = matches.first,
+              entry.targetParentPhysicalPath == bound.physicalRoot ||
+              entry.targetParentPhysicalPath.hasPrefix(bound.physicalRoot + "/") else {
+            throw ADBFileError.sessionInvalidated
+        }
+        guard entry.tempDirName.hasPrefix(".metalcast-tmp-"), entry.tempPayloadName == "payload" else {
+            throw ADBFileError.pathChanged("暂存记录路径异常，已停止操作")
+        }
+        _ = try ADBPathUtils.validateComponent(Data(entry.tempDirName.utf8))
+        try ADBPathUtils.validateUploadFileName(entry.finalTargetName)
+        return bound
+    }
+
+    private func cleanupStaging(_ entry: ADBLedgerEntry, session: ADBFileSessionID) async throws {
+        guard sessions[session] != nil else { throw ADBFileError.sessionInvalidated }
+        let conn = ADBSocketConnection(endpoint: session.endpoint)
+        defer { conn.close() }
+        try await conn.connect(timeout: 3)
+        guard sessions[session] != nil else { throw ADBFileError.sessionInvalidated }
+        try await shellClient.cleanupTempUploadDirectory(
+            connection: conn, transportId: session.transportId,
+            parentPhysicalPath: entry.targetParentPhysicalPath, tempDirName: entry.tempDirName,
+            tempPayloadName: entry.tempPayloadName, timeout: 4
+        )
+    }
+
     public func retryLedgerCleanup(entryId: UUID) async throws {
         guard let entry = await ledgerStore.entry(id: entryId) else { return }
         guard !isActiveInFlightLedgerEntry(entry) else {
@@ -689,22 +723,8 @@ public actor ADBFileService: ADBFileServicing {
         guard entry.state != .pendingConfirmation, entry.state != .committing else {
             throw ADBFileError.operationUnconfirmed("该记录处于待确认状态，请先点击「核对结果」确认文件是否已提交，再决定清理")
         }
-        guard let activeSession = sessions.values.first(where: {
-            $0.sessionId.endpoint == entry.endpoint && $0.sessionId.serial == entry.serial
-        }) else {
-            throw ADBFileError.sessionInvalidated
-        }
-
-        let conn = ADBSocketConnection(endpoint: activeSession.sessionId.endpoint)
-        defer { conn.close() }
-        try await conn.connect()
-        try await shellClient.cleanupTempUploadDirectory(
-            connection: conn,
-            transportId: activeSession.sessionId.transportId,
-            parentPhysicalPath: entry.targetParentPhysicalPath,
-            tempDirName: entry.tempDirName,
-            tempPayloadName: entry.tempPayloadName
-        )
+        let activeSession = try recoverySession(for: entry)
+        try await cleanupStaging(entry, session: activeSession.sessionId)
         try await ledgerStore.remove(id: entryId)
         await emitActionableLedger()
     }
@@ -725,15 +745,11 @@ public actor ADBFileService: ADBFileServicing {
         guard !isActiveInFlightLedgerEntry(entry), entry.state == .pendingConfirmation else {
             throw ADBFileError.operationUnconfirmed("只有待确认的上传可以核对")
         }
-        guard let bound = sessions.values.first(where: {
-            $0.sessionId.endpoint == entry.endpoint && $0.sessionId.serial == entry.serial
-        }) else {
-            throw ADBFileError.sessionInvalidated
-        }
-
+        let bound = try recoverySession(for: entry)
         let conn = ADBSocketConnection(endpoint: bound.sessionId.endpoint)
         defer { conn.close() }
         try await conn.connect()
+        guard sessions[bound.sessionId] != nil else { throw ADBFileError.sessionInvalidated }
         let check = try await shellClient.verifyPendingUpload(
             connection: conn,
             transportId: bound.sessionId.transportId,
@@ -879,7 +895,7 @@ public actor ADBFileService: ADBFileServicing {
             switch managed.snapshot.state {
             case .queued, .transferring:
                 await cancelTransfer(taskId: taskId)
-            case .committing where managed.snapshot.kind == .delete:
+            case .committing where managed.snapshot.kind != .upload:
                 await cancelTransfer(taskId: taskId)
             default:
                 break
@@ -1065,12 +1081,21 @@ public actor ADBFileService: ADBFileServicing {
             try await mkdirConn.connect()
             try Task.checkCancellation()
             mayHaveCreatedRemoteTempDir = true
-            try await shellClient.createTempUploadDirectory(
-                connection: mkdirConn,
-                transportId: bound.sessionId.transportId,
-                parentPhysicalPath: parentPhysicalPath,
-                tempDirName: tempDirName
-            )
+            do {
+                try await shellClient.createTempUploadDirectory(
+                    connection: mkdirConn,
+                    transportId: bound.sessionId.transportId,
+                    parentPhysicalPath: parentPhysicalPath,
+                    tempDirName: tempDirName
+                )
+            } catch let error as ADBFileError {
+                // An explicit precondition/mkdir rejection never grants ownership of an existing directory.
+                switch error {
+                case .pathChanged, .permissionDenied: mayHaveCreatedRemoteTempDir = false
+                default: break
+                }
+                throw error
+            }
 
             try Task.checkCancellation()
             try await ledgerStore.updateState(id: entry.id, state: .created)
@@ -1093,7 +1118,8 @@ public actor ADBFileService: ADBFileServicing {
                 localFileURL: item.localURL,
                 remoteTempPath: tempFilePath,
                 mtime: item.mtime,
-                plan: item
+                plan: item,
+                idleTimeout: transferIdleTimeout
             ) { bytesSent in
                 Task { [weak self] in
                     await self?.recordProgress(taskId: taskId, bytesTransferred: bytesSent)
@@ -1107,6 +1133,7 @@ public actor ADBFileService: ADBFileServicing {
             guard sent == item.fileSize else { throw ADBFileError.targetChanged("上传字节数不符") }
             // Commit phase
             try await ledgerStore.updateState(id: entry.id, state: .committing)
+            try Task.checkCancellation()
             updateTaskProgressState(taskId: taskId, state: .committing, detail: "正在提交…")
 
             var candidateName = item.targetFileName
@@ -1119,47 +1146,19 @@ public actor ADBFileService: ADBFileServicing {
                 defer { commitConn.close() }
                 try await commitConn.connect()
 
+                guard sessions[bound.sessionId] != nil else { throw ADBFileError.sessionInvalidated }
+                let outcome: ADBUploadCommitOutcome
                 do {
-                    let outcome = try await shellClient.commitUploadedFile(
+                    outcome = try await shellClient.commitUploadedFile(
                         connection: commitConn,
                         transportId: bound.sessionId.transportId,
                         parentPhysicalPath: parentPhysicalPath,
                         tempDirName: tempDirName,
                         tempPayloadName: tempPayloadName,
                         destinationName: candidateName,
-                        commitMode: commitMode
+                        commitMode: commitMode,
+                        timeout: min(ADBShellClient.defaultTimeout, transferIdleTimeout)
                     )
-                    commitConn.close()
-                    if outcome == .targetConflict {
-                        if item.conflictResolution == .skip {
-                            commitOutcome = .targetConflict
-                            break
-                        } else {
-                            conflictAttempts += 1
-                            guard conflictAttempts <= ADBTransferPlanner.maxRenameAttempt else {
-                                throw ADBFileError.invalidFileName("同名文件过多，提交重试达到上限")
-                            }
-                            // Re-scan current directory names and pick next Name (k).ext
-                            let existing = try await listRemoteEntryNames(
-                                bound: bound,
-                                components: targetComponents
-                            )
-                            let occupied = Set(existing.map { ADBTransferPlanner.normalizeAndroidName(String(decoding: $0, as: UTF8.self)) }).union(triedNormalized)
-                            candidateName = try ADBTransferPlanner.nextAvailableRenameCandidate(
-                                originalName: item.originalBaseName,
-                                occupiedNormalizedNames: occupied,
-                                normalize: ADBTransferPlanner.normalizeAndroidName,
-                                validateCandidate: { try ADBPathUtils.validateUploadFileName($0) }
-                            )
-                            triedNormalized.insert(ADBTransferPlanner.normalizeAndroidName(candidateName))
-                            try await ledgerStore.updateFinalTargetName(id: entry.id, finalTargetName: candidateName)
-                            await emitActionableLedger()
-                            continue
-                        }
-                    } else {
-                        commitOutcome = outcome
-                        break
-                    }
                 } catch let err as ADBFileError {
                     let isUnconfirmed: Bool
                     switch err {
@@ -1182,6 +1181,34 @@ public actor ADBFileService: ADBFileServicing {
                     }
                     throw err
                 }
+                commitConn.close()
+                guard outcome == .targetConflict, item.conflictResolution == .keepBoth else {
+                    commitOutcome = outcome
+                    break
+                }
+
+                // This attempt definitely did not commit. Only retry with a fresh, validated name.
+                guard sessions[bound.sessionId] != nil else { throw ADBFileError.sessionInvalidated }
+                conflictAttempts += 1
+                guard conflictAttempts <= ADBTransferPlanner.maxRenameAttempt else {
+                    throw ADBFileError.invalidFileName("同名文件过多，提交重试达到上限")
+                }
+                let existing = try await listRemoteEntryNames(bound: bound, components: targetComponents)
+                let occupied = Set(existing.map {
+                    ADBTransferPlanner.normalizeAndroidName(String(decoding: $0, as: UTF8.self))
+                }).union(triedNormalized)
+                candidateName = try ADBTransferPlanner.nextAvailableRenameCandidate(
+                    originalName: item.originalBaseName,
+                    occupiedNormalizedNames: occupied,
+                    normalize: ADBTransferPlanner.normalizeAndroidName,
+                    validateCandidate: { try ADBPathUtils.validateUploadFileName($0) }
+                )
+                _ = try ADBPathUtils.buildSyncPathBytes(
+                    physicalRoot: bound.physicalRoot, components: targetComponents + [Data(candidateName.utf8)]
+                )
+                triedNormalized.insert(ADBTransferPlanner.normalizeAndroidName(candidateName))
+                try await ledgerStore.updateFinalTargetName(id: entry.id, finalTargetName: candidateName)
+                await emitActionableLedger()
             }
 
             switch commitOutcome {
@@ -1206,94 +1233,38 @@ public actor ADBFileService: ADBFileServicing {
                 )
                 await emitActionableLedger()
             case .targetConflict:
-                _ = await cleanupTempDirOrMarkPending(
-                    bound: bound,
-                    entry: entry,
-                    parentPhysicalPath: parentPhysicalPath,
-                    tempDirName: tempDirName,
-                    tempPayloadName: tempPayloadName
-                )
-                updateTaskTerminal(taskId: taskId, state: .skipped, detail: "目标已存在，按策略跳过")
+                let cleaned = await cleanupTempDirOrMarkPending(bound: bound, entry: entry)
+                updateTaskTerminal(taskId: taskId, state: .skipped,
+                    detail: "目标已存在，按策略跳过" + (cleaned ? "" : "（远端暂存待清理）"))
             case .none:
                 break
             }
-        } catch is CancellationError {
-            let isDisconnected = (sessions[bound.sessionId] == nil)
-            if isDisconnected {
-                if mayHaveCreatedRemoteTempDir, let entry = ledgerEntry {
-                    try? await ledgerStore.updateState(id: entry.id, state: .cleanupPending)
-                    await emitActionableLedger()
-                    updateTaskTerminal(taskId: taskId, state: .failed, detail: "设备已断开连接（远端暂存待清理）")
+        } catch {
+            var cleaned = true
+            if let entry = ledgerEntry {
+                if mayHaveCreatedRemoteTempDir {
+                    cleaned = await cleanupTempDirOrMarkPending(bound: bound, entry: entry)
                 } else {
-                    if let entry = ledgerEntry {
-                        try? await ledgerStore.remove(id: entry.id)
-                        await emitActionableLedger()
-                    }
-                    updateTaskTerminal(taskId: taskId, state: .failed, detail: "设备已断开连接")
-                }
-            } else {
-                var cleaned = true
-                if mayHaveCreatedRemoteTempDir, let entry = ledgerEntry {
-                    cleaned = await cleanupTempDirOrMarkPending(
-                        bound: bound,
-                        entry: entry,
-                        parentPhysicalPath: parentPhysicalPath,
-                        tempDirName: entry.tempDirName,
-                        tempPayloadName: entry.tempPayloadName
-                    )
-                } else if let entry = ledgerEntry {
                     try? await ledgerStore.remove(id: entry.id)
                     await emitActionableLedger()
                 }
-                let detail = cleaned ? "已取消上传并清理暂存" : "已取消上传（远端暂存待清理）"
-                updateTaskTerminal(taskId: taskId, state: .cancelled, detail: detail)
             }
-        } catch {
-            if mayHaveCreatedRemoteTempDir, let entry = ledgerEntry {
-                _ = await cleanupTempDirOrMarkPending(
-                    bound: bound,
-                    entry: entry,
-                    parentPhysicalPath: parentPhysicalPath,
-                    tempDirName: entry.tempDirName,
-                    tempPayloadName: entry.tempPayloadName
-                )
-            } else if let entry = ledgerEntry {
-                try? await ledgerStore.remove(id: entry.id)
-                await emitActionableLedger()
-            }
-            updateTaskTerminal(taskId: taskId, state: .failed, detail: error.localizedDescription)
+            let disconnected = sessions[bound.sessionId] == nil
+            let cancelled = Task.isCancelled && !disconnected
+            let detail = disconnected ? "设备已断开连接" : (cancelled ? "已取消上传" : error.localizedDescription)
+            updateTaskTerminal(taskId: taskId, state: cancelled ? .cancelled : .failed,
+                detail: detail + (cleaned ? "" : "（远端暂存待清理）"))
         }
     }
 
-    @discardableResult
-    private func cleanupTempDirOrMarkPending(
-        bound: BoundSession,
-        entry: ADBLedgerEntry,
-        parentPhysicalPath: String,
-        tempDirName: String,
-        tempPayloadName: String
-    ) async -> Bool {
-        // Run cleanup in a detached non-cancelled task so user upload cancellation never aborts Socket connect.
-        let endpoint = bound.sessionId.endpoint
-        let transportId = bound.sessionId.transportId
-        let shell = self.shellClient
+    private func cleanupTempDirOrMarkPending(bound: BoundSession, entry: ADBLedgerEntry) async -> Bool {
         let cleaned: Bool
-
         do {
+            // A user's cancellation must not cancel cleanup, but a lost session must block it.
             try await Task.detached(priority: .utility) {
-                let conn = ADBSocketConnection(endpoint: endpoint)
-                defer { conn.close() }
-                try await conn.connect(timeout: 3.0)
-                try await shell.cleanupTempUploadDirectory(
-                    connection: conn,
-                    transportId: transportId,
-                    parentPhysicalPath: parentPhysicalPath,
-                    tempDirName: tempDirName,
-                    tempPayloadName: tempPayloadName,
-                    timeout: 4.0
-                )
+                try await self.cleanupStaging(entry, session: bound.sessionId)
             }.value
-            try? await ledgerStore.remove(id: entry.id)
+            try await ledgerStore.remove(id: entry.id)
             cleaned = true
         } catch {
             try? await ledgerStore.updateState(id: entry.id, state: .cleanupPending)
@@ -1311,16 +1282,17 @@ public actor ADBFileService: ADBFileServicing {
         localDirectory: URL
     ) async {
         var partURL: URL?
+        var receipt: ADBDownloadReceipt?
         var fd: Int32 = -1
 
-        func cleanupPart() {
+        func cleanupPart() -> String {
             if fd >= 0 {
                 Darwin.close(fd)
                 fd = -1
             }
-            if let partURL {
-                try? FileManager.default.removeItem(at: partURL)
-            }
+            guard let partURL else { return "" }
+            let cleaned = receipt?.cleanup() ?? (Darwin.unlink(partURL.path) == 0 || errno == ENOENT)
+            return cleaned ? "" : "（临时文件待清理：\(partURL.path)）"
         }
 
         do {
@@ -1350,6 +1322,8 @@ public actor ADBFileService: ADBFileServicing {
             let (createdPartURL, openedFD) = try ADBMacFilePublisher.createExclusivePartFile(in: localDirectory)
             partURL = createdPartURL
             fd = openedFD
+            let ownership = try ADBDownloadReceipt(part: createdPartURL, fd: fd, ledgerURL: ledgerStore.fileURL)
+            receipt = ownership
 
             try Task.checkCancellation()
             updateTaskProgressState(taskId: taskId, state: .transferring, detail: "正在下载到临时文件…")
@@ -1362,7 +1336,8 @@ public actor ADBFileService: ADBFileServicing {
             let bytesWritten = try await syncClient.receiveFile(
                 connection: recvConn,
                 remotePathBytes: remotePathBytes,
-                destinationFD: fd
+                destinationFD: fd,
+                idleTimeout: transferIdleTimeout
             ) { bytesReceived in
                 Task { [weak self] in
                     await self?.recordProgress(taskId: taskId, bytesTransferred: bytesReceived)
@@ -1370,6 +1345,7 @@ public actor ADBFileService: ADBFileServicing {
             }
             try? await syncClient.sendQuit(connection: recvConn)
             recvConn.close()
+            try Task.checkCancellation()
 
             updateTaskProgressState(taskId: taskId, state: .committing, detail: "正在校验并发布文件…")
 
@@ -1398,11 +1374,22 @@ public actor ADBFileService: ADBFileServicing {
             try? await syncClient.sendQuit(connection: statConnAfter)
             statConnAfter.close()
 
+            try Task.checkCancellation()
+            guard sessions[bound.sessionId] != nil else { throw ADBFileError.sessionInvalidated }
+            // LIST v1 can omit identity that both LST2 calls supply. Compare those results directly.
+            guard initialStat == verifiedStat else {
+                throw ADBFileError.targetChanged("下载期间源文件已变化，请刷新目录后重新下载")
+            }
+
             // Restore mtime via futimens before closing fd
             ADBMacFilePublisher.applyModificationTime(fd: fd, mtime: verifiedStat.mtime ?? item.remoteEntry.mtime)
-            Darwin.close(fd)
+            let closeResult = Darwin.close(fd)
             fd = -1
+            guard closeResult == 0 else {
+                throw ADBFileError.protocolError(stage: "RECV", detail: "关闭临时文件失败，未发布下载文件")
+            }
 
+            try ownership.verify(byteCount: bytesWritten)
             if let finalURL = try ADBMacFilePublisher.publishExclusive(
                 partURL: createdPartURL,
                 targetDirectory: localDirectory,
@@ -1415,22 +1402,18 @@ public actor ADBFileService: ADBFileServicing {
                     state: .completed,
                     displayName: finalURL.lastPathComponent,
                     bytesTransferred: bytesWritten,
-                    detail: "已保存到 \(finalURL.lastPathComponent)",
+                    detail: "已保存到 \(finalURL.lastPathComponent)" + cleanupPart(),
                     localOutputURL: finalURL
                 )
             } else {
-                updateTaskTerminal(taskId: taskId, state: .skipped, detail: "目标文件已存在，按策略跳过")
-            }
-        } catch is CancellationError {
-            cleanupPart()
-            if sessions[bound.sessionId] == nil {
-                updateTaskTerminal(taskId: taskId, state: .failed, detail: "设备已断开连接")
-            } else {
-                updateTaskTerminal(taskId: taskId, state: .cancelled, detail: "已取消下载并清理临时文件")
+                updateTaskTerminal(taskId: taskId, state: .skipped, detail: "目标文件已存在，按策略跳过" + cleanupPart())
             }
         } catch {
-            cleanupPart()
-            updateTaskTerminal(taskId: taskId, state: .failed, detail: error.localizedDescription)
+            let cleanupWarning = cleanupPart()
+            let disconnected = sessions[bound.sessionId] == nil
+            let cancelled = Task.isCancelled && !disconnected
+            let detail = disconnected ? "设备已断开连接" : (cancelled ? "已取消下载" : error.localizedDescription)
+            updateTaskTerminal(taskId: taskId, state: cancelled ? .cancelled : .failed, detail: detail + cleanupWarning)
         }
     }
 
@@ -1648,7 +1631,7 @@ public actor ADBFileService: ADBFileServicing {
     }
 
     private func updateTaskProgressState(taskId: UUID, state: ADBFileTaskState, detail: String) {
-        guard var managed = tasks[taskId], !isTerminal(managed.snapshot.state) else { return }
+        guard var managed = tasks[taskId], !managed.snapshot.state.isTerminal else { return }
         let now = Date()
         managed.rateWindowStartTime = now
         managed.rateWindowStartBytes = managed.snapshot.bytesTransferred

@@ -364,14 +364,16 @@ public enum ADBMacFilePublisher {
             if publishErrno == EEXIST {
                 switch conflictResolution {
                 case .skip:
-                    try? FileManager.default.removeItem(at: partURL)
+                    guard Darwin.unlink(partURL.path) == 0 || errno == ENOENT else {
+                        throw ADBFileError.protocolError(stage: "publish", detail: "跳过同名文件时无法清理临时文件")
+                    }
                     return nil
                 case .keepBoth:
                     conflictAttempts += 1
                     if conflictAttempts > ADBTransferPlanner.maxRenameAttempt {
                         throw ADBFileError.invalidFileName("同名文件过多，已达到本地发布重命名上限")
                     }
-                    let existing = (try? FileManager.default.contentsOfDirectory(atPath: targetDirectory.path)) ?? []
+                    let existing = try FileManager.default.contentsOfDirectory(atPath: targetDirectory.path)
                     let occupied = Set(existing.map(ADBTransferPlanner.normalizeMacAPFSName)).union(triedNormalized)
                     candidateName = try ADBTransferPlanner.nextAvailableRenameCandidate(
                         originalName: baseName,

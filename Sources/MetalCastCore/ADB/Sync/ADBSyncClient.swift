@@ -470,6 +470,9 @@ public struct ADBSyncClient: Sendable {
             }
 
             if tag == "DONE" {
+                guard headerData.readUInt32LE(at: 4) == 0 else {
+                    throw ADBFileError.protocolError(stage: "RECV", detail: "DONE 尾帧长度非零")
+                }
                 if totalReceived != lastReportedBytes {
                     onProgress(totalReceived)
                 }
@@ -495,16 +498,18 @@ public struct ADBSyncClient: Sendable {
                 throw ADBFileError.protocolError(stage: "RECV", detail: "DATA 分块长度 \(dataLen) 超过 64 KiB 上限")
             }
 
-            if dataLen > 0 {
-                let chunk = try await connection.readExact(dataLen, timeout: idleTimeout, stage: "RECV")
-                try Self.writeAllToFileDescriptor(destinationFD, data: chunk)
-                totalReceived &+= UInt64(dataLen)
-                let now = Date()
-                if now.timeIntervalSince(lastProgressTime) >= 0.08 {
-                    lastProgressTime = now
-                    lastReportedBytes = totalReceived
-                    onProgress(totalReceived)
-                }
+            // Empty files end with DONE. Empty DATA frames cannot renew the idle timeout.
+            guard dataLen > 0 else {
+                throw ADBFileError.protocolError(stage: "RECV", detail: "DATA 为空，下载没有进展")
+            }
+            let chunk = try await connection.readExact(dataLen, timeout: idleTimeout, stage: "RECV")
+            try Self.writeAllToFileDescriptor(destinationFD, data: chunk)
+            totalReceived &+= UInt64(dataLen)
+            let now = Date()
+            if now.timeIntervalSince(lastProgressTime) >= 0.08 {
+                lastProgressTime = now
+                lastReportedBytes = totalReceived
+                onProgress(totalReceived)
             }
         }
 

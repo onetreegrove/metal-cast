@@ -4,7 +4,7 @@ import Testing
 
 @Suite("ADBFileServiceIntegration")
 struct ADBFileServiceIntegrationTests {
-    private static func makeStatV2(size: UInt64, dev: UInt64 = 1, ino: UInt64 = 100, mtime: Int64 = 1_764_100_000) -> Data {
+    static func makeStatV2(size: UInt64, dev: UInt64 = 1, ino: UInt64 = 100, mtime: Int64 = 1_764_100_000) -> Data {
         var d = Data("LST2".utf8)
         d.appendUInt32LE(0) // errno
         d.appendUInt32LE(UInt32(dev & 0xFFFFFFFF)); d.appendUInt32LE(UInt32(dev >> 32))
