@@ -10,8 +10,9 @@ public final class MP4Recorder: @unchecked Sendable {
     private var writer: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var outputURL: URL?
-    private var startPTS: CMTime?
-    private var lastRebasedPTS: CMTime?
+    private var timeline = RecordingTimeline()
+    private var skipped = 0
+    private var waitingForKeyFrame = true
     private var frameCount: Int = 0
     private var active = false
 
@@ -45,8 +46,9 @@ public final class MP4Recorder: @unchecked Sendable {
                 self.writer = writer
                 self.videoInput = input
                 self.outputURL = outputURL
-                self.startPTS = nil
-                self.lastRebasedPTS = nil
+                self.timeline = RecordingTimeline()
+                self.skipped = 0
+                self.waitingForKeyFrame = true
                 self.frameCount = 0
                 self.lock.lock()
                 self.active = true
@@ -63,22 +65,19 @@ public final class MP4Recorder: @unchecked Sendable {
         guard isRecording else { return }
         nonisolated(unsafe) let sample = sampleBuffer
         queue.async { [weak self] in
-            guard let self, let writer = self.writer, let input = self.videoInput,
-                  writer.status == .writing else { return }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-            guard pts.isValid else { return }
-
-            if self.startPTS == nil {
-                guard Self.isSyncSample(sample) else { return }
-                self.startPTS = pts
-                writer.startSession(atSourceTime: .zero)
-            }
-            guard let origin = self.startPTS, input.isReadyForMoreMediaData else { return }
-            let rebasedPTS = CMTimeSubtract(pts, origin)
-            guard rebasedPTS.seconds >= 0 else { return }
-            if let last = self.lastRebasedPTS, CMTimeCompare(rebasedPTS, last) <= 0 {
+            guard let self, let writer = self.writer, let input = self.videoInput else { return }
+            guard writer.status == .writing else { return }
+            if self.waitingForKeyFrame && !Self.isSyncSample(sample) {
+                if self.frameCount > 0 { self.skipped += 1 }
                 return
             }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+            guard pts.isNumeric, input.isReadyForMoreMediaData else {
+                self.markMissingFrame()
+                return
+            }
+            if !self.timeline.started { writer.startSession(atSourceTime: .zero) }
+            let rebasedPTS = self.timeline.map(pts)
             let duration = CMSampleBufferGetDuration(sample)
             var timing = CMSampleTimingInfo(
                 duration: duration.isValid ? duration : CMTime(value: 1, timescale: 60),
@@ -93,12 +92,18 @@ public final class MP4Recorder: @unchecked Sendable {
                 sampleTimingArray: &timing,
                 sampleBufferOut: &copy
             )
-            guard status == noErr, let copy else { return }
-            if input.append(copy) {
-                self.lastRebasedPTS = rebasedPTS
-                self.frameCount += 1
+            guard status == noErr, let copy, input.append(copy) else {
+                self.markMissingFrame()
+                return
             }
+            self.waitingForKeyFrame = false
+            self.frameCount += 1
         }
+    }
+
+    private func markMissingFrame() {
+        skipped += 1
+        waitingForKeyFrame = true
     }
 
     public func stop(completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
@@ -118,10 +123,15 @@ public final class MP4Recorder: @unchecked Sendable {
             self.writer = nil
             self.videoInput = nil
             self.outputURL = nil
-            self.startPTS = nil
-            self.lastRebasedPTS = nil
+            let skipped = self.skipped
             self.frameCount = 0
 
+            guard writer.status == .writing else {
+                let error = writer.error ?? CocoaError(.fileWriteUnknown)
+                try? FileManager.default.removeItem(at: writer.outputURL)
+                completion(.failure(error))
+                return
+            }
             guard wroteFrames else {
                 writer.cancelWriting()
                 try? FileManager.default.removeItem(at: writer.outputURL)
@@ -134,7 +144,14 @@ public final class MP4Recorder: @unchecked Sendable {
                 let temporary = writer.outputURL
                 if writer.status == .completed {
                     do {
-                        completion(.success(try Self.publish(temporary, to: url)))
+                        let published = try Self.publish(temporary, to: url)
+                        if skipped == 0 {
+                            completion(.success(published))
+                        } else {
+                            let message = "录屏不完整，丢失 \(skipped) 帧。可播放部分已保存到 \(published.lastPathComponent)"
+                            completion(.failure(NSError(domain: "MetalCast.MP4Recorder", code: -7,
+                                                        userInfo: [NSLocalizedDescriptionKey: message])))
+                        }
                     } catch {
                         try? FileManager.default.removeItem(at: temporary)
                         completion(.failure(error))
@@ -171,5 +188,39 @@ public final class MP4Recorder: @unchecked Sendable {
         }
         let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
         return !notSync
+    }
+}
+
+/// Device clocks can restart at a codec or display change. Preserve positive
+/// source intervals and join each new epoch one frame after the previous one.
+struct RecordingTimeline {
+    private var lastSource: CMTime?
+    private var lastOutput = CMTime.zero
+    private var cadence = CMTime(value: 1, timescale: 60)
+
+    var started: Bool { lastSource != nil }
+
+    mutating func map(_ source: CMTime) -> CMTime {
+        guard let previous = lastSource else {
+            lastSource = source
+            return .zero
+        }
+        let delta = CMTimeSubtract(source, previous)
+        // An isolated late/duplicate packet must not move the reference clock
+        // backwards and count the same interval again on the next frame.
+        if delta.isNumeric, delta.seconds <= 0, delta.seconds >= -0.1 {
+            lastOutput = CMTimeAdd(lastOutput, cadence)
+            if source == .zero { lastSource = source }
+            return lastOutput
+        }
+        lastSource = source
+        if delta.isNumeric && CMTimeCompare(delta, .zero) > 0 {
+            // A static screen can leave a long gap. Do not repeat it on a reset.
+            if delta.seconds <= 0.25 { cadence = delta }
+            lastOutput = CMTimeAdd(lastOutput, delta)
+        } else {
+            lastOutput = CMTimeAdd(lastOutput, cadence)
+        }
+        return lastOutput
     }
 }
