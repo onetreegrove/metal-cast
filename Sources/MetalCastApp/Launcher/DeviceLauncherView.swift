@@ -189,6 +189,9 @@ struct DeviceLauncherView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
                     sectionHeader("已连接设备 (\(onlineDevices.count))") {
+                        if coordinator.hasOpenWindows {
+                            windowActions
+                        }
                         Button {
                             Task { await session.refreshDevices() }
                         } label: {
@@ -207,6 +210,21 @@ struct DeviceLauncherView: View {
                         }
                     }
 
+                    ForEach(session.wirelessKeepAlive.pendingSerials, id: \.self) { serial in
+                        HStack {
+                            Text("\(serial) · 等待无线重连").font(.caption)
+                            Spacer()
+                            Button("取消重连") { session.wirelessKeepAlive.cancel(serial) }
+                                .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                        }
+                    }
+                    if let warning = session.wirelessKeepAlive.warning {
+                        HStack {
+                            Text(warning).font(.caption).foregroundStyle(MCTheme.warning)
+                            Spacer()
+                            Button("关闭") { session.wirelessKeepAlive.dismissWarning() }
+                        }
+                    }
                     if !pendingDevices.isEmpty {
                         let candidates = removableDevices
                         sectionHeader("待处理 (\(pendingDevices.count))") {
@@ -399,6 +417,14 @@ struct DeviceLauncherView: View {
             Button("设备详情…") {
                 showWindow(.details(device))
             }
+            if let mirror, mirror.isStreaming, device.isRemoteVideoTransport, !mirror.usesMuMuPacing {
+                let enabled = session.wirelessKeepAlive.isEnabled(for: mirror)
+                Button(enabled ? "关闭持续无线重连" : "本次投屏持续无线重连") {
+                    if enabled { session.wirelessKeepAlive.cancel(device.serial) }
+                    else { session.wirelessKeepAlive.enable(mirror) }
+                }
+                .disabled(!enabled && !session.wirelessKeepAlive.canEnable(mirror))
+            }
             if let mirror, mirror.canStop {
                 Divider()
                 Button(mirror.userStopTitle) { mirror.requestUserStop() }
@@ -490,26 +516,58 @@ struct DeviceLauncherView: View {
         .overlay(RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous).strokeBorder(MCTheme.border, lineWidth: 1))
     }
 
+    private var windowActions: some View {
+        Menu {
+            Button("平铺投屏窗口（收起侧栏）") {
+                popover.dismiss()
+                coordinator.tileMirrors()
+            }.disabled(streamingSessions.count < 2)
+            Button("显示全部设备窗口") {
+                popover.dismiss()
+                coordinator.setWindowsMinimized(false)
+            }
+            Button("最小化全部普通窗口") { coordinator.setWindowsMinimized(true) }
+            Divider()
+            Button("停止全部录屏") {
+                for mirror in streamingSessions where mirror.isRecordingVideo { mirror.toggleVideoRecording() }
+            }.disabled(!streamingSessions.contains(where: \.isRecordingVideo))
+            Button("停止全部自动操作") {
+                for mirror in streamingSessions where mirror.autoClickActive { mirror.stopAutoClick() }
+            }.disabled(!streamingSessions.contains(where: \.autoClickActive))
+        } label: {
+            Label("窗口", systemImage: "rectangle.grid.2x2")
+        }
+        .menuStyle(.borderlessButton).fixedSize().help("批量管理设备窗口、录屏与自动操作")
+    }
+
     private var groupControlCard: some View {
         let isEnabled = session.groupControlEnabled
         let leaderTitle = session.orderedSessions.first { $0.id == session.groupControlLeaderID }?.title
         return MCCard(padding: 10) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("多设备协同 (\(streamingSessions.count) 台)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MCTheme.textPrimary)
-                    Text(isEnabled ? "主控：\(leaderTitle ?? "已选择")" : "同步返回、主屏、息屏、音量与清后台")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(MCTheme.textSecondary)
-                        .lineLimit(1)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("多设备协同 (\(streamingSessions.count) 台)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(MCTheme.textPrimary)
+                        Text(isEnabled ? "主控：\(leaderTitle ?? "已选择")" : "同步返回、主屏、息屏、音量与清后台")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(MCTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button(isEnabled ? "关闭群控" : "开启群控") {
+                        session.setGroupControlEnabled(!isEnabled)
+                    }
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true, isActive: isEnabled))
+                    .disabled(!isEnabled && !streamingSessions.contains(where: \.canControl))
                 }
-                Spacer(minLength: 4)
-                Button(isEnabled ? "关闭群控" : "开启群控") {
-                    session.setGroupControlEnabled(!isEnabled)
+                if isEnabled {
+                    Toggle("同步触控、滚动与导航键", isOn: Binding(
+                        get: { session.syncManualInput }, set: { session.setManualInputSync($0) }))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help("按画面比例同步到可控窗口，不发送文字、剪贴板、宏或键位映射。切换主控后需重新开启。")
                 }
-                .buttonStyle(MCButtonStyle(.secondary, compact: true, isActive: isEnabled))
-                .disabled(!isEnabled && !streamingSessions.contains(where: \.canControl))
             }
         }
     }

@@ -170,3 +170,64 @@ public final class DeviceWorkspaceCoordinator: ObservableObject {
         openDeviceIDs.removeAll { $0 == deviceID }
     }
 }
+
+extension DeviceWorkspaceCoordinator {
+    /// Choose the grid with the greatest usable video area, within one visible display.
+    static func tileFrames(_ videos: [WorkspaceGeometry], in bounds: CGRect) -> [CGRect]? {
+        guard !videos.isEmpty, bounds.width > 0, bounds.height > 0 else { return nil }
+        var best: [CGRect]?
+        var bestScore: CGFloat = 0
+        for columns in 1...videos.count {
+            let rows = (videos.count + columns - 1) / columns
+            let width = floor(bounds.width / CGFloat(columns))
+            let height = floor(bounds.height / CGFloat(rows))
+            var frames: [CGRect] = []
+            var score: CGFloat = 0
+            for (index, geometry) in videos.enumerated() {
+                let cell = CGRect(x: bounds.minX + CGFloat(index % columns) * width,
+                                  y: bounds.maxY - CGFloat(index / columns + 1) * height,
+                                  width: width, height: height).insetBy(dx: 4, dy: 4)
+                let minimum = geometry.minimum
+                guard cell.width >= minimum.width, cell.height >= minimum.height else { break }
+                let fit = WorkspaceGeometry(aspect: geometry.aspect, rightWidth: geometry.rightWidth,
+                    bottomHeight: geometry.bottomHeight, collapsed: true, available: cell.size,
+                    borderless: geometry.borderless)
+                let size = fit.fitted(length: max(cell.width, cell.height))
+                let frame = CGRect(x: floor(cell.midX - size.width / 2), y: floor(cell.midY - size.height / 2),
+                                   width: size.width, height: size.height)
+                guard bounds.contains(frame) else { break }
+                frames.append(frame)
+                score += size.width * size.height
+            }
+            if frames.count == videos.count && score > bestScore {
+                best = frames
+                bestScore = score
+            }
+        }
+        return best
+    }
+
+    func tileMirrors() {
+        let candidates = openControllers.filter { $0.state.activeSession?.isStreaming == true && $0.tileGeometry != nil }
+        guard let screen = NSScreen.main ?? NSScreen.screens.first, !candidates.isEmpty else { return }
+        let geometries = candidates.compactMap(\.tileGeometry)
+        guard let frames = Self.tileFrames(geometries, in: screen.visibleFrame) else {
+            MCAlert.info(title: "当前屏幕空间不足", message: "请减少投屏窗口数量或选择更大的屏幕后重试。原布局已保留。")
+            return
+        }
+        for (controller, frame) in zip(candidates, frames) { controller.tile(in: frame) }
+    }
+
+    func setWindowsMinimized(_ minimized: Bool) {
+        for controller in openControllers {
+            guard let window = controller.window, window.attachedSheet == nil,
+                  !window.styleMask.contains(.fullScreen) else { continue }
+            if minimized {
+                if window.styleMask.contains(.miniaturizable) { window.miniaturize(nil) }
+            } else {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.orderFront(nil)
+            }
+        }
+    }
+}

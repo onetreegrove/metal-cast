@@ -74,6 +74,26 @@ public final class SessionManager: ObservableObject {
         didSet { preferences.autoMuteAdditionalWindows = autoMuteAdditionalWindows }
     }
     @Published public private(set) var groupControlLeaderID: UUID?
+    let groupInputs = GroupInputRouter()
+    @Published private(set) var syncManualInput = false
+
+    func setManualInputSync(_ enabled: Bool) {
+        groupInputs.releaseAll()
+        syncManualInput = enabled && groupControlEnabled
+    }
+
+    func endGroupGesture(for mirror: MirrorSession) {
+        if groupControlLeaderID == mirror.id { groupInputs.releaseAll() }
+        else { groupInputs.release(mirror.id) }
+    }
+
+    func routeManualInput(_ message: ControlMessage, from leader: MirrorSession) {
+        guard syncManualInput, groupControlLeaderID == leader.id, isBound(leader), leader.canControl else { return }
+        groupInputs.route(message, to: orderedSessions.filter {
+            $0 !== leader && isBound($0) && $0.canControl && !$0.autoClickActive
+        })
+    }
+
     public var groupControlEnabled: Bool { groupControlLeaderID != nil }
     @Published private(set) var clipboardOwnerID: UUID?
     private var loadingOptions = false
@@ -120,7 +140,8 @@ public final class SessionManager: ObservableObject {
     }
 
     @Published private(set) var packageOperations: Set<ADBDevice.ID> = []
-    private var terminating = false
+    private(set) var terminating = false
+    lazy var wirelessKeepAlive = WirelessKeepAlive(owner: self)
     private var focusedID: UUID?
     private var latestFocusRequest: UUID?
     private var wirelessSwitches: [String: (usb: String, target: WirelessTarget)] = [:]
@@ -344,6 +365,7 @@ public final class SessionManager: ObservableObject {
         guard mirror.isCurrent, mirror.phase == .starting, !mirror.hasReceivedFirstFrame,
               mirror.options.selectedCodec == "h265", mirror.retryReason == nil,
               videoEncoders[mirror.device.id]?.h264 != false, !terminating else { return false }
+        if wirelessKeepAlive.fallback(mirror, codec: reason) { return true }
         mirror.stop()
         pendingRestarts[mirror.id] = .retryH264(reason)
         mirror.objectWillChange.send()
@@ -354,6 +376,7 @@ public final class SessionManager: ObservableObject {
     func retryWithStockServer(_ mirror: MirrorSession) -> Bool {
         guard mirror.isCurrent, mirror.phase == .starting, !mirror.hasReceivedFirstFrame,
               mirror.usesWirelessPacing, !mirror.wirelessFallback, !terminating else { return false }
+        if wirelessKeepAlive.fallback(mirror, stock: true) { return true }
         mirror.stop()
         pendingRestarts[mirror.id] = .retryStockServer
         mirror.objectWillChange.send()
@@ -364,6 +387,10 @@ public final class SessionManager: ObservableObject {
     /// Reuse the existing cleanup and cancellation path. The transport must
     /// remain online continuously. Never resume a recording, script or mic.
     func recoverStream(_ mirror: MirrorSession) -> Bool {
+        if wirelessKeepAlive.isEnabled(for: mirror), mirror.isCurrent, mirror.isStreaming {
+            mirror.stop(failure: "无线投屏已中断，正在核对原设备…", recoverWireless: true)
+            return true
+        }
         guard !terminating, mirror.isCurrent, mirror.isStreaming,
               mirror.device.isRemoteVideoTransport, mirror.device.transportId != nil,
               mirror.recoveryScreenOff == nil, !mirror.isRecordingVideo, !mirror.autoClickActive,
@@ -401,6 +428,7 @@ public final class SessionManager: ObservableObject {
             }
         } else {
             let leader = sessions.values.first { $0.id == groupControlLeaderID }
+            setManualInputSync(false)
             groupControlLeaderID = nil
             leader?.activeMTKView?.showFeedback("已关闭群控同步")
         }
@@ -420,6 +448,7 @@ public final class SessionManager: ObservableObject {
             return
         }
         let followers = orderedSessions.filter { $0.id != leader.id && $0.canControl }
+        setManualInputSync(false)
         groupControlLeaderID = leader.id
         leader.activeMTKView?.showFeedback("已开启群控同步（\(followers.count) 个跟随窗口）", symbolName: "person.2.wave.2")
     }
@@ -570,7 +599,17 @@ public final class SessionManager: ObservableObject {
     }
 
     func startOrFocus(device: ADBDevice) {
+        if sessions[device.id] == nil { wirelessKeepAlive.cancel(device.serial) }
         startOrFocus(device: device, retry: nil)
+    }
+
+    func resumeWireless(_ device: ADBDevice, previous: MirrorSession,
+                        reason: VideoEncoderFailure?, stock: Bool) -> MirrorSession? {
+        guard !terminating, !isSwitching(device), cleanupOperation == nil, isOnline(device),
+              !packageOperations.contains(device.id),
+              !sessions.values.contains(where: { $0.device.serial == device.serial }) else { return nil }
+        startOrFocus(device: device, retry: (previous, reason, stock), recovering: true)
+        return sessions[device.id]
     }
 
     private func startOrFocus(device: ADBDevice,
@@ -665,6 +704,7 @@ public final class SessionManager: ObservableObject {
         let restart = pendingRestarts.removeValue(forKey: mirror.id)
         guard sessions[mirror.key] === mirror else { return }
         if groupControlLeaderID == mirror.id {
+            setManualInputSync(false)
             groupControlLeaderID = nil
         }
         if focusedID == mirror.id { focusedID = nil }
@@ -709,6 +749,7 @@ public final class SessionManager: ObservableObject {
 
     func stopAllAndAwaitCleanup(timeout: TimeInterval = 2) async {
         terminating = true
+        wirelessKeepAlive.cancelAll()
         deviceHistory.update(from: devices, to: [])
         discardEncoderProbes(except: [])
         clipboard.setOwner(nil)
@@ -809,7 +850,7 @@ public final class SessionManager: ObservableObject {
         if let previous = self.generation {
             guard let generation, generation >= previous else { return }
         }
-        if self.generation != generation { appLists.removeAll() }
+        if self.generation != generation { appLists.removeAll(); wirelessKeepAlive.cancelAll() }
         let online = Set(list.filter { $0.state == .device }.map(\.id))
         let retained = self.generation == generation ? online : []
         // A transport ID can be reused after disconnect or an ADB server restart.
@@ -834,7 +875,7 @@ public final class SessionManager: ObservableObject {
             appManagers.removeObject(forKey: model.device.id as NSString)
         }
         for mirror in Array(sessions.values) where !isBound(mirror) {
-            mirror.stop(failure: "设备已断开或连接已变化，请重新投屏")
+            mirror.stop(failure: "设备已断开或连接已变化，请重新投屏", recoverWireless: true)
         }
         if let current = selectedDevice {
             selectedDevice = list.first(where: { $0.id == current.id })

@@ -30,6 +30,7 @@ extension SessionManager {
     func protectedSerials(_ connected: [ADBDevice], excludingOffline target: String? = nil) -> Set<String> {
         var serials = Set((devices + connected).filter { $0.serial != target || $0.state != .offline }.map(\.serial))
         serials.formUnion(sessions.values.map { $0.device.serial })
+        serials.formUnion(wirelessKeepAlive.pendingSerials)
         if target == nil {
             // A disconnected window may still write its layout on close.
             serials.formUnion(workspaces.openControllers.map { $0.state.device.serial })

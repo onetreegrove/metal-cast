@@ -19,6 +19,27 @@ struct FrameProgress {
     }
 }
 
+/// The stream samples once per second. Empty windows on a static screen
+/// count towards idle time but do not dilute decoder or active FPS averages.
+struct StreamHistory {
+    private(set) var samples = [LiveStreamTelemetry]()
+
+    mutating func add(_ value: LiveStreamTelemetry) {
+        if samples.count == 60 { samples.removeFirst() }
+        samples.append(value)
+    }
+
+    var summary: String {
+        let active = samples.filter { $0.fps > 0 }
+        guard !active.isEmpty else { return "等待新画面，静止画面可能暂停送帧" }
+        let fps = active.reduce(0.0) { $0 + $1.fps } / Double(active.count)
+        let peak = samples.map(\.bitrateMbps).max() ?? 0
+        let worst = active.map(\.decodeLatencyMs).max() ?? 0
+        return String(format: "有画面更新 %d/%d 秒  ·  平均 %.1f fps  ·  峰值 %.2f Mbps  ·  最高平均解码 %.1f ms",
+                      active.count, samples.count, fps, peak, worst)
+    }
+}
+
 struct SessionDiagnosticsSheet: View {
     @ObservedObject var mirror: MirrorSession
     @ObservedObject var session = SessionManager.shared
@@ -197,6 +218,27 @@ struct SessionDiagnosticsSheet: View {
                                 .padding(.vertical, 10)
                             }
                         }
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("最近一分钟 · 解码帧率")
+                            .font(.system(size: 12, weight: .semibold))
+                        let history = mirror.telemetryHistory
+                        Canvas { context, size in
+                            let step = size.width / 60
+                            let ceiling = max(1, history.samples.map(\.fps).max() ?? 0)
+                            for (index, sample) in history.samples.enumerated() {
+                                let height = max(1, sample.fps / ceiling * size.height)
+                                let x = CGFloat(60 - history.samples.count + index) * step
+                                let bar = CGRect(x: x, y: size.height - height, width: max(1, step - 2), height: height)
+                                context.fill(Path(bar), with: .color(sample.fps > 0 ? MCTheme.accent : MCTheme.borderSubtle))
+                            }
+                        }
+                        .frame(height: 24)
+                        .accessibilityHidden(true)
+                        Text(history.summary)
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(MCTheme.textSecondary)
                     }
 
                     Text(adviceText)

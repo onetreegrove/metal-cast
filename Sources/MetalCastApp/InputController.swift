@@ -9,6 +9,8 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         set { geometryLock.withLock { size = newValue } }
     }
     var recorder: MacroRecorder?
+    @MainActor var onGroupInput: ((ControlMessage) -> Void)?
+    var isTouching: Bool { lastTouch != nil }
     var onManualPress: (() -> Void)?
     var onManualRelease: (() -> Void)?
     public var invertScroll: Bool = false
@@ -42,6 +44,9 @@ public final class InputController: ScriptSink, @unchecked Sendable {
             if case .injectTouch(.down, _, _, _) = message, source == .user { onManualPress?() }
             recorder?.capture(message, source: source, at: Int(ScriptRunner.monotonicMS()))
             connection.sendControlMessage(message, coalesceMove: source == .user)
+            if source == .user, Thread.isMainThread {
+                MainActor.assumeIsolated { onGroupInput?(message) }
+            }
         }
         return .sent
     }
@@ -101,7 +106,7 @@ public final class InputController: ScriptSink, @unchecked Sendable {
         send(.injectTouch(action: .up, pointerId: genericFingerId, position: point, resolution: resolutionSize), source: .user)
     }
 
-    private var resolutionSize: ControlMessage.Size {
+    var resolutionSize: ControlMessage.Size {
         let snapshot = deviceSize
         let safeW = UInt16(clamping: max(1, Int(snapshot.width)))
         let safeH = UInt16(clamping: max(1, Int(snapshot.height)))

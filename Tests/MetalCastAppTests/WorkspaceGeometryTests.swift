@@ -175,3 +175,22 @@ struct WorkspaceGeometryTests {
         }
     }
 }
+
+extension WorkspaceGeometryTests {
+    @Test("Window grid respects visible bounds, aspect and minimum sizes without overlap")
+    func batchGrid() throws {
+        let screen = CGRect(x: -1920, y: 30, width: 1920, height: 1000)
+        let videos = [0.45, 0.6, 1.8, 0.5].map {
+            WorkspaceGeometry(aspect: $0, rightWidth: 0, bottomHeight: 0, collapsed: true,
+                              available: screen.size, borderless: true)
+        }
+        let frames = try #require(DeviceWorkspaceCoordinator.tileFrames(videos, in: screen))
+        #expect(frames.count == videos.count)
+        for (i, frame) in frames.enumerated() {
+            #expect(screen.contains(frame))
+            #expect(abs(frame.width / frame.height - videos[i].aspect) < 0.01)
+            #expect(!frames.prefix(i).contains { $0.intersects(frame) })
+        }
+        #expect(DeviceWorkspaceCoordinator.tileFrames(videos, in: CGRect(x: 0, y: 0, width: 120, height: 120)) == nil)
+    }
+}

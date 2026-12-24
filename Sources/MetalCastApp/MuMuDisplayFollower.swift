@@ -10,6 +10,7 @@ final class MuMuDisplayFollower {
     private let adb: ADBManager
     private let device: ADBDevice
     private var homeTask: Task<Void, Never>?
+    private var launcherProbe: Task<Void, Never>?
     private var task: Task<Void, Never>?
     private var opening: Task<Void, Never>?
     private var retry: Task<Void, Never>?
@@ -64,6 +65,7 @@ final class MuMuDisplayFollower {
 
     func stop() -> Task<Void, Never>? {
         session?.activeMTKView?.inputController.onManualRelease = nil
+        launcherProbe?.cancel()
         homeTask?.cancel()
         opening?.cancel()
         retry?.cancel()
@@ -81,6 +83,16 @@ final class MuMuDisplayFollower {
             guard let self, self.app == nil, self.session?.canControl == true else { return }
             self.policy = MuMuDisplayPolicy()
             signals.yield(.windowEvent)
+            // A slow launch can still report desktop focus on the first probe.
+            // Coalesce repeated taps and avoid waiting for the 6 s fallback.
+            self.launcherProbe?.cancel()
+            self.launcherProbe = Task { [weak self] in
+                for delay in [350, 850] {
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                    guard let self, self.active, self.app == nil else { return }
+                    signals.yield(.immediate)
+                }
+            }
         }
         let watching = Task { try? await adb.watchMuMuFocus(device) { signals.yield(.windowEvent) } }
         let fallback = Task {
@@ -104,6 +116,7 @@ final class MuMuDisplayFollower {
                 scheduleProbe(after: .milliseconds(250))
             }
         }
+        launcherProbe?.cancel()
         fallback.cancel()
         retry?.cancel()
         watching.cancel()
@@ -150,6 +163,7 @@ final class MuMuDisplayFollower {
             restoreDesktop()
             return
         }
+        launcherProbe?.cancel()
         if let app, app.displayID == target {
             if app.disconnected {
                 if !app.presented { staged = false }

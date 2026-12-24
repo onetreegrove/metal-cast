@@ -611,6 +611,10 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         self.state.activeSession = session
         self.state.failureMessage = nil
         mtkView.mirror = session
+        mtkView.inputController.onGroupInput = { [weak session] message in
+            guard let session else { return }
+            session.owner?.routeManualInput(message, from: session)
+        }
         mtkView.isReadOnly = session.options.readOnlyMode
         taskModel.syncPermissions()
         mtkView.isHidden = false
@@ -639,6 +643,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         state.showingAutoClickEditor = false
         mtkView.gameInputController.deactivateGameMode()
         mtkView.endManualInput()
+        mtkView.inputController.onGroupInput = nil
         mtkView.mirror = nil
         self.mirror = nil
         if state.isBorderless { applyCollapsedLayout(animated: false) }
@@ -683,6 +688,9 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         videoHeight = CGFloat(height)
         let nowLandscape = width > height
         let previous = mtkView.inputController.deviceSize
+        if previous != CGSize(width: width, height: height), let mirror {
+            sessionManager.endGroupGesture(for: mirror)
+        }
         if (previous.width > previous.height) != nowLandscape {
             state.autoClickModel?.directionWillChange(to: .init(width: UInt16(clamping: width), height: UInt16(clamping: height)))
         }
@@ -777,6 +785,30 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         wantsImmersive = enabled
         applyCollapsedLayout(animated: false)
         persistWindowMode()
+    }
+
+    var tileGeometry: WorkspaceGeometry? {
+        guard hasVideoSize, let window, window.attachedSheet == nil, !window.inLiveResize,
+              !fullScreenTransition, !window.styleMask.contains(.fullScreen) else { return nil }
+        let bar = state.toolbarHidden || state.isBorderless ? 0 : compactToolbarWidth
+        return WorkspaceGeometry(aspect: videoWidth / videoHeight,
+            rightWidth: state.toolbarAtBottom ? 0 : bar,
+            bottomHeight: state.toolbarAtBottom ? bar : 0,
+            collapsed: true, available: geometry.available, borderless: state.isBorderless)
+    }
+
+    func tile(in frame: CGRect) {
+        guard let window, tileGeometry != nil else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        if !state.inspectorHidden {
+            state.isInspectorCollapsed = true
+            wantsImmersive = false
+            applyCollapsedLayout(animated: false)
+        }
+        phonePaneWidthConstraint.constant = frame.width - geometry.rightWidth - geometry.dividerWidth
+        window.setFrame(frame, display: true)
+        window.orderFront(nil)
+        layoutPhoneScreen()
     }
 
     func toggleInspectorCollapsed() {
@@ -1187,6 +1219,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     }
 
     public func windowWillClose(_ notification: Notification) {
+        sessionManager.wirelessKeepAlive.cancelWindow(state.device)
         persistWindowMode()
         persistGeometry()
         quickPopover?.performClose(nil)

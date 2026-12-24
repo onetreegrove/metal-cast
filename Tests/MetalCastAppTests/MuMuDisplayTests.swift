@@ -6,6 +6,18 @@ import Testing
 @MainActor
 @Suite("MuMu independent application displays")
 struct MuMuDisplayTests {
+    @Test func sessionHistoryBoundsIdleWindowsAndSwitches() {
+        var series = StreamHistory()
+        series.add(.init(fps: 90, bitrateMbps: 40, decodeLatencyMs: 150))
+        for _ in 0..<59 { series.add(.init()) }
+        series.add(.init(fps: 20, bitrateMbps: 2.2, decodeLatencyMs: 4))
+        #expect(series.samples.count == 60)
+        #expect(series.summary.contains("1/60") && series.summary.contains("20.0 fps"))
+        #expect(series.summary.contains("2.20 Mbps") && series.summary.contains("4.0 ms"))
+        series = StreamHistory()
+        #expect(series.summary.contains("等待新画面"))
+    }
+
     @Test("MuMu passes regular frames directly and retains only the newest two in a burst")
     func burstDelivery() {
         let start = DispatchTime.now()

@@ -119,6 +119,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     }
     @Published private(set) var statusMessage = "正在初始化投屏服务…"
     @Published private(set) var liveTelemetry = LiveStreamTelemetry()
+    private(set) var telemetryHistory = StreamHistory()
     @Published private(set) var autoClickActive = false
     @Published private(set) var isAudioMuted: Bool = false
     @Published var playbackVolume: Float {
@@ -167,6 +168,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     var activeHostWindow: NSWindow? { workspace?.window }
     func setAutoClickActive(_ active: Bool) {
         guard isCurrent, autoClickActive != active else { return }
+        if active { owner?.endGroupGesture(for: self) }
         autoClickActive = active
     }
 
@@ -679,6 +681,7 @@ final class MirrorSession: ObservableObject, Identifiable {
                         next.height = snap.height
                     }
                     next.elapsedSeconds += 1
+                    if !self.switchingDisplay { self.telemetryHistory.add(next) }
                     self.liveTelemetry = next
                 }
             }
@@ -720,6 +723,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     /// or route input to it while the new encoder is still starting.
     func beginMuMuSwitch() {
         guard isCurrent, isStreaming, !switchingDisplay, let workspace else { return }
+        owner?.endGroupGesture(for: self)
         switchingDisplay = true
         // A script or partial gesture must never continue on another display.
         workspace.state.autoClickModel?.endPicking(commit: false)
@@ -740,6 +744,8 @@ final class MirrorSession: ObservableObject, Identifiable {
         switchingDisplay = false
         visibleVideo = next
         self.displayID = displayID
+        telemetryHistory = StreamHistory()
+        _ = next.telemetry.snapshotAndResetWindow()
         if !options.readOnlyMode {
             let input = workspace.mtkView.inputController
             if let appConnection, let displayFollower {
@@ -779,9 +785,15 @@ final class MirrorSession: ObservableObject, Identifiable {
         stop()
     }
 
-    func stop(failure: String? = nil) {
+    func stop(failure: String? = nil, recoverWireless: Bool = false) {
         owner?.cancelRestart(self)
-        guard phase != .stopping else { return }
+        guard phase != .stopping else {
+            if failure == nil { owner?.wirelessKeepAlive.cancelWindow(device) }
+            return
+        }
+        let retryStartup = phase == .starting && recoveryScreenOff != nil && failure != nil
+        owner?.wirelessKeepAlive.stopping(self, reconnect: recoverWireless || retryStartup)
+        owner?.endGroupGesture(for: self)
         phase = .stopping
         let ws = workspace
         finishRecording()

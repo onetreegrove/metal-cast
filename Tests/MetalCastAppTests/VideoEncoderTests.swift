@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Metal
 import MetalCastCore
 import Testing
@@ -58,6 +59,8 @@ struct VideoEncoderTests {
         echo "$*" >> commands
         case "$*" in
           *get-serialno*) if [ -f wifi ]; then echo 192.0.2.17:5555; elif [ "$2" = 8 ]; then echo other; else echo encoder-test; fi ;;
+          *ro.serialno*) cat hardware ;;
+          *get-current-user*) cat user ;;
           *ro.build.version.sdk*) cat sdk ;;
           *"pm path"*) if [ -e mumu ]; then echo package:/system/priv-app/nemu-cloner/nemu-cloner.apk; fi ;;
           *list_encoders=true)
@@ -71,7 +74,7 @@ struct VideoEncoderTests {
             for arg do case "$arg" in tcp:*) echo "${arg#tcp:}" >> ports ;; esac; done ;;
           *video_codec=h265*) echo '[server] ERROR: Capture/encoding error: java.lang.IllegalArgumentException: null' >&2; exit 1 ;;
           *video_codec=h264*) if [ -f stream ]; then exec sleep 30; fi; echo '[server] ERROR: MediaCodec$CodecException: ERROR_INSUFFICIENT_RESOURCE' >&2; exit 1 ;;
-          *" push "*) if [ -f stalled ]; then exec /bin/sleep 4; fi; exit 0 ;;
+          *" push "*) if [ -f stalled ]; then echo $$ > push.pid; exec /bin/sleep 30; fi; exit 0 ;;
           *" shell rm "*|*" reverse "*) exit 0 ;;
           *) exit 1 ;;
         esac
@@ -446,6 +449,116 @@ struct VideoEncoderTests {
         }
     }
 
+    @Test("Closing a window, losing its connection and quitting all seal a playable recording",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"),
+          arguments: ["window", "disconnect", "quit"])
+    func recordingTermination(_ scenario: String) async throws {
+        _ = NSApplication.shared
+        try await withManager(render: true) { manager, dir in
+            try Data().write(to: dir.appendingPathComponent("stream"))
+            manager.screenshotDirectoryPath = dir.path
+            try #require(manager.hasValidCustomScreenshotDirectory)
+            manager.preferences.save(MirrorLaunchOptions(selectedCodec: "h264", isAudioEnabled: false,
+                stayAwake: false, clipboardSyncEnabled: false, keyMapEnabled: false), for: phone)
+            let streams = MockStreams(manager, dir)
+            defer { streams.close() }
+            manager.startOrFocus(device: phone)
+            let mirror = try await streams.attach(phone, at: 0)
+            let feed = try #require(mirror.connection?.onVideoPacket)
+            let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("MetalCastMediaTests/Fixtures/1.h264")
+            let frame = try Data(contentsOf: fixture)
+            mirror.toggleVideoRecording()
+            try #require(mirror.isRecordingVideo)
+            for timestamp in [2_000_000, 2_040_000, 2_080_000, 0, 40_000, 80_000] {
+                feed(frame, Int64(timestamp))
+            }
+            switch scenario {
+            case "window":
+                let workspace = try #require(mirror.workspace)
+                workspace.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+            case "disconnect": streams.sockets[0].close()
+            default: await manager.stopAllAndAwaitCleanup()
+            }
+            try await streams.wait { manager.sessions.isEmpty && !manager.hasPendingRecordings }
+            let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "mp4" }
+            try #require(files.count == 1 && !files[0].lastPathComponent.hasPrefix("."))
+            let asset = AVURLAsset(url: files[0])
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let track = try #require(tracks.first)
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            reader.add(output)
+            try #require(reader.startReading())
+            var frames = 0
+            while let sample = output.copyNextSampleBuffer() { frames += CMSampleBufferGetNumSamples(sample) }
+            #expect(reader.status == .completed && frames == 6)
+        }
+    }
+
+    @Test func gestureEdges() throws {
+        let target = ControlMessage.Size(width: 65535, height: 2)
+        let mapped = try #require(GroupInputRouter.map(.init(x: .max, y: -1),
+            from: .init(width: 2, height: 1), to: target))
+        #expect(mapped.x == 65534 && mapped.y == 0)
+        #expect(GroupInputRouter.map(.init(x: 0, y: 0), from: .init(width: 0, height: 1), to: target) == nil)
+    }
+
+    @Test("Touch sync is opt-in, normalized and releases before control stops",
+          .enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func groupGesture() async throws {
+        _ = NSApplication.shared
+        try await withManager(render: true) { manager, dir in
+            try Data().write(to: dir.appendingPathComponent("stream"))
+            let streams = MockStreams(manager, dir)
+            defer { streams.close() }
+            for (index, device) in [phone, peer].enumerated() {
+                manager.preferences.save(MirrorLaunchOptions(isAudioEnabled: false, stayAwake: false,
+                    clipboardSyncEnabled: false, keyMapEnabled: false), for: device)
+                manager.startOrFocus(device: device)
+                _ = try await streams.attach(device, at: index)
+            }
+            let a = try #require(manager.session(for: phone))
+            let b = try #require(manager.session(for: peer))
+            let leader = try #require(a.activeMTKView?.inputController)
+            let follower = try #require(b.activeMTKView?.inputController)
+            let link = try #require(follower.connection)
+            manager.toggleGroupControl(leader: a)
+            #expect(!manager.syncManualInput)
+            let touch = ControlMessage.injectTouch(action: .down, pointerId: 1,
+                position: .init(x: 50, y: 200), resolution: .init(width: 101, height: 201))
+            follower.deviceSize = CGSize(width: 301, height: 401)
+            leader.sendControlMessage(touch)
+            manager.setManualInputSync(true)
+            leader.sendText("private")
+            leader.sendUnicodeText("private")
+            leader.send(touch, source: .gameMap)
+            leader.sendKeycode(19)
+            leader.sendControlMessage(.injectScroll(position: .init(x: 50, y: 200),
+                resolution: .init(width: 101, height: 201), hScroll: 1, vScroll: -1))
+            leader.sendControlMessage(touch)
+            manager.setGroupControlEnabled(false)
+            #expect(!manager.syncManualInput)
+            let size = ControlMessage.Size(width: 301, height: 401)
+            let point = ControlMessage.Point(x: 150, y: 400)
+            let expected: [ControlMessage] = [
+                .injectKeycode(action: .down, keycode: 19), .injectKeycode(action: .up, keycode: 19),
+                .injectScroll(position: point, resolution: size, hScroll: 1, vScroll: -1),
+                .injectTouch(action: .down, pointerId: GroupInputRouter.pointer, position: point, resolution: size),
+                .injectTouch(action: .up, pointerId: GroupInputRouter.pointer, position: point, resolution: size),
+                .rotateDevice
+            ]
+            link.sendControlMessage(.rotateDevice)
+            let bytes = expected.reduce(Data()) { $0 + $1.serialize() }
+            #expect(try await streams.sockets[3].readExact(bytes.count, timeout: 3) == bytes)
+            manager.toggleGroupControl(leader: a)
+            manager.setManualInputSync(true)
+            manager.toggleGroupControl(leader: b)
+            #expect(!manager.syncManualInput)
+        }
+    }
+
     @Test("Closing group control from the launcher stops broadcasts from both windows",
           .enabled(if: MTLCreateSystemDefaultDevice() != nil), arguments: [false, true])
     func closeGroupControl(_ firstReadOnly: Bool) async throws {
@@ -502,6 +615,89 @@ struct VideoEncoderTests {
             await b.cleanupTask?.value
             #expect(!manager.groupControlEnabled && a.canControl)
         }
+    }
+
+    @Test("Wireless keep-alive is explicit and bound to the device, foreground user and permissions",
+          .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"),
+          arguments: ["repeated", "fallback", "offline", "changedDevice", "changedUser", "readOnly", "close", "generation", "automation"])
+    func continuousRecovery(_ scenario: String) async throws {
+        _ = NSApplication.shared
+        try await withManager(render: true) { manager, dir in
+            let wifi = ADBDevice(serial: "192.0.2.17:5555", state: .device, transportId: "7")
+            func write(_ key: String, _ value: String) throws {
+                try Data(value.utf8).write(to: dir.appendingPathComponent(key))
+            }
+            try write("wifi", "")
+            try write("stream", "")
+            try write("sdk", "33")
+            try write("hardware", "fixtureDevice")
+            try write("user", "0")
+            manager.applyDeviceList([wifi], generation: 3)
+            let options = MirrorLaunchOptions(isAudioEnabled: false, stayAwake: false,
+                clipboardSyncEnabled: false, keyMapEnabled: false)
+            manager.preferences.save(options, for: wifi)
+            let streams = MockStreams(manager, dir)
+            defer { streams.close() }
+            manager.startOrFocus(device: wifi)
+            let first = try await streams.attach(wifi, at: 0)
+            let keep = manager.wirelessKeepAlive
+            #expect(!keep.isEnabled(for: first))
+            keep.enable(first)
+            try await streams.wait { keep.identityConfirmed(for: first) }
+            if scenario == "automation" { first.setAutoClickActive(true) }
+            streams.sockets[0].close()
+            try await streams.wait { manager.sessions.isEmpty }
+            if scenario == "automation" {
+                #expect(!keep.isEnabled(for: first))
+                return
+            }
+            #expect(keep.pendingSerials == [wifi.serial])
+            switch scenario {
+            case "offline":
+                let offline = ADBDevice(serial: wifi.serial, state: .offline, transportId: "7")
+                manager.applyDeviceList([offline], generation: 3)
+                #expect(!manager.canRemoveConnection(offline))
+                keep.cancel(wifi.serial)
+                #expect(manager.canRemoveConnection(offline))
+            case "fallback":
+                try await streams.wait { streams.ports().count == 2 }
+                let startup = try #require(manager.session(for: wifi))
+                startup.serverFailed("首帧前连接中断")
+                await startup.cleanupTask?.value
+                try #require(keep.pendingSerials == [wifi.serial])
+                let resumed = try await streams.attach(wifi, at: 2)
+                #expect(resumed.wirelessFallback && keep.isEnabled(for: resumed))
+                resumed.requestUserStop()
+                await resumed.cleanupTask?.value
+                return
+            case "close": keep.cancelWindow(wifi)
+            case "generation": manager.applyDeviceList([wifi], generation: 4)
+            case "readOnly": manager.preferences.setProtection(true, serial: wifi.serial)
+            case "changedDevice": try write("hardware", "otherDevice")
+            case "changedUser": try write("user", "10")
+            default:
+                let other = ADBDevice(serial: wifi.serial, state: .device, transportId: "8")
+                manager.applyDeviceList([other], generation: 3)
+                let second = try await streams.attach(other, at: 1)
+                try #require(keep.isEnabled(for: second))
+                #expect(second.recoveryScreenOff == false)
+                streams.sockets[2].close()
+                let third = try await streams.attach(other, at: 2)
+                #expect(keep.isEnabled(for: third))
+                third.requestUserStop()
+                await third.cleanupTask?.value
+                #expect(!keep.isEnabled(for: third) && keep.pendingSerials.isEmpty)
+                return
+            }
+            try await streams.wait { keep.pendingSerials.isEmpty }
+            #expect(manager.sessions.isEmpty && streams.ports().count == 1)
+        }
+    }
+
+    @Test func keepAliveBackoff() {
+        #expect((0...7).map { WirelessKeepAlive.retryDelay($0) } == [1, 2, 4, 8, 16, 30, 30, 30])
+        #expect(WirelessIdentity(serial: "unknown", user: 0) == nil)
+        #expect(WirelessIdentity(serial: "000000", user: 0) == nil)
     }
 
     @Test("A lost Wi-Fi stream reopens once on its original transport with bounded settings",
@@ -614,10 +810,16 @@ struct VideoEncoderTests {
             try Data().write(to: dir.appendingPathComponent("stalled"))
             manager.startOrFocus(device: phone)
             let mirror = try #require(manager.session(for: phone))
-            let start = ContinuousClock.now
-            await mirror.launch(presentWindow: false, powerOn: false, pushTimeout: 0.1)
+            await mirror.launch(presentWindow: false, powerOn: false, pushTimeout: 0.5)
             await mirror.cleanupTask?.value
-            #expect(ContinuousClock.now - start < .seconds(3))
+            // MainActor window setup and other suites can delay this task. Check
+            // that the timed-out push itself is gone, independent of UI timing.
+            let text = try String(contentsOf: dir.appendingPathComponent("push.pid"))
+            let pid = try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+            try #require(pid > 0)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while kill(pid, 0) == 0 && .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(kill(pid, 0) == -1 && errno == ESRCH)
             #expect(manager.session(for: phone) == nil)
             #expect(manager.failures[phone.id]?.contains("超时") == true)
             let calls = try String(contentsOf: dir.appendingPathComponent("commands"))
