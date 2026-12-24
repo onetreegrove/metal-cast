@@ -1,11 +1,13 @@
 # MetalCast
 
-> **macOS 原生专享的极速 Android 整机投屏与控制工具**  
+> **macOS 原生专享的极速 Android 整机投屏与控制工具**<br>
 > 基于 **Swift + SwiftUI + AppKit + VideoToolbox + Metal** 全栈构建，无 Qt / FFmpeg 跨平台包袱，打造贴合 macOS 生态的多设备投屏体验。
 
 ---
 
-当前候选版本见 [VERSION](VERSION)，本轮改动、升级回退、安装限制和验证方法见[候选说明](docs/RELEASE.md)。应用仅做本地 ad-hoc 签名，未经 Apple 公证，下载后 macOS 可能阻止打开。
+[下载 MetalCast v1.2.0-rc.1 预发布版](https://github.com/onetreegrove/metal-cast/releases/tag/v1.2.0-rc.1) · [更新日志](CHANGELOG.md) · [升级与回退](docs/RELEASE.md)
+
+应用仅做本地 ad-hoc 签名，未经 Apple 公证，下载后 macOS 可能阻止打开。
 
 ## 核心特性
 
@@ -247,7 +249,7 @@ metal-cast/
 
 - **操作系统**：macOS 13.0 (Ventura) 及以上
 - **处理器架构**：Apple Silicon 或 Intel Mac
-- **构建工具**：使用带 Swift Testing 的 Xcode 和 Swift 工具链。当前候选版使用 Swift 6.3.3 验证。
+- **构建工具**：使用带 Swift Testing 的 Xcode 和 Swift 工具链。当前版本使用 Swift 6.3.3 验证。
 
 ### 1. 打包 Release 应用（推荐）
 
