@@ -67,8 +67,8 @@ public final class SessionManager: ObservableObject {
     @Published public var autoMuteAdditionalWindows: Bool {
         didSet { preferences.autoMuteAdditionalWindows = autoMuteAdditionalWindows }
     }
-    @Published public var groupControlEnabled = false
-    @Published public var groupControlLeaderID: UUID?
+    @Published public private(set) var groupControlLeaderID: UUID?
+    public var groupControlEnabled: Bool { groupControlLeaderID != nil }
     @Published private(set) var clipboardOwnerID: UUID?
     private var loadingOptions = false
     private(set) var preferences: MirrorPreferenceStore
@@ -117,8 +117,11 @@ public final class SessionManager: ObservableObject {
     private var terminating = false
     private var focusedID: UUID?
     private var latestFocusRequest: UUID?
-    private(set) var wirelessAliases: [String: String] = [:]
+    private var wirelessSwitches: [String: (usb: String, target: WirelessTarget)] = [:]
+    // Cleanup protects remembered associations, but a recycled IP cannot identify a live session.
+    var wirelessAliases: [String: String] { wirelessSwitches.mapValues { $0.usb } }
     @Published private(set) var switchingSerial: String?
+    private var switchingEndpoint: String?
 
     @Published public var screenshotCopyOnly: Bool {
         didSet { preferences.defaults.set(screenshotCopyOnly, forKey: "MetalCast.Pref.screenshotCopyOnly") }
@@ -378,25 +381,40 @@ public final class SessionManager: ObservableObject {
         case cleanBackground
     }
 
-    func toggleGroupControl(leader: MirrorSession) {
-        if groupControlEnabled && groupControlLeaderID == leader.id {
-            groupControlEnabled = false
+    /// The launcher requests an explicit on/off state, regardless of the current leader or list order.
+    func setGroupControlEnabled(_ enabled: Bool) {
+        guard enabled != groupControlEnabled else { return }
+        if enabled {
+            if let first = orderedSessions.first(where: \.canControl) {
+                enableGroupControl(leader: first)
+            }
+        } else {
+            let leader = sessions.values.first { $0.id == groupControlLeaderID }
             groupControlLeaderID = nil
-            leader.activeMTKView?.showFeedback("已关闭群控同步")
-            return
+            leader?.activeMTKView?.showFeedback("已关闭群控同步")
         }
-        guard leader.canControl else {
+    }
+
+    func toggleGroupControl(leader: MirrorSession) {
+        if groupControlLeaderID == leader.id {
+            setGroupControlEnabled(false)
+        } else {
+            enableGroupControl(leader: leader)
+        }
+    }
+
+    private func enableGroupControl(leader: MirrorSession) {
+        guard sessions[leader.key] === leader, leader.canControl else {
             leader.activeMTKView?.showFeedback("当前窗口只读或未就绪，无法作为群控主控")
             return
         }
         let followers = orderedSessions.filter { $0.id != leader.id && $0.canControl }
-        groupControlEnabled = true
         groupControlLeaderID = leader.id
         leader.activeMTKView?.showFeedback("已开启群控同步（\(followers.count) 个跟随窗口）", symbolName: "person.2.wave.2")
     }
 
     func broadcastGroupAction(_ action: GroupControlAction, from leader: MirrorSession) {
-        guard groupControlEnabled, groupControlLeaderID == leader.id else { return }
+        guard groupControlLeaderID == leader.id, leader.canControl else { return }
         let followers = orderedSessions.filter { $0.id != leader.id && $0.canControl }
         for target in followers {
             guard let ws = target.workspace else { continue }
@@ -436,9 +454,18 @@ public final class SessionManager: ObservableObject {
         objectWillChange.send()
     }
 
+    private func physicalKey(for device: ADBDevice) -> String {
+        guard let link = wirelessSwitches[device.serial], link.target.device.id == device.id,
+              resolve(link.target) != nil else { return device.serial }
+        return link.usb
+    }
+
+    private func isSwitching(_ device: ADBDevice) -> Bool {
+        switchingEndpoint == device.serial || switchingSerial == physicalKey(for: device)
+    }
+
     func canManageApps(on device: ADBDevice) -> Bool {
-        !terminating && isOnline(device) && device.transportId?.isEmpty == false &&
-            switchingSerial != (wirelessAliases[device.serial] ?? device.serial)
+        !terminating && isOnline(device) && device.transportId?.isEmpty == false && !isSwitching(device)
     }
 
     private func readCatalog(for device: ADBDevice, generation expected: UInt64?) async throws -> AndroidAppCatalog {
@@ -489,7 +516,7 @@ public final class SessionManager: ObservableObject {
     }
 
     private func beginPackageOperation(on device: ADBDevice) throws {
-        guard !terminating, isOnline(device), switchingSerial != (wirelessAliases[device.serial] ?? device.serial),
+        guard !terminating, isOnline(device), !isSwitching(device),
               packageOperations.insert(device.id).inserted else {
             throw ADBError.commandFailed("设备不可用或正在处理其他应用操作")
         }
@@ -543,12 +570,12 @@ public final class SessionManager: ObservableObject {
             existing.focus()
             return
         }
-        let physicalKey = wirelessAliases[device.serial] ?? device.serial
-        guard switchingSerial != physicalKey, isOnline(device), !packageOperations.contains(device.id) else {
+        let key = physicalKey(for: device)
+        guard !isSwitching(device), isOnline(device), !packageOperations.contains(device.id) else {
             failures[device.id] = "设备连接已变化或正在处理应用，请稍后重试"
             return
         }
-        if sessions.values.contains(where: { (wirelessAliases[$0.device.serial] ?? $0.device.serial) == physicalKey && $0.device.id != device.id }) {
+        if sessions.values.contains(where: { physicalKey(for: $0.device) == key && $0.device.id != device.id }) {
             failures[device.id] = "该设备已有正在运行的投屏窗口"
             return
         }
@@ -625,7 +652,6 @@ public final class SessionManager: ObservableObject {
         let restart = pendingRestarts.removeValue(forKey: mirror.id)
         guard sessions[mirror.key] === mirror else { return }
         if groupControlLeaderID == mirror.id {
-            groupControlEnabled = false
             groupControlLeaderID = nil
         }
         if focusedID == mirror.id { focusedID = nil }
@@ -711,12 +737,15 @@ public final class SessionManager: ObservableObject {
     }
 
     /// Keep tracker revisions authoritative. Without a tracker, accept the verified CLI list.
-    func refreshAfterDisconnect(_ verified: [ADBDevice], generation expected: UInt64?) async throws {
+    func refreshAfterTransportChange(_ verified: [ADBDevice]? = nil, generation expected: UInt64?) async throws {
         if let tracker = deviceTracker {
             _ = try await tracker.refreshOnce()
             _ = applySnapshot(await tracker.snapshot)
-        } else if generation == expected {
-            applyDeviceList(verified, generation: expected)
+        } else {
+            let list: [ADBDevice]
+            if let verified { list = verified }
+            else { list = try await appService.getDevices(requireCompleteList: true) }
+            if generation == expected { applyDeviceList(list, generation: expected) }
         }
     }
 
@@ -1070,6 +1099,19 @@ public final class SessionManager: ObservableObject {
         await switchToWireless(device, confirm: confirm) != nil
     }
 
+    /// Carry only the restriction across a verified switch. Keep endpoint-specific profiles
+    /// independent, and never grant control just because the USB side permits it.
+    private func protectWirelessTarget(_ target: ADBDevice) {
+        preferences.setProtection(true, serial: target.serial)
+        let settings = preferences.load(for: target)
+        if selectedDevice?.id == target.id {
+            loadingOptions = true
+            options = settings
+            loadingOptions = false
+        }
+        reconcileRunningSessions(on: target, with: settings)
+    }
+
     /// A cancelled confirmation or a changed transport produces no feedback.
     func switchToWireless(_ device: ADBDevice, confirm: ([MirrorSession]) -> Bool) async -> WirelessConnectionResult? {
         guard cleanupOperation == nil else { return .failed("正在清理设备，请稍后再试") }
@@ -1082,28 +1124,52 @@ public final class SessionManager: ObservableObject {
         }
         guard canSwitch(), mirrors.isEmpty || confirm(mirrors), canSwitch(),
               Set(sessions(for: device).map(\.id)) == Set(mirrors.map(\.id)) else { return nil }
-        if let alias = sessions.values.first(where: { wirelessAliases[$0.device.serial] == device.serial }) {
-            statusMessage = "已在无线投屏：\(alias.device.mirrorTitle)"
-            guard let match = wirelessTarget(serial: alias.device.serial), alias.device.id == match.device.id else { return nil }
+        let readOnly = preferences.load(for: device).readOnlyMode || mirrors.contains { $0.options.readOnlyMode }
+        if let alias = sessions.values.first(where: { $0.device.isWifi && physicalKey(for: $0.device) == device.serial }) {
+            guard alias.isCurrent, let match = wirelessTarget(serial: alias.device.serial),
+                  alias.device.id == match.device.id else { return nil }
+            let mustStop = readOnly && !alias.options.readOnlyMode
+            if mustStop {
+                guard confirm([alias]), canSwitch(), alias.isCurrent, resolve(match) != nil else { return nil }
+            }
+            if readOnly { protectWirelessTarget(match.device) }
+            statusMessage = mustStop ? "已启用无线只读保护，请重新投屏。" : "已在无线投屏：\(alias.device.mirrorTitle)"
             return .connected(match)
         }
         switchingSerial = device.serial
-        defer { switchingSerial = nil }
+        defer {
+            switchingEndpoint = nil
+            switchingSerial = nil
+            syncTaskPanels()
+        }
         for mirror in mirrors { mirror.stop() }
         for mirror in mirrors { await mirror.cleanupTask?.value }
         guard !Task.isCancelled, !terminating, expectedGeneration == generation, isOnline(device) else { return nil }
 
         statusMessage = "正在为 \(device.model ?? device.serial) 切换无线免插线模式..."
         do {
-            let ip = try await appService.switchToWireless(serial: device.serial, transportId: device.transportId)
+            let ip = try await appService.switchToWireless(serial: device.serial, transportId: device.transportId) { endpoint in
+                guard !self.terminating, self.generation == expectedGeneration, self.isOnline(device) else {
+                    throw CancellationError()
+                }
+                // A separately opened wireless window may be recording. An IP alone
+                // does not authorize stopping it or changing its permissions.
+                guard !self.sessions.values.contains(where: { $0.device.serial == endpoint }) else {
+                    throw ADBError.commandFailed("该无线地址已有投屏窗口，请核对设备并停止该窗口后再切换。")
+                }
+                self.switchingEndpoint = endpoint
+            }
             try Task.checkCancellation()
             let wifiSerial = ADBManager.formatEndpointTarget(ip: ip, port: 5555)
-            await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
+            try await refreshAfterTransportChange(generation: expectedGeneration)
             try Task.checkCancellation()
-            guard let match = wirelessTarget(serial: wifiSerial) else {
+            guard !terminating, generation == expectedGeneration, let match = wirelessTarget(serial: wifiSerial) else {
                 return .failed("未能确认无线连接，请保留 USB 连接并刷新设备。")
             }
-            wirelessAliases[wifiSerial] = device.serial
+            if readOnly || preferences.load(for: device).readOnlyMode {
+                protectWirelessTarget(match.device)
+            }
+            wirelessSwitches[wifiSerial] = (device.serial, match)
             rememberWirelessConnectEndpoint(ip: ip, port: 5555)
             selectedDevice = match.device
             statusMessage = "🎉 成功切换为无线投屏模式 (\(wifiSerial))！现在可以拔下 USB 数据线。"
@@ -1112,7 +1178,7 @@ public final class SessionManager: ObservableObject {
             return nil
         } catch {
             guard !Task.isCancelled else { return nil }
-            await refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
+            try? await refreshAfterTransportChange(generation: expectedGeneration)
             guard !Task.isCancelled else { return nil }
             statusMessage = "切换无线模式失败: \(error.localizedDescription)"
         }

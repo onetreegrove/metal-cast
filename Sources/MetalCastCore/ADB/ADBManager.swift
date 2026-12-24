@@ -470,11 +470,15 @@ public actor ADBManager {
     }
 
     /// One-click helper: switches a USB device to Wi-Fi connection seamlessly
-    public func switchToWireless(serial: String, transportId: String? = nil, port: Int = 5555) async throws -> String {
+    public func switchToWireless(serial: String, transportId: String? = nil, port: Int = 5555,
+                                 willSwitch: (@MainActor @Sendable (String) throws -> Void)? = nil) async throws -> String {
         guard let ip = try await getDeviceWifiIP(serial: serial, transportId: transportId) else {
             throw NSError(domain: "MetalCast", code: -1, userInfo: [NSLocalizedDescriptionKey: "未能获取手机当前 Wi-Fi IP 地址，请确认手机已连入与 Mac 相同的 Wi-Fi 局域网"])
         }
 
+        // The tracker can publish the new transport before "adb connect" returns.
+        try await willSwitch?(Self.formatEndpointTarget(ip: ip, port: port))
+        try Task.checkCancellation()
         let tcpipSuccess = try await enableTcpip(serial: serial, transportId: transportId, port: port)
         guard tcpipSuccess else {
             throw NSError(domain: "MetalCast", code: -2, userInfo: [NSLocalizedDescriptionKey: "执行 adb tcpip \(port) 失败，请确保 USB 调试已授权"])

@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import MetalCastCore
 import Testing
 @testable import MetalCastApp
@@ -55,7 +56,7 @@ struct VideoEncoderTests {
         shift 2
         echo "$*" >> commands
         case "$*" in
-          *get-serialno*) if [ -f wifi ]; then echo 192.0.2.17:5555; else echo encoder-test; fi ;;
+          *get-serialno*) if [ -f wifi ]; then echo 192.0.2.17:5555; elif [ "$2" = 8 ]; then echo other; else echo encoder-test; fi ;;
           *ro.build.version.sdk*) cat sdk ;;
           *"pm path"*) if [ -e mumu ]; then echo package:/system/priv-app/nemu-cloner/nemu-cloner.apk; fi ;;
           *list_encoders=true)
@@ -287,6 +288,108 @@ struct VideoEncoderTests {
         #expect(VideoEncoderFailure.classify("[server] INFO: Applying video encoder constraints") == nil)
     }
 
+    @MainActor
+    private final class MockStreams {
+        let manager: SessionManager
+        let dir: URL
+        var sockets = [ADBSocketConnection]()
+
+        init(_ manager: SessionManager, _ dir: URL) {
+            self.manager = manager
+            self.dir = dir
+        }
+
+        func close() { sockets.forEach { $0.close() } }
+
+        func wait(_ ready: @MainActor () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(8)
+            while !ready(), .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            try #require(ready(), "Session state: \(manager.failures)")
+        }
+
+        func ports() -> [UInt16] {
+            let list = try? String(contentsOf: dir.appendingPathComponent("ports"), encoding: .utf8)
+            return list?.split(separator: "\n").compactMap { UInt16($0) } ?? []
+        }
+
+        func attach(_ device: ADBDevice, at index: Int) async throws -> MirrorSession {
+            try await wait { ports().count > index }
+            let mirror = try #require(manager.session(for: device))
+            let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: ports()[index])
+            let video = ADBSocketConnection(endpoint: endpoint)
+            let control = ADBSocketConnection(endpoint: endpoint)
+            sockets += [video, control]
+            try await video.connect(timeout: 2)
+            if !mirror.options.readOnlyMode { try await control.connect(timeout: 2) }
+            let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("MetalCastMediaTests/Fixtures/1.h264")
+            let frame = try Data(contentsOf: fixture)
+            var packet = Data(repeating: 0, count: 88)
+            withUnsafeBytes(of: UInt32(frame.count).bigEndian) { packet.append(contentsOf: $0) }
+            try await video.writeAll(packet + frame)
+            try await wait { mirror.isStreaming && (mirror.options.readOnlyMode || mirror.canControl) }
+            return mirror
+        }
+    }
+
+    @Test("Closing group control from the launcher stops broadcasts from both windows",
+          .enabled(if: MTLCreateSystemDefaultDevice() != nil), arguments: [false, true])
+    func closeGroupControl(_ firstReadOnly: Bool) async throws {
+        _ = NSApplication.shared
+        try await withManager(render: true) { manager, dir in
+            try Data().write(to: dir.appendingPathComponent("stream"))
+            let streams = MockStreams(manager, dir)
+            defer { streams.close() }
+            var profile = MirrorLaunchOptions(isAudioEnabled: false, stayAwake: false,
+                                              clipboardSyncEnabled: false, keyMapEnabled: false)
+            for (index, device) in [phone, peer].enumerated() {
+                profile.readOnlyMode = firstReadOnly && index == 0
+                manager.preferences.save(profile, for: device)
+                manager.startOrFocus(device: device)
+                _ = try await streams.attach(device, at: index)
+            }
+            let a = try #require(manager.session(for: phone))
+            let b = try #require(manager.session(for: peer))
+            try #require(manager.orderedSessions.first === a)
+
+            manager.setGroupControlEnabled(true)
+            if firstReadOnly {
+                #expect(!a.canControl && manager.groupControlLeaderID == b.id)
+                manager.setGroupControlEnabled(false)
+                #expect(!manager.groupControlEnabled)
+                return
+            }
+            #expect(manager.groupControlLeaderID == a.id)
+            manager.toggleGroupControl(leader: b)
+            manager.setGroupControlEnabled(true)
+            try #require(manager.groupControlLeaderID == b.id)
+            manager.broadcastGroupAction(.back, from: b)
+            let back = ControlMessage.injectKeycode(action: .down, keycode: 4).serialize()
+                + ControlMessage.injectKeycode(action: .up, keycode: 4).serialize()
+            #expect(try await streams.sockets[1].readExact(back.count, timeout: 2) == back)
+
+            manager.setGroupControlEnabled(false)
+            manager.setGroupControlEnabled(false)
+            #expect(!manager.groupControlEnabled && manager.groupControlLeaderID == nil)
+            manager.broadcastGroupAction(.back, from: a)
+            manager.broadcastGroupAction(.back, from: b)
+            // A direct message on each ordered socket must arrive first, with no stray broadcast.
+            let marker = ControlMessage.rotateDevice
+            for (mirror, socket) in [(a, streams.sockets[1]), (b, streams.sockets[3])] {
+                let connection = try #require(mirror.connection)
+                connection.sendControlMessage(marker)
+                #expect(try await socket.readExact(1, timeout: 2) == marker.serialize())
+            }
+            manager.toggleGroupControl(leader: b)
+            manager.toggleGroupControl(leader: b)
+            #expect(!manager.groupControlEnabled)
+            manager.toggleGroupControl(leader: b)
+            b.stop()
+            await b.cleanupTask?.value
+            #expect(!manager.groupControlEnabled && a.canControl)
+        }
+    }
+
     @Test("A lost Wi-Fi stream reopens once on its original transport with bounded settings",
           .enabled(if: ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"),
           arguments: ["wireless", "muMu", "stop", "generation", "automation", "permissions"])
@@ -302,43 +405,16 @@ struct VideoEncoderTests {
             let profile = MirrorLaunchOptions(selectedFps: 60, selectedBitrate: 8_000_000,
                 isAudioEnabled: false, stayAwake: false, clipboardSyncEnabled: false, keyMapEnabled: false)
             manager.preferences.save(profile, for: wifi)
-            var sockets = [ADBSocketConnection]()
-            defer { sockets.forEach { $0.close() } }
-            @MainActor func wait(_ ready: @MainActor () -> Bool) async throws {
-                let deadline = ContinuousClock.now + .seconds(8)
-                while !ready(), .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-                try #require(ready(), "Session state: \(manager.failures)")
-            }
-            func ports() -> [UInt16] {
-                let list = try? String(contentsOf: dir.appendingPathComponent("ports"), encoding: .utf8)
-                return list?.split(separator: "\n").compactMap { UInt16($0) } ?? []
-            }
-            @MainActor func start(_ index: Int) async throws -> MirrorSession {
-                try await wait { ports().count > index }
-                let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: ports()[index])
-                let video = ADBSocketConnection(endpoint: endpoint)
-                let control = ADBSocketConnection(endpoint: endpoint)
-                sockets += [video, control]
-                try await video.connect(timeout: 2)
-                try await control.connect(timeout: 2)
-                let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-                    .appendingPathComponent("MetalCastMediaTests/Fixtures/1.h264")
-                let frame = try Data(contentsOf: fixture)
-                var packet = Data(repeating: 0, count: 88)
-                withUnsafeBytes(of: UInt32(frame.count).bigEndian) { packet.append(contentsOf: $0) }
-                try await video.writeAll(packet + frame)
-                let mirror = try #require(manager.session(for: wifi))
-                try await wait { mirror.canControl }
-                return mirror
-            }
+            let streams = MockStreams(manager, dir)
+            defer { streams.close() }
             manager.startOrFocus(device: wifi)
-            let first = try await start(0)
+            let first = try await streams.attach(wifi, at: 0)
             #expect(first.recoveryScreenOff == nil)
             if scenario == "automation" {
                 first.setAutoClickActive(true)
-                sockets[0].close()
-                try await wait { manager.sessions.isEmpty }
-                #expect(ports().count == 1)
+                streams.sockets[0].close()
+                try await streams.wait { manager.sessions.isEmpty }
+                #expect(streams.ports().count == 1)
                 return
             }
             if ["generation", "stop", "permissions"].contains(scenario) {
@@ -347,21 +423,21 @@ struct VideoEncoderTests {
                 else if scenario == "permissions" { manager.preferences.setProtection(true, serial: wifi.serial) }
                 else { first.requestUserStop() }
                 await first.cleanupTask?.value
-                #expect(manager.sessions.isEmpty && ports().count == 1)
+                #expect(manager.sessions.isEmpty && streams.ports().count == 1)
                 return
             }
             let original = try #require(first.connection)
-            sockets[0].close()
-            let second = try await start(1)
+            streams.sockets[0].close()
+            let second = try await streams.attach(wifi, at: 1)
             #expect(original.disconnectReason == .video)
             #expect(second.id != first.id && second.feedback == first.feedback)
             #expect(second.recoveryScreenOff == false)
             #expect(second.options.selectedFps == 30 && second.options.selectedBitrate == 2_000_000)
             #expect(manager.preferences.load(for: wifi) == profile)
-            sockets[3].close()
-            try await wait { manager.sessions.isEmpty }
+            streams.sockets[3].close()
+            try await streams.wait { manager.sessions.isEmpty }
             #expect(manager.failures[wifi.id]?.contains("控制通道") == true)
-            #expect(ports().count == 2)
+            #expect(streams.ports().count == 2)
         }
     }
 

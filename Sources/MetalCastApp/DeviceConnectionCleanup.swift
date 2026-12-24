@@ -94,7 +94,7 @@ extension SessionManager {
                     result.failed += 1
                 }
             }
-            try await refreshAfterDisconnect(fresh, generation: expected)
+            try await refreshAfterTransportChange(fresh, generation: expected)
         } catch {
             result.interruption = "清理或复核中断，请刷新设备列表。\(error.localizedDescription)"
         }

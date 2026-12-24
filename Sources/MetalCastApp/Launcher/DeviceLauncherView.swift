@@ -231,7 +231,7 @@ struct DeviceLauncherView: View {
                         }
                     }
 
-                    if streamingSessions.count >= 2 {
+                    if session.groupControlEnabled || streamingSessions.count >= 2 {
                         groupControlCard
                             .padding(.top, 4)
                     }
@@ -505,12 +505,11 @@ struct DeviceLauncherView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                if let first = streamingSessions.first {
-                    Button(isEnabled ? "关闭群控" : "开启群控") {
-                        session.toggleGroupControl(leader: first)
-                    }
-                    .buttonStyle(MCButtonStyle(.secondary, compact: true, isActive: isEnabled))
+                Button(isEnabled ? "关闭群控" : "开启群控") {
+                    session.setGroupControlEnabled(!isEnabled)
                 }
+                .buttonStyle(MCButtonStyle(.secondary, compact: true, isActive: isEnabled))
+                .disabled(!isEnabled && !streamingSessions.contains(where: \.canControl))
             }
         }
     }

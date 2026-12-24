@@ -507,6 +507,9 @@ struct AddDeviceSheet: View {
                 HStack {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(MCTheme.success)
                     Text("已连接 \(device.model ?? serial)").font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    if session.preferences.load(for: device).readOnlyMode {
+                        Text("只读").font(.caption).foregroundStyle(MCTheme.textSecondary)
+                    }
                     Spacer()
                     Button("打开设备并投屏") {
                         guard let live = session.resolve(target) else { return }
@@ -555,10 +558,11 @@ struct AddDeviceSheet: View {
 func confirmWirelessSwitch(_ mirrors: [MirrorSession]) -> Bool {
     guard let first = mirrors.first else { return true }
     let names = mirrors.map(\.title).joined(separator: "\n")
+    let alreadyWireless = first.device.isWifi
     return MCAlert.confirm(
-        title: "停止 \(mirrors.count) 个窗口并将 \(first.device.mirrorTitle) 切换到无线连接？",
+        title: alreadyWireless ? "停止无线投屏并启用设备只读保护？" : "停止 \(mirrors.count) 个窗口并将 \(first.device.mirrorTitle) 切换到无线连接？",
         message: "\(names)\n投屏、连点和录制都会停止。切换后需重新投屏。",
-        confirmTitle: "停止并切换",
+        confirmTitle: alreadyWireless ? "停止并启用只读" : "停止并切换",
         destructive: true
     )
 }
