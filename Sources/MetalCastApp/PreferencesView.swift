@@ -584,43 +584,42 @@ public struct ConfigurationScopeSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("设置生效范围")
-                .font(.system(size: 18, weight: .bold))
-                .accessibilityAddTraits(.isHeader)
-            Text("每项设置独立继承。单独调整的值优先，设备只读保护始终有效。")
-                .font(.system(size: 12.5))
-                .foregroundStyle(MCTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            MCCard(padding: 0) {
-                VStack(spacing: 0) {
-                    scope("本机偏好", "外观、菜单栏、静音偏好和截图目录由这台 Mac 上的所有设备共用。")
-                    Divider()
-                    scope("投屏方案", "可创建与管理多套投屏方案。设备可直接指定方案，也可跟随星标默认。")
-                    Divider()
-                    scope("设备设置", "在控制中心选中设备后设置。画质、声音与电源在下次投屏时生效，输入与快捷键偏好保存后立即更新。")
-                    Divider()
-                    scope("当前窗口", "工具栏中的音量、静音和置顶操作即时生效。初始模式、位置和大小在下次开窗时生效，选择「记忆上次」可按设备分别保存。")
+        MCSheetContainer(
+            title: "设置生效范围",
+            subtitle: "每项设置独立继承。单独调整的值优先，设备只读保护始终有效。",
+            width: 560,
+            bodyPadding: 20,
+            close: { dismiss() },
+            content: {
+                MCCard(padding: 0) {
+                    VStack(spacing: 0) {
+                        scope("本机偏好", tone: .neutral, "外观、菜单栏、静音偏好和截图目录由这台 Mac 上的所有设备共用。")
+                        Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                        scope("投屏方案", tone: .accent, "可创建与管理多套投屏方案。设备可直接指定方案，也可跟随星标默认。")
+                        Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                        scope("设备设置", tone: .warning, "在控制中心选中设备后设置。画质、声音与电源在下次投屏时生效，输入与快捷键偏好保存后立即更新。")
+                        Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                        scope("当前窗口", tone: .success, "工具栏中的音量、静音和置顶操作即时生效。初始模式、位置和大小在下次开窗时生效，选择「记忆上次」可按设备分别保存。")
+                    }
                 }
-            }
-            HStack {
-                Spacer()
+            },
+            footerLeading: {
+                Text("优先级：只读保护 > 设备覆盖 > 投屏方案")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MCTheme.textTertiary)
+            },
+            footerTrailing: {
                 Button("完成") { dismiss() }
+                    .buttonStyle(MCButtonStyle(.primary))
                     .keyboardShortcut(.defaultAction)
             }
-        }
-        .padding(22)
-        .frame(width: 550)
-        .foregroundStyle(MCTheme.textPrimary)
-        .background(MCTheme.windowBackground)
-        .onExitCommand { dismiss() }
+        )
     }
 
-    private func scope(_ title: String, _ detail: String) -> some View {
+    private func scope(_ title: String, tone: MCPillTone, _ detail: String) -> some View {
         HStack(alignment: .top, spacing: 14) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .frame(width: 92, alignment: .leading)
+            MCPillBadge(title, tone: tone)
+                .frame(width: 78, alignment: .leading)
             Text(detail)
                 .font(.system(size: 12))
                 .foregroundStyle(MCTheme.textSecondary)

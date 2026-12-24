@@ -125,115 +125,107 @@ struct SessionDiagnosticsSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                MCBrandMark(size: 24)
-                Text("单窗管线连接诊断")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(MCTheme.textPrimary)
+        MCSheetContainer(
+            title: "单窗管线连接诊断",
+            showBrandMark: true,
+            width: 640,
+            bodyPadding: 20,
+            close: { dismiss() },
+            badge: {
                 MCPillBadge("仅作用于此窗口", tone: .neutral)
-                Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(MCTheme.cardSubtle)
+            },
+            headerActions: {
+                EmptyView()
+            },
+            content: {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(MCTheme.controlWell)
+                            Image(systemName: "iphone")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(MCTheme.textPrimary)
+                        }
+                        .frame(width: 38, height: 38)
 
-            Rectangle().fill(MCTheme.border).frame(height: 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(mirror.device.model ?? "Android") · \(mirror.displayID == 0 ? "主屏" : "MuMu 应用屏")")
+                                .font(.system(size: 14.5, weight: .bold))
+                                .foregroundStyle(MCTheme.textPrimary)
+                            Text("\(mirror.device.mirrorTitle) · \(mirror.device.serial)")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(MCTheme.textSecondary)
+                        }
 
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(MCTheme.controlWell)
-                        Image(systemName: "iphone")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(MCTheme.textPrimary)
+                        Spacer()
+
+                        MCPillBadge(
+                            mirror.phase.rawValue,
+                            tone: mirror.isStreaming ? .success : .warning,
+                            showDot: mirror.isStreaming
+                        )
                     }
-                    .frame(width: 38, height: 38)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(mirror.device.model ?? "Android") · \(mirror.displayID == 0 ? "主屏" : "MuMu 应用屏")")
-                            .font(.system(size: 14.5, weight: .bold))
-                            .foregroundStyle(MCTheme.textPrimary)
-                        Text("\(mirror.device.mirrorTitle) · \(mirror.device.serial)")
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(MCTheme.textSecondary)
+                    if let notice = mirror.codecNotice {
+                        Label(notice, systemImage: "info.circle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(MCTheme.accent)
                     }
 
-                    Spacer()
-
-                    MCPillBadge(
-                        mirror.phase.rawValue,
-                        tone: mirror.isStreaming ? .success : .warning,
-                        showDot: mirror.isStreaming
-                    )
-                }
-
-                if let notice = mirror.codecNotice {
-                    Label(notice, systemImage: "info.circle")
-                        .font(.system(size: 12))
-                        .foregroundStyle(MCTheme.accent)
-                }
-
-                MCCard(padding: 0) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(stages.enumerated()), id: \.element.id) { index, stage in
-                            if index > 0 {
-                                Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                    MCCard(padding: 0) {
+                        VStack(spacing: 0) {
+                            ForEach(Array(stages.enumerated()), id: \.element.id) { index, stage in
+                                if index > 0 {
+                                    Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                                }
+                                HStack(spacing: 10) {
+                                    Circle()
+                                        .fill(dotColor(for: stage.tone))
+                                        .frame(width: 8, height: 8)
+                                    Text(stage.title)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(MCTheme.textPrimary)
+                                    Spacer(minLength: 10)
+                                    Text(stage.detail)
+                                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(textColor(for: stage.tone))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
                             }
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(dotColor(for: stage.tone))
-                                    .frame(width: 8, height: 8)
-                                Text(stage.title)
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(MCTheme.textPrimary)
-                                Spacer(minLength: 10)
-                                Text(stage.detail)
-                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(textColor(for: stage.tone))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
                         }
                     }
+
+                    Text(adviceText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MCTheme.textSecondary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                                .fill(MCTheme.cardSubtle)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
+                        )
                 }
-
-                Text(adviceText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(MCTheme.textSecondary)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                            .fill(MCTheme.cardSubtle)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                            .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-                    )
-            }
-            .padding(20)
-
-            Rectangle().fill(MCTheme.border).frame(height: 1)
-
-            HStack(spacing: 10) {
+            },
+            footerLeading: {
                 Button("显示窗口") {
                     mirror.focus()
                     dismiss()
                 }
                 .buttonStyle(MCButtonStyle(.ghost, compact: true))
                 .disabled(!mirror.isStreaming)
-
-                Spacer()
+            },
+            footerTrailing: {
+                Button("关闭") { dismiss() }
+                    .buttonStyle(MCButtonStyle(.secondary))
 
                 Button("仅重连此窗口") {
                     session.reconnectSingleSession(mirror)
@@ -242,16 +234,11 @@ struct SessionDiagnosticsSheet: View {
                 .buttonStyle(MCButtonStyle(.primary))
                 .disabled(!mirror.isCurrent)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(MCTheme.cardSubtle)
-        }
+        )
         .task {
             probe = .checking
             await checkTarget()
         }
-        .frame(width: 640)
-        .background(MCTheme.windowBackground)
     }
 
     private func dotColor(for tone: MCPillTone) -> Color {

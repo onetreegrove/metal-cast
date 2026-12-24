@@ -769,22 +769,70 @@ private struct EditNameSheet: View {
     @ObservedObject var viewModel: FileManagerViewModel
     let sheet: FileManagerViewModel.NameSheet
     @State private var name = ""
+    @FocusState private var nameFocused: Bool
+
+    private var isRename: Bool { sheet.source != nil }
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var validationError: String? {
+        if trimmedName.isEmpty { return "名称不能为空" }
+        do {
+            try ADBPathUtils.validateUploadFileName(name)
+        } catch {
+            return error.localizedDescription
+        }
+        if name.lowercased().hasPrefix(".metalcast-") {
+            return "保留的传输临时名称，请更换其他名称"
+        }
+        return nil
+    }
+
+    private var canSubmit: Bool {
+        validationError == nil && name != sheet.source?.displayName
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(sheet.source == nil ? "新建文件夹" : "重命名").font(.headline)
-            TextField("名称", text: $name)
-                .onAppear { name = sheet.source?.displayName ?? "新建文件夹" }
-            HStack {
-                Spacer()
-                Button("取消") { viewModel.activeSheet = nil }.keyboardShortcut(.cancelAction)
-                Button("确定") { Task { await viewModel.submitName(name, sheet: sheet) } }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name == sheet.source?.displayName)
+        MCSheetContainer(
+            title: isRename ? "重命名" : "新建文件夹",
+            subtitle: "位置：\(viewModel.currentPhysicalDirectory)",
+            width: 410,
+            bodyPadding: 18,
+            close: { viewModel.activeSheet = nil },
+            content: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(isRename ? "新名称" : "文件夹名称")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(MCTheme.textPrimary)
+                    TextField(isRename ? "输入新名称" : "输入文件夹名称", text: $name)
+                        .mcInputField(height: 36)
+                        .focused($nameFocused)
+                    if let error = validationError, !name.isEmpty {
+                        Text(error)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MCTheme.danger)
+                    }
+                }
+            },
+            footerLeading: {
+                Text("不可包含 / 字符")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MCTheme.textTertiary)
+            },
+            footerTrailing: {
+                Button("取消") { viewModel.activeSheet = nil }
+                    .buttonStyle(MCButtonStyle(.secondary))
+                Button(isRename ? "重命名" : "创建文件夹") {
+                    Task { await viewModel.submitName(name, sheet: sheet) }
+                }
+                .buttonStyle(MCButtonStyle(.primary))
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSubmit)
             }
+        )
+        .onAppear {
+            name = sheet.source?.displayName ?? "新建文件夹"
+            DispatchQueue.main.async { nameFocused = true }
         }
-        .padding(20)
-        .frame(width: 380)
     }
 }
 
@@ -804,10 +852,11 @@ private struct FileRowView: View {
                 .disabled(entry.isRestricted || !entry.isLosslessUTF8)
         } else {
             Button("文件详情") {
-                let alert = NSAlert()
-                alert.messageText = ADBPathUtils.sanitizeControlCharactersForDisplay(entry.displayName).text
-                alert.informativeText = "\(kindLabel) · \(formattedSize) · \(formattedDate)\n\(viewModel.currentPhysicalDirectory)"
-                alert.runModal()
+                MCAlert.info(
+                    title: ADBPathUtils.sanitizeControlCharactersForDisplay(entry.displayName).text,
+                    message: "\(kindLabel) · \(formattedSize) · \(formattedDate)\n\(viewModel.currentPhysicalDirectory)",
+                    buttonTitle: "完成"
+                )
             }
         }
         if isFile || (entry.kind == .directory && !entry.isRestricted && entry.isLosslessUTF8) {
@@ -948,80 +997,67 @@ private struct BatchConflictSheet: View {
     @State var sheet: FileManagerViewModel.ConflictSheetState
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("发现 \(sheet.rows.count) 个同名冲突")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(MCTheme.textPrimary)
-                Text("目标路径: \(sheet.destinationDisplayPath)")
-                    .font(.system(size: 12))
-                    .foregroundColor(MCTheme.textSecondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
-
-            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-
-            VStack(alignment: .leading, spacing: 12) {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach($sheet.rows) { $row in
-                            MCCard(padding: 10, radius: MCRadius.control, backgroundColor: MCTheme.cardSubtle, borderColor: MCTheme.borderSubtle) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(ADBPathUtils.sanitizeControlCharactersForDisplay(row.originalName).text)
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundColor(MCTheme.textPrimary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        if !sheet.applyAll {
-                                            if row.suggestedRename != nil {
-                                                Picker("", selection: $row.resolution) {
-                                                    Text("保留两份").tag(ADBTransferConflictResolution.keepBoth)
-                                                    Text("跳过").tag(ADBTransferConflictResolution.skip)
+        MCSheetContainer(
+            title: "发现 \(sheet.rows.count) 个同名冲突",
+            subtitle: "目标路径：\(sheet.destinationDisplayPath)",
+            width: 540,
+            bodyPadding: 18,
+            close: { viewModel.activeSheet = nil },
+            content: {
+                VStack(alignment: .leading, spacing: 12) {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach($sheet.rows) { $row in
+                                MCCard(padding: 10, radius: MCRadius.control, backgroundColor: MCTheme.cardSurface, borderColor: MCTheme.borderSubtle) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(ADBPathUtils.sanitizeControlCharactersForDisplay(row.originalName).text)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(MCTheme.textPrimary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            if !sheet.applyAll {
+                                                if row.suggestedRename != nil {
+                                                    Picker("", selection: $row.resolution) {
+                                                        Text("保留两份").tag(ADBTransferConflictResolution.keepBoth)
+                                                        Text("跳过").tag(ADBTransferConflictResolution.skip)
+                                                    }
+                                                    .labelsHidden()
+                                                    .frame(width: 110)
+                                                } else {
+                                                    MCPillBadge("仅可跳过", tone: .neutral)
                                                 }
-                                                .labelsHidden()
-                                                .frame(width: 110)
-                                            } else {
-                                                MCPillBadge("仅可跳过", tone: .neutral)
                                             }
                                         }
-                                    }
-                                    if let err = row.renameError {
-                                        Text("无法保留两份（\(err)），将只能跳过")
-                                            .font(.system(size: 11))
-                                            .foregroundColor(MCTheme.danger)
-                                    } else if let rename = row.suggestedRename {
-                                        let showSkip = !sheet.applyAll && row.resolution == .skip
-                                        Text(showSkip ? "将跳过此文件" : "若保留两份将重命名为: \(rename)")
-                                            .font(.system(size: 11))
-                                            .foregroundColor(MCTheme.textSecondary)
+                                        if let err = row.renameError {
+                                            Text("无法保留两份（\(err)），将只能跳过")
+                                                .font(.system(size: 11))
+                                                .foregroundColor(MCTheme.danger)
+                                        } else if let rename = row.suggestedRename {
+                                            let showSkip = !sheet.applyAll && row.resolution == .skip
+                                            Text(showSkip ? "将跳过此文件" : "若保留两份将重命名为: \(rename)")
+                                                .font(.system(size: 11))
+                                                .foregroundColor(MCTheme.textSecondary)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    .frame(maxHeight: 240)
+
+                    Toggle("应用到本次全部冲突", isOn: $sheet.applyAll)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12))
                 }
-                .frame(maxHeight: 240)
-
-                Toggle("应用到本次全部冲突", isOn: $sheet.applyAll)
-                    .font(.system(size: 12))
-            }
-            .padding(18)
-
-            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-
-            HStack(spacing: 8) {
+            },
+            footerLeading: {
                 Button("取消") {
                     viewModel.activeSheet = nil
                 }
                 .buttonStyle(MCButtonStyle(.secondary))
-                .keyboardShortcut(.cancelAction)
-
-                Spacer()
-
+            },
+            footerTrailing: {
                 if sheet.applyAll {
                     Button("跳过冲突文件") {
                         Task { await viewModel.confirmConflictSheet(sheet, globalResolution: .skip) }
@@ -1032,18 +1068,16 @@ private struct BatchConflictSheet: View {
                         Task { await viewModel.confirmConflictSheet(sheet, globalResolution: .keepBoth) }
                     }
                     .buttonStyle(MCButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
                 } else {
                     Button("按逐项选择执行") {
                         Task { await viewModel.confirmConflictSheet(sheet, globalResolution: nil) }
                     }
                     .buttonStyle(MCButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-        }
-        .background(MCTheme.cardSurface)
-        .frame(width: 540)
+        )
     }
 }
 
@@ -1052,79 +1086,68 @@ private struct DeleteConfirmSheet: View {
     let sheet: FileManagerViewModel.DeleteConfirmSheetState
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("确认永久删除手机文件？")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(MCTheme.textPrimary)
-                Text("此操作直接执行非递归删除，不经过回收站，删除后无法恢复。")
-                    .font(.system(size: 12))
-                    .foregroundColor(MCTheme.danger)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
-
-            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-
-            VStack(alignment: .leading, spacing: 10) {
-                MCCard(padding: 12, radius: MCRadius.control, backgroundColor: MCTheme.cardSubtle, borderColor: MCTheme.borderSubtle) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("目标设备: \(sheet.deviceName)")
-                        Text("物理目录: \(sheet.physicalDirectory)")
-                        Text("删除数量: \(sheet.targets.count) 个普通文件")
-                    }
-                    .font(.system(size: 11.5))
-                    .foregroundColor(MCTheme.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(sheet.targets.indices, id: \.self) { idx in
-                            Text(ADBPathUtils.sanitizeControlCharactersForDisplay(sheet.targets[idx].remoteEntry.displayName).text)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(MCTheme.textPrimary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 3)
+        MCSheetContainer(
+            title: "确认永久删除手机文件？",
+            subtitle: "直接执行非递归删除，不经过回收站，删除后无法恢复。",
+            width: 480,
+            bodyPadding: 18,
+            close: { viewModel.activeSheet = nil },
+            content: {
+                VStack(alignment: .leading, spacing: 10) {
+                    MCCard(padding: 12, radius: MCRadius.control) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("目标设备: \(sheet.deviceName)")
+                            Text("物理目录: \(sheet.physicalDirectory)")
+                            Text("删除数量: \(sheet.targets.count) 个普通文件")
                         }
+                        .font(.system(size: 11.5))
+                        .foregroundColor(MCTheme.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(10)
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(sheet.targets.indices, id: \.self) { idx in
+                                Text(ADBPathUtils.sanitizeControlCharactersForDisplay(sheet.targets[idx].remoteEntry.displayName).text)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(MCTheme.textPrimary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 3)
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .frame(height: 150)
+                    .background(
+                        RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                            .fill(MCTheme.cardSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                            .strokeBorder(MCTheme.border, lineWidth: 1)
+                    )
+
+                    Text("此操作无法撤销，请确认目标设备与文件列表无误。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MCTheme.danger)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MCTheme.dangerSoft, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
                 }
-                .frame(height: 150)
-                .background(
-                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                        .fill(MCTheme.cardSubtle)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                        .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-                )
-            }
-            .padding(18)
-
-            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-
-            HStack {
+            },
+            footerTrailing: {
                 Button("取消") {
                     viewModel.activeSheet = nil
                 }
                 .buttonStyle(MCButtonStyle(.secondary))
-                .keyboardShortcut(.cancelAction)
-
-                Spacer()
 
                 Button("永久删除") {
                     Task { await viewModel.confirmDelete() }
                 }
                 .buttonStyle(MCButtonStyle(.destructive))
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-        }
-        .background(MCTheme.cardSurface)
-        .frame(width: 480)
+        )
     }
 }
 
@@ -1133,57 +1156,47 @@ private struct DeleteResultReportSheet: View {
     let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("逐项删除结果报告")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(MCTheme.textPrimary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 12)
-
-            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(results) { item in
-                        HStack {
-                            Text(ADBPathUtils.sanitizeControlCharactersForDisplay(item.fileName).text)
-                                .font(.system(size: 12))
-                                .foregroundColor(MCTheme.textPrimary)
-                                .lineLimit(1)
-                            Spacer()
-                            MCPillBadge(
-                                item.message,
-                                tone: item.status == .deleted ? .success : (item.status == .pendingConfirmation ? .warning : .danger)
+        MCSheetContainer(
+            title: "逐项删除结果报告",
+            subtitle: "共处理 \(results.count) 项文件操作",
+            width: 480,
+            bodyPadding: 18,
+            close: onClose,
+            content: {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(results) { item in
+                            HStack {
+                                Text(ADBPathUtils.sanitizeControlCharactersForDisplay(item.fileName).text)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(MCTheme.textPrimary)
+                                    .lineLimit(1)
+                                Spacer()
+                                MCPillBadge(
+                                    item.message,
+                                    tone: item.status == .deleted ? .success : (item.status == .pendingConfirmation ? .warning : .danger)
+                                )
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
+                                    .fill(MCTheme.cardSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
+                                    .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
                             )
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: MCRadius.small, style: .continuous)
-                                .fill(MCTheme.cardSubtle)
-                        )
                     }
                 }
-            }
-            .frame(height: 210)
-            .padding(18)
-
-            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-
-            HStack {
-                Spacer()
+                .frame(height: 210)
+            },
+            footerTrailing: {
                 Button("完成", action: onClose)
                     .buttonStyle(MCButtonStyle(.primary))
-                    .keyboardShortcut(.cancelAction)
+                    .keyboardShortcut(.defaultAction)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-        }
-        .background(MCTheme.cardSurface)
-        .frame(width: 480)
+        )
     }
 }

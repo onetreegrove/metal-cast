@@ -70,7 +70,11 @@ class DialogWindow: NSWindow {
     }
 
     func install<Content: View>(_ content: Content, size: NSSize? = nil) {
-        let host = NSHostingView(rootView: content.clipShape(RoundedRectangle(cornerRadius: MCRadius.dialog, style: .continuous)))
+        let shape = RoundedRectangle(cornerRadius: MCRadius.dialog, style: .continuous)
+        let framed = content
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(MCTheme.border, lineWidth: 1))
+        let host = NSHostingView(rootView: framed)
         if let size {
             host.sizingOptions = []
             setContentSize(size)
@@ -288,10 +292,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isCompletingTermination else { return .terminateNow }
 
         if !SessionManager.shared.packageOperations.isEmpty {
-            let alert = NSAlert()
-            alert.messageText = "正在安装或卸载应用"
-            alert.informativeText = "请等手机返回操作结果后再退出 MetalCast。"
-            alert.runModal()
+            MCAlert.info(
+                title: "正在安装或卸载应用",
+                message: "请等手机返回操作结果后再退出 MetalCast。"
+            )
             return .terminateCancel
         }
         if !FilePanelCoordinator.shared.hasActiveWork {
@@ -311,14 +315,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
 
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "存在进行中的手机文件操作"
-        alert.informativeText = "当前有活跃传输或正在提交的文件操作。退出将取消未开始的传输，并在 5 秒内尝试清理临时文件与保存清理账本。确认退出 MetalCast？"
-        alert.addButton(withTitle: "继续等待")
-        alert.addButton(withTitle: "确认退出")
-
-        guard alert.runModal() == .alertSecondButtonReturn else {
+        guard MCAlert.confirm(
+            title: "存在进行中的手机文件操作",
+            message: "当前有活跃传输或正在提交的文件操作。退出将取消未开始的传输，并在 5 秒内尝试清理临时文件与保存清理账本。确认退出 MetalCast？",
+            confirmTitle: "确认退出",
+            cancelTitle: "继续等待",
+            destructive: true
+        ) else {
             schedulePolicySync()
             return .terminateCancel
         }

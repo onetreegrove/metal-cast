@@ -21,9 +21,7 @@ final class DeviceWorkspaceState: ObservableObject {
     @Published var failureMessage: String?
     @Published var autoClickModel: AutoClickModel?
     @Published var showingAutoClickEditor = false
-    @Published var showingKeyMapPopover = false
     @Published var showingDiagnosticsSheet = false
-    @Published var showingQuickSwitcher = false
     @Published var appList = AppList()
 
     let projectionGuard = ProjectionEditGuard()

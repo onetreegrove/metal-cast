@@ -11,7 +11,7 @@ final class ProjectionEditGuard: ObservableObject {
         alert.messageText = "要保存投屏设置的更改吗？"
         alert.informativeText = "放弃后将丢失当前草稿。"
         alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "放弃更改")
+        alert.addButton(withTitle: "放弃更改").hasDestructiveAction = true
         alert.addButton(withTitle: "继续编辑").keyEquivalent = "\u{1b}"
         switch alert.runModal() {
         case .alertFirstButtonReturn: return save()
@@ -122,10 +122,20 @@ struct ProjectionTargetEditor: View {
                     }
                 }.buttonStyle(MCButtonStyle(.secondary, compact: true))
                     .popover(isPresented: $picking) {
-                        ProjectionChooser(library: library, automatic: automatic, follow: follow, selected: draft.link) { id, global in
-                            picking = false
-                            choose(id, global: global)
-                        }
+                        ProjectionChooser(
+                            library: library,
+                            automatic: automatic,
+                            follow: follow,
+                            selected: draft.link,
+                            choose: { id, global in
+                                picking = false
+                                choose(id, global: global)
+                            },
+                            onManageLibrary: {
+                                picking = false
+                                DispatchQueue.main.async { openLibrary() }
+                            }
+                        )
                     }
                 if draft.link.custom.count > 0 { MCPillBadge("单独 \(draft.link.custom.count) 项", tone: .accent).fixedSize() }
                 Spacer(minLength: 0)
@@ -213,7 +223,7 @@ struct ProjectionTargetEditor: View {
             alert.messageText = "切换方案时保留 \(draft.link.custom.count) 项单独设置吗？"
             alert.informativeText = "保留的项目继续使用自己的值，其他项目将跟随新选择。"
             alert.addButton(withTitle: "保留调整")
-            alert.addButton(withTitle: "清除调整")
+            alert.addButton(withTitle: "清除调整").hasDestructiveAction = true
             alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
             let result = alert.runModal()
             guard result != .alertThirdButtonReturn else { return }
@@ -244,7 +254,7 @@ struct ProjectionTargetEditor: View {
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
         alert.addButton(withTitle: "创建")
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         var next = old
         guard next.library.put(.init(name: field.stringValue, values: effective)) else {
@@ -293,12 +303,11 @@ struct ProjectionTargetEditor: View {
             session.resumeFullAfterPermissionChange(current)
             return
         }
-        let alert = NSAlert()
-        alert.messageText = "重新投屏「\(current.title)」？"
-        alert.informativeText = "将重连当前投屏窗口并应用新设置。取消仍保留已保存的配置。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "重新投屏")
-        guard alert.runModal() == .alertSecondButtonReturn, current === mirror, current.isCurrent else { return }
+        guard MCAlert.confirm(
+            title: "重新投屏「\(current.title)」？",
+            message: "将重连当前投屏窗口并应用新设置。取消仍保留已保存的配置。",
+            confirmTitle: "重新投屏"
+        ), current === mirror, current.isCurrent else { return }
         session.reconnectSingleSession(current)
     }
 }
@@ -309,36 +318,205 @@ private struct ProjectionChooser: View {
     let follow: String
     let selected: ProjectionLink
     let choose: (UUID?, Bool) -> Void
+    let onManageLibrary: () -> Void
     @State private var query = ""
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            TextField("搜索名称、描述或参数", text: $query)
-            if let automatic { option(automatic, nil, nil) }
-            option(follow, nil, nil, global: true)
-            Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 5) {
-                    ForEach(library.profiles.filter { $0.matches(query) }) { item in
-                        option(item.name, item.id, item.values.summary)
-                    }
-                }
-            }.frame(maxHeight: 270)
-        }.padding(12).frame(width: 335)
+    @FocusState private var searchFocused: Bool
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func option(_ name: String, _ id: UUID?, _ summary: String?, global: Bool = false) -> some View {
-        Button { choose(id, global) } label: {
+    private var filteredProfiles: [ProjectionProfile] {
+        library.profiles.filter { $0.matches(trimmedQuery) }
+    }
+
+    private func matchesQuery(_ text: String?) -> Bool {
+        guard !trimmedQuery.isEmpty else { return true }
+        guard let text else { return false }
+        return text.localizedCaseInsensitiveContains(trimmedQuery)
+    }
+
+    private var showAutomatic: Bool {
+        guard let automatic else { return false }
+        return matchesQuery(automatic) || matchesQuery("自动")
+    }
+
+    private var showFollow: Bool {
+        matchesQuery(follow) || matchesQuery(library.profile(nil)?.values.summary) || matchesQuery("默认")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MCTheme.textTertiary)
+                    TextField("搜索方案名称、描述或参数…", text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MCTheme.textPrimary)
+                        .focused($searchFocused)
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            searchFocused = true
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MCTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("清除搜索")
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 29)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(MCTheme.controlWell)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(MCTheme.border, lineWidth: 1)
+                )
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+
+            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    if showAutomatic || showFollow {
+                        sectionHeader("继承规则")
+                        if showAutomatic, let automatic {
+                            option(automatic, nil, nil, badge: "自动")
+                        }
+                        if showFollow {
+                            option(follow, nil, library.profile(nil)?.values.summary, badge: "默认", global: true)
+                        }
+                    }
+
+                    if !filteredProfiles.isEmpty || (!showAutomatic && !showFollow) {
+                        sectionHeader("可用方案 (\(filteredProfiles.count))")
+                    }
+                    if filteredProfiles.isEmpty && !showAutomatic && !showFollow {
+                        VStack(spacing: 5) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 16))
+                                .foregroundStyle(MCTheme.textTertiary)
+                            Text("未找到匹配的投屏方案")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(MCTheme.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                    } else {
+                        ForEach(filteredProfiles) { item in
+                            option(
+                                item.name,
+                                item.id,
+                                item.values.summary,
+                                badge: library.defaultProfileID == item.id ? "星标" : nil
+                            )
+                        }
+                    }
+                }
+                .padding(6)
+            }
+            .frame(maxHeight: 280)
+
+            Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name).lineLimit(1)
-                    if let summary { Text(summary).font(.caption).foregroundStyle(MCTheme.textSecondary) }
-                }
+                Text("选择后可继续微调单项覆盖")
+                    .font(.system(size: 11))
+                    .foregroundStyle(MCTheme.textTertiary)
                 Spacer()
-                if id == selected.profileID && (automatic == nil || global == (selected.followsGlobal == true)) {
-                    Image(systemName: "checkmark").foregroundStyle(MCTheme.accent)
+                Button("管理方案…", action: onManageLibrary)
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(MCTheme.cardSubtle)
+        }
+        .frame(width: 360)
+        .background(MCTheme.cardSurface)
+        .onAppear {
+            DispatchQueue.main.async { searchFocused = true }
+        }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(MCTheme.textTertiary)
+            .padding(.horizontal, 8)
+            .padding(.top, 5)
+            .padding(.bottom, 2)
+    }
+
+    private func option(_ name: String, _ id: UUID?, _ summary: String?, badge: String? = nil, global: Bool = false) -> some View {
+        let isSelected = id == selected.profileID && (automatic == nil || global == (selected.followsGlobal == true))
+        return ProjectionChooserRow(
+            name: name,
+            summary: summary,
+            badge: badge,
+            isSelected: isSelected
+        ) {
+            choose(id, global)
+        }
+    }
+}
+
+private struct ProjectionChooserRow: View {
+    let name: String
+    let summary: String?
+    let badge: String?
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(MCTheme.textPrimary)
+                        .lineLimit(1)
+                    if let summary, !summary.isEmpty {
+                        Text(summary)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(MCTheme.textSecondary)
+                            .lineLimit(1)
+                    }
                 }
-            }.padding(5).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+                Spacer(minLength: 6)
+                if let badge {
+                    MCPillBadge(badge, tone: isSelected ? .accent : .neutral)
+                }
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(MCTheme.accent)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6.5)
+            .background(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .fill(isSelected ? MCTheme.accentSoft : (isHovered ? MCTheme.hoverFill : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
+                    .strokeBorder(isSelected ? MCTheme.accentBorder : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 

@@ -3,13 +3,6 @@ import Foundation
 public enum KeyMapPresetSource: String, Hashable, Sendable {
     case builtin
     case custom
-
-    public var badgeTitle: String {
-        switch self {
-        case .builtin: return "内置"
-        case .custom: return "JSON"
-        }
-    }
 }
 
 public struct KeyMapPreset: Identifiable, Hashable, Sendable {
@@ -48,62 +41,18 @@ public struct KeyMapPreset: Identifiable, Hashable, Sendable {
 public final class KeyMapManager: ObservableObject {
     public static let shared = KeyMapManager()
 
-    private enum PrefKey {
-        static let pinnedPresetIds = "MetalCast.KeyMap.pinnedPresetIds"
-    }
-
     @Published public var availablePresets: [KeyMapPreset] = []
     @Published public private(set) var loadErrors: [String] = []
     @Published public private(set) var revision = 0
-    @Published public var pinnedPresetIds: [String] = [] {
-        didSet {
-            guard !isRestoringState else { return }
-            UserDefaults.standard.set(pinnedPresetIds, forKey: PrefKey.pinnedPresetIds)
-        }
-    }
 
     private var profileCache: [String: KeyMapProfile] = [:]
-    private var isRestoringState = false
 
     private init() {
-        restoreState()
         refreshPresets()
-    }
-
-    private func restoreState() {
-        isRestoringState = true
-        defer { isRestoringState = false }
-
-        let defaults = UserDefaults.standard
-        if let storedPins = defaults.stringArray(forKey: PrefKey.pinnedPresetIds) {
-            pinnedPresetIds = storedPins
-        } else if defaults.object(forKey: PrefKey.pinnedPresetIds) == nil {
-            pinnedPresetIds = ["gameforpeace.json", "tiktok.json"]
-        } else {
-            pinnedPresetIds = []
-        }
     }
 
     func preset(for id: String) -> KeyMapPreset? {
         availablePresets.first(where: { $0.id == id }) ?? availablePresets.first
-    }
-
-    public var pinnedPresets: [KeyMapPreset] {
-        pinnedPresetIds.compactMap { id in
-            availablePresets.first(where: { $0.id == id })
-        }
-    }
-
-    public func isPinned(_ presetId: String) -> Bool {
-        pinnedPresetIds.contains(presetId)
-    }
-
-    public func togglePin(_ presetId: String) {
-        if let idx = pinnedPresetIds.firstIndex(of: presetId) {
-            pinnedPresetIds.remove(at: idx)
-        } else {
-            pinnedPresetIds.append(presetId)
-        }
     }
 
     public func refreshPresets() {

@@ -14,34 +14,37 @@ struct ProjectionCleanupSheet: View {
     @State private var confirmed: [ProjectionCleanupItem] = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 7) {
-                Text("清理历史设备配置").font(.system(size: 17, weight: .bold))
-                Text("只删除这台 Mac 上勾选的设备历史和配置。保留手机数据、配对信息、公共投屏方案和全局设置。")
-                    .font(.system(size: 12)).foregroundStyle(MCTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }.padding(20)
-            Divider()
-            if busy {
-                ProgressView(confirmed.isEmpty ? "正在核对设备连接记录…" : "正在复核选中项…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                deviceList(plan.filtered(days: days))
-            }
-            Divider()
-            HStack {
-                Button("重新扫描") { request = UUID() }.disabled(busy)
-                Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+        MCSheetContainer(
+            title: "清理历史设备配置",
+            subtitle: "只删除这台 Mac 上勾选的设备历史和配置。保留手机数据、配对信息、公共投屏方案和全局设置。",
+            width: 590,
+            height: 520,
+            bodyPadding: 20,
+            close: { dismiss() },
+            closeDisabled: !confirmed.isEmpty,
+            content: {
+                if busy {
+                    ProgressView(confirmed.isEmpty ? "正在核对设备连接记录…" : "正在复核选中项…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    deviceList(plan.filtered(days: days))
+                }
+            },
+            footerLeading: {
+                Button("重新扫描") { request = UUID() }
+                    .buttonStyle(MCButtonStyle(.secondary))
+                    .disabled(busy)
+            },
+            footerTrailing: {
+                Button("完成") { dismiss() }
+                    .buttonStyle(MCButtonStyle(.secondary))
                     .disabled(!confirmed.isEmpty)
                 Button("清理所选（\(selection.count)）…") { confirming = true }
                     .buttonStyle(MCButtonStyle(.destructive))
                     .disabled(busy || selection.isEmpty || !session.canStartCleanup)
             }
-            .buttonStyle(MCButtonStyle(.secondary)).padding(16)
-        }
-        .frame(width: 590, height: 510)
-        .foregroundStyle(MCTheme.textPrimary).background(MCTheme.windowBackground)
+        )
+        .interactiveDismissDisabled(!confirmed.isEmpty)
         .alert("清理选中的 \(selection.count) 条设备记录？", isPresented: $confirming) {
             Button("取消", role: .cancel) {}
             Button("确认清理", role: .destructive) {
@@ -89,14 +92,16 @@ struct ProjectionCleanupSheet: View {
                     MCCard(padding: 0) {
                         VStack(spacing: 0) {
                             ForEach(items) { item in
-                                if item.id != items.first?.id { Divider() }
+                                if item.id != items.first?.id {
+                                    Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                                }
                                 deviceRow(item)
                             }
                         }
                     }
                 }
             }
-        }.padding(20)
+        }
     }
 
     private func deviceRow(_ item: ProjectionCleanupItem) -> some View {

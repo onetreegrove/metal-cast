@@ -649,54 +649,51 @@ private struct StepParameters: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("编辑步骤参数")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundColor(MCTheme.textPrimary)
-
-            MCCard(padding: 14) {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch step {
-                    case .text:
-                        Text("发送文本内容").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
-                        TextField("输入文本", text: $text).mcInputField(height: 32)
-                        Text("发送方式").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
-                        MCSegmentedControl(
-                            options: [.init("自动", value: TextMode.auto), .init("直接注入", value: TextMode.inject), .init("剪贴板粘贴", value: TextMode.paste)],
-                            selection: $mode
-                        )
-                    case .key:
-                        Text("Android 键码").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
-                        TextField("Android 键码", value: $code, format: .number).mcInputField(height: 32)
-                        Text("常用：返回 4 · 桌面 3 · 多任务 187")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(MCTheme.textTertiary)
-                    default:
-                        Text("持续 / 等待时长 (ms)").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
-                        TextField("时长 ms", value: $ms, format: .number).mcInputField(height: 32)
-                    }
-                    if case .swipe = step {
-                        Text("滑动曲线").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
-                        MCSegmentedControl(
-                            options: [.init("线性", value: SwipeCurve.linear), .init("平滑缓动", value: SwipeCurve.easeInOut)],
-                            selection: $curve
-                        )
+        MCSheetContainer(
+            title: "编辑步骤参数",
+            width: 380,
+            bodyPadding: 18,
+            close: { dismiss() },
+            content: {
+                MCCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch step {
+                        case .text:
+                            Text("发送文本内容").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
+                            TextField("输入文本", text: $text).mcInputField(height: 32)
+                            Text("发送方式").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
+                            MCSegmentedControl(
+                                options: [.init("自动", value: TextMode.auto), .init("直接注入", value: TextMode.inject), .init("剪贴板粘贴", value: TextMode.paste)],
+                                selection: $mode
+                            )
+                        case .key:
+                            Text("Android 键码").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
+                            TextField("Android 键码", value: $code, format: .number).mcInputField(height: 32)
+                            Text("常用：返回 4 · 桌面 3 · 多任务 187")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(MCTheme.textTertiary)
+                        default:
+                            Text("持续 / 等待时长 (ms)").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
+                            TextField("时长 ms", value: $ms, format: .number).mcInputField(height: 32)
+                        }
+                        if case .swipe = step {
+                            Text("滑动曲线").font(.system(size: 12, weight: .medium)).foregroundColor(MCTheme.textSecondary)
+                            MCSegmentedControl(
+                                options: [.init("线性", value: SwipeCurve.linear), .init("平滑缓动", value: SwipeCurve.easeInOut)],
+                                selection: $curve
+                            )
+                        }
                     }
                 }
-            }
-
-            HStack {
-                Spacer()
+            },
+            footerTrailing: {
                 Button("取消") { dismiss() }
                     .buttonStyle(MCButtonStyle(.secondary))
                 Button("应用") { apply(updated) }
                     .buttonStyle(MCButtonStyle(.primary))
                     .keyboardShortcut(.defaultAction)
             }
-        }
-        .padding(18)
-        .frame(width: 360)
-        .background(MCTheme.windowBackground)
+        )
     }
 
     private var updated: ClickStep {

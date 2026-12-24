@@ -50,12 +50,49 @@ struct ProfileFilter {
 struct ProjectionLibraryView: View {
     @ObservedObject var session: SessionManager
     @ObservedObject var navigation: PreferencesNavigation
+    private enum ActiveModal: Identifiable {
+        case references(ProfileReferencesState)
+        case delete(DeleteProfileState)
+
+        var id: String {
+            switch self {
+            case .references(let state): return "refs-\(state.id.uuidString)"
+            case .delete(let state): return "del-\(state.profile.id.uuidString)"
+            }
+        }
+    }
+
+    private struct ProfileReferencesState: Identifiable {
+        let id = UUID()
+        let name: String
+        let direct: [String]
+        let indirect: [String]
+    }
+
+    private struct DeleteProfileState: Identifiable {
+        let profile: ProjectionProfile
+        let snapshot: ProjectionSnapshot
+        let others: [ProjectionProfile]
+        let directCount: Int
+        let isDefault: Bool
+        var id: UUID { profile.id }
+    }
+
+    private struct PendingDeleteCommit {
+        let profile: ProjectionProfile
+        let snapshot: ProjectionSnapshot
+        let replacement: UUID?
+        let freeze: Bool
+    }
+
     @State private var filter = ProfileFilter()
     @State private var original: ProjectionProfile?
     @State private var draft: ProjectionProfile?
     @State private var history: [ProjectionProfile] = []
     @State private var error = ""
     @State private var hovered: UUID?
+    @State private var activeModal: ActiveModal?
+    @State private var pendingDelete: PendingDeleteCommit?
     @FocusState private var searching: Bool
 
     private var dirty: Bool { draft != original }
@@ -94,6 +131,40 @@ struct ProjectionLibraryView: View {
         .onExitCommand {
             if draft != nil { back() }
             else { filter.query = ""; searching = false }
+        }
+        .sheet(item: $activeModal, onDismiss: {
+            if let pending = pendingDelete {
+                pendingDelete = nil
+                commitDelete(pending.profile, from: pending.snapshot, replacement: pending.replacement, freeze: pending.freeze)
+            }
+        }) { modal in
+            switch modal {
+            case .references(let state):
+                ProfileReferencesSheet(
+                    name: state.name,
+                    direct: state.direct,
+                    indirect: state.indirect
+                ) {
+                    activeModal = nil
+                }
+            case .delete(let state):
+                DeleteProjectionProfileSheet(
+                    profileName: state.profile.name,
+                    others: state.others,
+                    directCount: state.directCount,
+                    isDefault: state.isDefault,
+                    onCancel: { activeModal = nil },
+                    onConfirm: { replacement, freeze in
+                        pendingDelete = PendingDeleteCommit(
+                            profile: state.profile,
+                            snapshot: state.snapshot,
+                            replacement: replacement,
+                            freeze: freeze
+                        )
+                        activeModal = nil
+                    }
+                )
+            }
         }
     }
 
@@ -336,46 +407,191 @@ struct ProjectionLibraryView: View {
     private func references(_ item: ProjectionProfile, _ state: ProjectionSnapshot) {
         let direct = state.references(item, direct: true)
         let indirect = state.references(item, direct: false)
-        let alert = NSAlert()
-        alert.messageText = "「\(item.name)」的引用"
-        alert.informativeText = "直接选择 \(direct.count) 处，间接跟随 \(indirect.count) 处。仅统计本机已保存的设备配置。"
-        let lines = direct.map { "直接选择  ·  " + $0 } + indirect.map { "间接跟随  ·  " + $0 }
-        if !lines.isEmpty { alert.accessoryView = ProjectionImpact.list(lines) }
-        alert.addButton(withTitle: "完成")
-        alert.runModal()
+        activeModal = .references(.init(name: item.name, direct: direct, indirect: indirect))
     }
 
     private func delete(_ item: ProjectionProfile, _ state: ProjectionSnapshot) {
         let others = state.library.profiles.filter { $0.id != item.id }
         let direct = state.references(item, direct: true).count
         let isDefault = state.library.defaultProfileID == item.id
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "删除「\(item.name)」？"
-        alert.informativeText = others.isEmpty
-            ? "这是最后一套方案。\(direct) 个直接引用将固定原来的最终值，其余跟随者回到基础值。"
-            : "直接引用 \(direct) 处。换用替代方案时保留单独设置。间接跟随关系不变。"
-        let menu = NSPopUpButton()
-        menu.addItems(withTitles: others.map(\.name))
-        let freeze = NSButton(checkboxWithTitle: "将直接引用者的全部最终值固定在本地", target: nil, action: nil)
-        if !others.isEmpty && (isDefault || direct > 0) {
-            let stack = NSStackView()
-            stack.orientation = .vertical
-            stack.alignment = .leading
-            stack.addArrangedSubview(NSTextField(labelWithString: isDefault ? "新默认方案及替代方案" : "替代方案"))
-            stack.addArrangedSubview(menu)
-            if direct > 0 { stack.addArrangedSubview(freeze) }
-            stack.frame.size = stack.fittingSize
-            alert.accessoryView = stack
+        activeModal = .delete(.init(
+            profile: item,
+            snapshot: state,
+            others: others,
+            directCount: direct,
+            isDefault: isDefault
+        ))
+    }
+
+    private func commitDelete(_ item: ProjectionProfile, from state: ProjectionSnapshot, replacement: UUID?, freeze: Bool) {
+        guard session.projectionSnapshot() == state else {
+            error = "配置或设备状态已变化，请刷新后重试。"
+            return
         }
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "删除方案")
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
-        let replacement = others.indices.contains(menu.indexOfSelectedItem) ? others[menu.indexOfSelectedItem].id : nil
         var next = state
-        guard next.delete(item, replacement: replacement, freeze: freeze.state == .on) else { return }
-        if session.commitProjection(next, from: state, confirm: { $0.changes.isEmpty || $0.confirm("确认删除并更新以下配置？") }) {
-            close()
+        guard next.delete(item, replacement: replacement, freeze: freeze) else {
+            error = "方案状态已变化，请刷新后重试。"
+            return
         }
+        var userCancelled = false
+        let committed = session.commitProjection(next, from: state, confirm: { impact in
+            if impact.changes.isEmpty { return true }
+            let accepted = impact.confirm("确认删除并更新以下配置？")
+            if !accepted { userCancelled = true }
+            return accepted
+        })
+        if committed {
+            close()
+        } else if !userCancelled {
+            error = "配置或设备状态已变化，删除未执行。"
+        }
+    }
+}
+
+private struct ProfileReferencesSheet: View {
+    let name: String
+    let direct: [String]
+    let indirect: [String]
+    let onClose: () -> Void
+
+    var body: some View {
+        let entries = direct.map { ("直接选择", $0, MCPillTone.accent) } + indirect.map { ("间接跟随", $0, MCPillTone.neutral) }
+        MCSheetContainer(
+            title: "「\(name)」的引用",
+            subtitle: "直接选择 \(direct.count) 处，间接跟随 \(indirect.count) 处。仅统计本机已保存的设备配置。",
+            width: 480,
+            bodyPadding: 18,
+            close: onClose,
+            content: {
+                if entries.isEmpty {
+                    MCCard(padding: 20) {
+                        Text("当前没有设备配置引用这套投屏方案。")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MCTheme.textSecondary)
+                            .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    ScrollView {
+                        MCCard(padding: 0) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(entries.enumerated()), id: \.offset) { idx, entry in
+                                    if idx > 0 {
+                                        Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
+                                    }
+                                    HStack(spacing: 10) {
+                                        MCPillBadge(entry.0, tone: entry.2)
+                                        Text(entry.1)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(MCTheme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 240)
+                }
+            },
+            footerTrailing: {
+                Button("完成", action: onClose)
+                    .buttonStyle(MCButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
+            }
+        )
+    }
+}
+
+private struct DeleteProjectionProfileSheet: View {
+    let profileName: String
+    let others: [ProjectionProfile]
+    let directCount: Int
+    let isDefault: Bool
+    let onCancel: () -> Void
+    let onConfirm: (UUID?, Bool) -> Void
+
+    @State private var selectedReplacementID: UUID?
+    @State private var freezeDirectValues = false
+
+    init(
+        profileName: String,
+        others: [ProjectionProfile],
+        directCount: Int,
+        isDefault: Bool,
+        onCancel: @escaping () -> Void,
+        onConfirm: @escaping (UUID?, Bool) -> Void
+    ) {
+        self.profileName = profileName
+        self.others = others
+        self.directCount = directCount
+        self.isDefault = isDefault
+        self.onCancel = onCancel
+        self.onConfirm = onConfirm
+        _selectedReplacementID = State(initialValue: others.first?.id)
+    }
+
+    private var subtitle: String {
+        if others.isEmpty {
+            return "这是最后一套方案。\(directCount) 个直接引用将固定原来的最终值，其余跟随者回到基础值。"
+        }
+        return "将删除「\(profileName)」（直接引用 \(directCount) 处，换用替代方案时保留单独设置）。"
+    }
+
+    var body: some View {
+        MCSheetContainer(
+            title: "删除投屏方案",
+            subtitle: subtitle,
+            width: 470,
+            bodyPadding: 18,
+            close: onCancel,
+            content: {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !others.isEmpty && (isDefault || directCount > 0) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(isDefault ? "新默认方案及替代方案" : "替代方案")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(MCTheme.textPrimary)
+                            Picker("", selection: $selectedReplacementID) {
+                                ForEach(others) { option in
+                                    Text(option.name).tag(Optional(option.id))
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if directCount > 0 {
+                            Toggle("将直接引用者的全部最终值固定在本地（不再跟随替代方案）", isOn: $freezeDirectValues)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 12))
+                        }
+                    }
+
+                    Text("此操作无法撤销，删除后不可恢复原方案预设。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MCTheme.danger)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MCTheme.dangerSoft, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+                }
+            },
+            footerLeading: {
+                Text("间接跟随关系保持不变")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MCTheme.textTertiary)
+            },
+            footerTrailing: {
+                Button("取消", action: onCancel)
+                    .buttonStyle(MCButtonStyle(.secondary))
+                Button("删除方案") {
+                    onConfirm(selectedReplacementID, freezeDirectValues)
+                }
+                .buttonStyle(MCButtonStyle(.destructive))
+            }
+        )
     }
 }

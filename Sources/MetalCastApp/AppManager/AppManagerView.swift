@@ -405,11 +405,12 @@ private struct AppManagerRow: View {
                 .disabled(exists || !model.canChange)
         }
         Button("应用详情") {
-            let alert = NSAlert()
-            alert.messageText = app.title
-            alert.informativeText = "\(app.packageName)\nAndroid 用户 \(app.space.user)" +
-                (app.versionCode.map { "\n版本号 \($0)" } ?? "")
-            alert.runModal()
+            MCAlert.info(
+                title: app.title,
+                message: "\(app.packageName)\nAndroid 用户 \(app.space.user)" +
+                    (app.versionCode.map { "\n版本号 \($0)" } ?? ""),
+                buttonTitle: "完成"
+            )
         }
         Button("复制包名") {
             NSPasteboard.general.clearContents()

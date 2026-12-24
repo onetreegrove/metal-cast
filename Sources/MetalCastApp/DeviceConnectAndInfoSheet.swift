@@ -554,13 +554,13 @@ struct AddDeviceSheet: View {
 @MainActor
 func confirmWirelessSwitch(_ mirrors: [MirrorSession]) -> Bool {
     guard let first = mirrors.first else { return true }
-    let alert = NSAlert()
-    alert.messageText = "停止 \(mirrors.count) 个窗口并将 \(first.device.mirrorTitle) 切换到无线连接？"
     let names = mirrors.map(\.title).joined(separator: "\n")
-    alert.informativeText = "\(names)\n投屏、连点和录制都会停止。切换后需重新投屏。"
-    alert.addButton(withTitle: "停止并切换")
-    alert.addButton(withTitle: "取消")
-    return alert.runModal() == .alertFirstButtonReturn
+    return MCAlert.confirm(
+        title: "停止 \(mirrors.count) 个窗口并将 \(first.device.mirrorTitle) 切换到无线连接？",
+        message: "\(names)\n投屏、连点和录制都会停止。切换后需重新投屏。",
+        confirmTitle: "停止并切换",
+        destructive: true
+    )
 }
 
 struct DeviceDetailsSheet: View {
@@ -585,53 +585,69 @@ struct DeviceDetailsSheet: View {
         let online = current?.state == .device
         let fileReady = online && displayed.transportId?.isEmpty == false
 
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("设备详情")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(MCTheme.textPrimary)
-                Spacer()
-                MCPillBadge(statusText(current?.state), tone: online ? .success : .warning)
-            }
+        MCSheetContainer(
+            title: "设备详情",
+            showBrandMark: true,
+            width: 420,
+            close: dismiss,
+            badge: {
+                MCPillBadge(statusText(current?.state), tone: online ? .success : .warning, showDot: online)
+            },
+            headerActions: {
+                EmptyView()
+            },
+            content: {
+                VStack(alignment: .leading, spacing: 14) {
+                    MCCard(padding: 0) {
+                        VStack(spacing: 0) {
+                            infoRow("设备名称", value: displayed.model ?? "Android 设备")
+                            divider
+                            infoRow("传输通道", value: "\(displayed.isWifi ? "Wi-Fi" : "USB")\(displayed.transportId.map { " · tid:\($0)" } ?? "")", mono: true)
+                            divider
+                            infoRow("ADB 序列号", value: displayed.serial, mono: true)
+                            if online {
+                                divider
+                                infoRow("双开引擎", value: cloneEngineText(for: session.cachedCatalog(for: displayed)))
+                                divider
+                                infoRow("文件服务", value: fileReady ? "可用" : "缺少 transport_id", success: fileReady)
+                            }
+                        }
+                    }
 
-            MCCard(padding: 0) {
-                VStack(spacing: 0) {
-                    infoRow("设备名称", value: displayed.model ?? "Android 设备")
-                    divider
-                    infoRow("传输通道", value: "\(displayed.isWifi ? "Wi-Fi" : "USB")\(displayed.transportId.map { " · tid:\($0)" } ?? "")", mono: true)
-                    divider
-                    infoRow("ADB 序列号", value: displayed.serial, mono: true)
-                    if online {
-                        divider
-                        infoRow("双开引擎", value: cloneEngineText(for: session.cachedCatalog(for: displayed)))
-                        divider
-                        infoRow("文件服务", value: fileReady ? "可用" : "缺少 transport_id", success: fileReady)
+                    if !online {
+                        if reconnecting {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在重新连接…").font(.system(size: 12))
+                            }
+                        } else if let reconnectError {
+                            Text(reconnectError)
+                                .font(.system(size: 12))
+                                .foregroundStyle(MCTheme.danger)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(MCTheme.dangerSoft, in: RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous))
+                        } else if current?.state == .unauthorized {
+                            Text("请在手机上允许调试。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MCTheme.textSecondary)
+                        } else if current == nil || current?.state == .offline {
+                            Text(displayed.isWifi ? "请确认手机与 Mac 在同一网络，并已开启无线调试。" : "请重新插入 USB 数据线并允许调试。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MCTheme.textSecondary)
+                        }
                     }
                 }
-            }
-
-            if !online {
-                if reconnecting {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("正在重新连接…").font(.system(size: 12))
-                    }
-                } else if let reconnectError {
-                    Text(reconnectError).font(.system(size: 12)).foregroundStyle(MCTheme.danger)
-                } else if current?.state == .unauthorized {
-                    Text("请在手机上允许调试。").font(.system(size: 12)).foregroundStyle(MCTheme.textSecondary)
-                } else if current == nil || current?.state == .offline {
-                    Text(displayed.isWifi ? "请确认手机与 Mac 在同一网络，并已开启无线调试。" : "请重新插入 USB 数据线并允许调试。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(MCTheme.textSecondary)
-                }
-            }
-
-            HStack {
-                Spacer()
+            },
+            footerLeading: {
+                Text("Esc 关闭")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MCTheme.textTertiary)
+            },
+            footerTrailing: {
                 Button("关闭") { dismiss() }
                     .buttonStyle(MCButtonStyle(.secondary))
-                    .keyboardShortcut(.cancelAction)
                 if let current, online {
                     Button("打开设备并投屏") {
                         guard let live = currentDevice, live.id == current.id, live.state == .device else { return }
@@ -639,19 +655,18 @@ struct DeviceDetailsSheet: View {
                         onManageDevice(live)
                     }
                     .buttonStyle(MCButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
                 } else if current == nil || current?.state == .offline || current?.state == .unauthorized {
                     let canReconnect = displayed.isWifi && current?.state != .unauthorized
                     Button(canReconnect ? "重新连接" : "刷新状态") {
                         reconnect(displayed, wireless: canReconnect)
                     }
                     .buttonStyle(MCButtonStyle(.primary))
+                    .keyboardShortcut(.defaultAction)
                     .disabled(reconnecting)
                 }
             }
-        }
-        .padding(20)
-        .frame(width: 400)
-        .background(MCTheme.windowBackground)
+        )
     }
 
     private func reconnect(_ target: ADBDevice, wireless: Bool) {

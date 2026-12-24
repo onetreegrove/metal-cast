@@ -20,18 +20,17 @@ struct ProjectionImpact {
     }
 
     @MainActor func confirm(_ title: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = title
         let stopping = stops.isEmpty ? "" : "需要先停止以下窗口，未保存的内容可能丢失。\n" + stops.values.sorted().joined(separator: "\n")
-        alert.informativeText = (warnings.sorted() + [stopping, "画质和声音电源设置将在下次连接生效，窗口外观在下次开窗生效。输入偏好保存后更新。"])
+        let informative = (warnings.sorted() + [stopping, "画质和声音电源设置将在下次连接生效，窗口外观在下次开窗生效。输入偏好保存后更新。"])
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        if !changes.isEmpty {
-            alert.accessoryView = Self.list(changes.sorted())
-        }
-        if !stops.isEmpty || !warnings.isEmpty { alert.alertStyle = .warning }
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-        alert.addButton(withTitle: stops.isEmpty ? "确认更改" : "停止投屏并更改")
-        return alert.runModal() == .alertSecondButtonReturn
+        return MCAlert.confirm(
+            title: title,
+            message: informative,
+            confirmTitle: stops.isEmpty ? "确认更改" : "停止投屏并更改",
+            destructive: !stops.isEmpty,
+            style: (!stops.isEmpty || !warnings.isEmpty) ? .warning : .informational,
+            accessoryView: changes.isEmpty ? nil : Self.list(changes.sorted())
+        )
     }
 
     @MainActor static func list(_ lines: [String]) -> NSView {

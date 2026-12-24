@@ -150,15 +150,15 @@ final class AutoClickModel: ObservableObject {
         UserDefaults.standard.set(uses, forKey: Self.useKey)
         sortLibraryByUse()
     }
-    func confirm(_ title: String, _ info: String, accept: String = "继续") -> Bool {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = info
-        alert.addButton(withTitle: accept)
-        alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn && !closed
+    func confirm(_ title: String, _ info: String, accept: String = "继续", destructive: Bool = false) -> Bool {
+        MCAlert.confirm(
+            title: title,
+            message: info,
+            confirmTitle: accept,
+            destructive: destructive
+        ) && !closed
     }
-    private func mayReplace() -> Bool { draft == original || confirm("放弃当前未保存的修改？", draft.name, accept: "放弃修改") }
+    private func mayReplace() -> Bool { draft == original || confirm("放弃当前未保存的修改？", draft.name, accept: "放弃修改", destructive: true) }
     private func select(_ doc: AutoScriptDocument) {
         pendingSave = nil
         pick = nil
@@ -209,12 +209,13 @@ final class AutoClickModel: ObservableObject {
     private func offerRecovery(_ doc: AutoScriptDocument, error: Error) {
         var reason = error.localizedDescription
         while true {
-            let alert = NSAlert()
-            alert.messageText = "脚本未能保存"
-            alert.informativeText = reason + "。可另存 JSON，录制的文本将以明文写入。"
-            alert.addButton(withTitle: "另存为…")
-            alert.addButton(withTitle: "放弃")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard MCAlert.confirm(
+                title: "脚本未能保存",
+                message: reason + "。可另存 JSON，录制的文本将以明文写入。",
+                confirmTitle: "另存为…",
+                cancelTitle: "放弃",
+                style: .warning
+            ) else { return }
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.json]
             panel.nameFieldStringValue = doc.name + ".json"
@@ -227,7 +228,7 @@ final class AutoClickModel: ObservableObject {
     }
 
     func remove() {
-        guard !busy, !fileBusy, let previous = library.first(where: { $0.id == draft.id }), confirm("删除脚本？", draft.name, accept: "删除") else {
+        guard !busy, !fileBusy, let previous = library.first(where: { $0.id == draft.id }), confirm("删除脚本？", draft.name, accept: "删除", destructive: true) else {
             return
         }
         endPicking(commit: false)
@@ -428,7 +429,7 @@ final class AutoClickModel: ObservableObject {
                 name.frame.size = NSSize(width: 280, height: 24)
                 alert.accessoryView = name
                 alert.addButton(withTitle: "保存")
-                alert.addButton(withTitle: "保留为草稿")
+                alert.addButton(withTitle: "保留为草稿").keyEquivalent = "\u{1b}"
                 alert.window.initialFirstResponder = name
                 if alert.runModal() != .alertFirstButtonReturn {
                     original = nil

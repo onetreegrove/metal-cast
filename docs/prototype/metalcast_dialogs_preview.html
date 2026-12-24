@@ -1,0 +1,2209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>MetalCast · 弹窗 UI 现状对比与统一规范演示</title>
+  <script>
+    try {
+      const saved = localStorage.getItem('mc-dialog-demo-scheme');
+      if (saved === 'light' || saved === 'dark') {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch (_) {}
+  </script>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      /* Aligned strictly with MCTheme in Sources/MetalCastApp/DesignSystem/MetalCastTheme.swift */
+      --page-bg: light-dark(#eef1f6, #11131a);
+      --page-dot: light-dark(rgba(20, 23, 31, 0.06), rgba(255, 255, 255, 0.045));
+      --window-bg: light-dark(#f6f7fa, #1a1d25);
+      --sidebar-bg: light-dark(#f1f3f7, #14161d);
+      --card-surface: light-dark(#ffffff, #222631);
+      --card-subtle: light-dark(#f5f7fa, #1c1f29);
+      --control-well: light-dark(#ebeff5, #151821);
+      --hover-fill: light-dark(rgba(15, 23, 42, 0.045), rgba(255, 255, 255, 0.065));
+
+      --border: light-dark(#dce1ea, #323847);
+      --border-subtle: light-dark(#e8ecf3, #2a303e);
+      --border-strong: light-dark(#cfd6e3, #3e4658);
+      --accent-border: light-dark(#c2dcfb, #2b5a96);
+
+      --text-primary: light-dark(#14171f, #f3f5f9);
+      --text-secondary: light-dark(#525b6c, #b2bac9);
+      --text-tertiary: light-dark(#727c8f, #8a94a8);
+
+      --accent: light-dark(#0057b8, #6bb4ff);
+      --accent-hover: light-dark(#0053b3, #1a86f5);
+      --accent-soft: light-dark(#e8f2ff, #193050);
+      --accent-button: light-dark(#0068d6, #0b74e5);
+
+      --success: light-dark(#167940, #4ade80);
+      --success-soft: light-dark(#e6f5ec, #143020);
+      --warning: light-dark(#9f4f00, #ffb340);
+      --warning-soft: light-dark(#fff7eb, #362610);
+      --danger: light-dark(#c41e2a, #ff6b63);
+      --danger-soft: light-dark(#fdecee, #3a191e);
+
+      --modal-scrim: light-dark(rgba(15, 23, 42, 0.28), rgba(0, 0, 0, 0.58));
+      --dialog-shadow: light-dark(
+        0 20px 52px rgba(15, 23, 42, 0.16),
+        0 24px 64px rgba(0, 0, 0, 0.56)
+      );
+      --popover-shadow: light-dark(
+        0 14px 36px rgba(15, 23, 42, 0.18),
+        0 18px 44px rgba(0, 0, 0, 0.55)
+      );
+
+      /* Simulated macOS native AppKit look for Before comparisons */
+      --native-bg: light-dark(#ececec, #2b2b2b);
+      --native-field: light-dark(#ffffff, #1e1e1e);
+      --native-btn: light-dark(#ffffff, #454545);
+      --native-btn-border: light-dark(#c7c7cc, #5a5a5f);
+      --native-blue: light-dark(#007aff, #0a84ff);
+      --native-divider: light-dark(rgba(0, 0, 0, 0.12), rgba(255, 255, 255, 0.14));
+
+      --r-dialog: 14px;
+      --r-card: 11px;
+      --r-control: 8px;
+      --r-small: 6px;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      color: var(--text-primary);
+      background-color: var(--page-bg);
+      background-image: radial-gradient(var(--page-dot) 1px, transparent 1px);
+      background-size: 18px 18px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ===== Top Header Bar ===== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: color-mix(in srgb, var(--card-surface) 88%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+
+    .brand-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin: 1px 0 0;
+    }
+
+    .toolbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    /* ===== Brand Mark (MCBrandMark exact recreation) ===== */
+    .mc-brand-mark {
+      position: relative;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: #181a20;
+      border: 1px solid #3d4454;
+      flex: none;
+      display: inline-block;
+    }
+    .mc-brand-mark.lg {
+      width: 30px;
+      height: 30px;
+      border-radius: 7.5px;
+    }
+    .mc-brand-mark::before,
+    .mc-brand-mark::after {
+      content: "";
+      position: absolute;
+      border-radius: 2px;
+      box-sizing: border-box;
+    }
+    .mc-brand-mark::before {
+      width: 9px;
+      height: 7px;
+      border: 1.5px solid #8c95a3;
+      top: 4px;
+      left: 4px;
+    }
+    .mc-brand-mark::after {
+      width: 10px;
+      height: 7.5px;
+      background: #181a20;
+      border: 1.5px solid #f4f7fb;
+      bottom: 4px;
+      right: 4px;
+    }
+    .mc-brand-mark.lg::before {
+      width: 11.5px;
+      height: 8.5px;
+      border-width: 1.8px;
+      top: 5px;
+      left: 5px;
+    }
+    .mc-brand-mark.lg::after {
+      width: 12.5px;
+      height: 9.5px;
+      border-width: 1.8px;
+      bottom: 5px;
+      right: 5px;
+    }
+
+    /* ===== Shared MC Primitives ===== */
+    .mc-segmented {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 3px;
+      border-radius: var(--r-control);
+      background: var(--control-well);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .mc-segmented button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: var(--r-small);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.14s, color 0.14s, box-shadow 0.14s;
+    }
+
+    .mc-segmented button:hover {
+      color: var(--text-primary);
+    }
+
+    .mc-segmented button[aria-pressed="true"] {
+      background: var(--card-surface);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+    }
+
+    .mc-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: var(--r-control);
+      border: 1px solid transparent;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.12s, border-color 0.12s, color 0.12s, opacity 0.12s;
+    }
+    .mc-btn:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+    .mc-btn.compact {
+      font-size: 11.5px;
+      padding: 4.5px 10px;
+      border-radius: var(--r-small);
+    }
+    .mc-btn.icon-only {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: var(--r-small);
+    }
+    .mc-btn.primary {
+      background: var(--accent-button);
+      color: #ffffff;
+    }
+    .mc-btn.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+    .mc-btn.secondary {
+      background: var(--card-surface);
+      color: var(--text-primary);
+      border-color: var(--border);
+    }
+    .mc-btn.secondary:hover:not(:disabled) {
+      background: var(--hover-fill);
+    }
+    .mc-btn.destructive {
+      background: var(--danger);
+      color: #ffffff;
+    }
+    .mc-btn.destructive:hover:not(:disabled) {
+      opacity: 0.88;
+    }
+    .mc-btn.destructive-outline {
+      background: var(--card-surface);
+      color: var(--danger);
+      border-color: var(--border);
+    }
+    .mc-btn.destructive-outline:hover:not(:disabled) {
+      background: var(--danger-soft);
+      border-color: transparent;
+    }
+    .mc-btn.ghost {
+      background: transparent;
+      color: var(--text-secondary);
+    }
+    .mc-btn.ghost:hover:not(:disabled) {
+      background: var(--hover-fill);
+      color: var(--text-primary);
+    }
+
+    .mc-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2.5px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .mc-pill.neutral { color: var(--text-secondary); background: var(--control-well); }
+    .mc-pill.accent { color: var(--accent); background: var(--accent-soft); }
+    .mc-pill.success { color: var(--success); background: var(--success-soft); }
+    .mc-pill.warning { color: var(--warning); background: var(--warning-soft); }
+    .mc-pill.danger { color: var(--danger); background: var(--danger-soft); }
+
+    .mc-pill .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .mc-input {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: var(--r-control);
+      border: 1px solid var(--border);
+      background: var(--card-surface);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12.5px;
+      outline: none;
+      transition: border-color 0.14s, box-shadow 0.14s;
+    }
+    .mc-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+    }
+
+    .mc-select {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: var(--r-control);
+      border: 1px solid var(--border);
+      background: var(--card-surface);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12.5px;
+    }
+
+    .mc-card {
+      background: var(--card-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-card);
+      overflow: hidden;
+    }
+    .mc-card.subtle {
+      background: var(--card-subtle);
+      border-color: var(--border-subtle);
+      border-radius: var(--r-control);
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* ===== Main Layout ===== */
+    .container {
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 20px 24px 64px;
+    }
+
+    /* Quick Launcher Banner */
+    .launcher-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 16px;
+      margin-bottom: 20px;
+      background: var(--card-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-card);
+    }
+
+    .launcher-bar-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .launcher-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-right: 4px;
+    }
+
+    /* Filter strip */
+    .filter-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .filter-chip {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--card-surface);
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.12s;
+    }
+    .filter-chip:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .filter-chip[aria-pressed="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent-border);
+      font-weight: 600;
+    }
+
+    /* Comparison Sections */
+    .case-list {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .case-section {
+      background: var(--card-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+
+    .case-section[hidden] {
+      display: none;
+    }
+
+    .case-head {
+      padding: 14px 18px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--card-subtle);
+    }
+
+    .case-head-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .case-head h2 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+    }
+
+    .case-file {
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+
+    .case-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    @media (max-width: 960px) {
+      .case-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .compare-col {
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .compare-col.before {
+      border-right: 1px solid var(--border-subtle);
+      background: color-mix(in srgb, var(--window-bg) 55%, transparent);
+    }
+
+    @media (max-width: 960px) {
+      .compare-col.before {
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+      }
+    }
+
+    .col-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .issue-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .stage {
+      flex: 1;
+      min-height: 240px;
+      padding: 20px 16px;
+      border-radius: 10px;
+      background:
+        radial-gradient(circle at 20% 20%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 55%),
+        var(--page-bg);
+      border: 1px dashed var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* ===== Unified After Dialog Shell (Proposed MCDesign Primitive) ===== */
+    .mc-dialog-shell {
+      width: 100%;
+      max-width: 470px;
+      border-radius: var(--r-dialog);
+      background: var(--window-bg);
+      border: 1px solid var(--border);
+      box-shadow: var(--dialog-shadow);
+      overflow: hidden;
+      color: var(--text-primary);
+    }
+
+    .mc-dialog-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 13px 18px;
+      background: var(--card-surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .mc-dialog-header-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+      line-height: 1.25;
+    }
+
+    .mc-dialog-header-sub {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin: 2px 0 0;
+    }
+
+    .mc-dialog-header-spacer {
+      flex: 1;
+    }
+
+    .mc-dialog-body {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .mc-dialog-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 18px;
+      background: var(--card-subtle);
+      border-top: 1px solid var(--border);
+    }
+
+    .mc-dialog-footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }
+
+    .info-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8.5px 12px;
+      font-size: 12px;
+    }
+    .info-row + .info-row {
+      border-top: 1px solid var(--border-subtle);
+    }
+    .info-label {
+      color: var(--text-secondary);
+      flex: none;
+    }
+    .info-val {
+      font-weight: 600;
+      color: var(--text-primary);
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .info-val.success { color: var(--success); }
+
+    /* ===== Faithful "Before" Mockups ===== */
+    .before-device-details {
+      width: 100%;
+      max-width: 390px;
+      border-radius: var(--r-dialog);
+      background: var(--window-bg);
+      /* Intentionally NO border to demonstrate dark-mode edge blending */
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.22);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .before-native-sheet {
+      width: 100%;
+      max-width: 370px;
+      border-radius: 12px;
+      background: var(--native-bg);
+      border: 1px solid var(--native-divider);
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.2);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .native-input {
+      width: 100%;
+      padding: 4px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--native-btn-border);
+      background: var(--native-field);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 13px;
+    }
+
+    .native-btn {
+      appearance: none;
+      padding: 4px 12px;
+      border-radius: 5px;
+      font: inherit;
+      font-size: 12.5px;
+      background: var(--native-btn);
+      border: 1px solid var(--native-btn-border);
+      color: var(--text-primary);
+      box-shadow: 0 1px 1px rgba(0, 0, 0, 0.06);
+      cursor: default;
+    }
+    .native-btn.default {
+      background: var(--native-blue);
+      border-color: var(--native-blue);
+      color: #ffffff;
+    }
+
+    .before-scope-sheet {
+      width: 100%;
+      max-width: 450px;
+      border-radius: 12px;
+      background: var(--window-bg);
+      border: 1px solid var(--border-subtle);
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.18);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+
+    .before-nsalert {
+      width: 100%;
+      max-width: 320px;
+      border-radius: 12px;
+      background: var(--native-bg);
+      border: 1px solid var(--native-divider);
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.28);
+      padding: 18px 18px 14px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .before-nsalert .alert-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      margin: 2px 0 0;
+    }
+
+    .before-nsalert .alert-body {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin: 0;
+      line-height: 1.4;
+    }
+
+    .before-nsalert .alert-accessory {
+      width: 100%;
+      text-align: left;
+      padding: 8px;
+      border-radius: 6px;
+      background: color-mix(in srgb, var(--native-field) 65%, transparent);
+      border: 1px solid var(--native-divider);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+    }
+
+    .before-nsalert .alert-buttons {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .before-nsalert .native-btn {
+      width: 100%;
+      padding: 5.5px 10px;
+      font-weight: 500;
+    }
+
+    .before-popover {
+      width: 100%;
+      max-width: 325px;
+      border-radius: 10px;
+      background: var(--native-bg);
+      border: 1px solid var(--native-divider);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.2);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Pipeline stage list */
+    .stage-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8.5px 12px;
+      font-size: 12px;
+    }
+    .stage-row + .stage-row {
+      border-top: 1px solid var(--border-subtle);
+    }
+    .stage-dot {
+      width: 7.5px;
+      height: 7.5px;
+      border-radius: 50%;
+      flex: none;
+    }
+    .stage-dot.ok { background: var(--success); }
+    .stage-dot.warn { background: var(--warning); }
+    .stage-dot.muted { background: var(--text-tertiary); }
+
+    /* Popover After styling */
+    .mc-popover-card {
+      width: 100%;
+      max-width: 356px;
+      border-radius: 12px;
+      background: var(--card-surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--popover-shadow);
+      overflow: hidden;
+    }
+    .popover-search-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 9px;
+      height: 30px;
+      border-radius: 7px;
+      background: var(--control-well);
+      border: 1px solid var(--border);
+    }
+    .popover-search-wrap input {
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12px;
+      width: 100%;
+      outline: none;
+    }
+    .popover-item {
+      width: 100%;
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-primary);
+      text-align: left;
+      padding: 7px 9px;
+      border-radius: var(--r-control);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      font: inherit;
+    }
+    .popover-item:hover {
+      background: var(--hover-fill);
+    }
+    .popover-item[aria-selected="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+
+    /* ===== Spec Table ===== */
+    .spec-section {
+      margin-top: 28px;
+      background: var(--card-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    .spec-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    .spec-table th,
+    .spec-table td {
+      text-align: left;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+    .spec-table th {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background: var(--card-subtle);
+    }
+    .spec-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* ===== Native <dialog> Top-Layer + Modern Transitions ===== */
+    dialog.mc-modal {
+      padding: 0;
+      border: none;
+      background: transparent;
+      max-width: min(560px, calc(100vw - 32px));
+      width: 100%;
+      overflow: visible;
+      opacity: 0;
+      transition-property: opacity, transform, display, overlay;
+      transition-duration: 0.2s;
+      transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+      transition-behavior: allow-discrete;
+    }
+
+    dialog.mc-modal.compact-modal {
+      max-width: min(420px, calc(100vw - 32px));
+    }
+
+    dialog.mc-modal.wide-modal {
+      max-width: min(620px, calc(100vw - 32px));
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      dialog.mc-modal {
+        transform: translateY(8px) scale(0.97);
+      }
+    }
+
+    dialog.mc-modal:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog.mc-modal::backdrop {
+      background-color: transparent;
+      overflow: hidden;
+      overscroll-behavior: contain;
+      transition-property: background-color, backdrop-filter, display, overlay;
+      transition-duration: 0.2s;
+      transition-timing-function: ease-out;
+      transition-behavior: allow-discrete;
+    }
+
+    :is(dialog.mc-modal[open]):where(:not([data-closing])) {
+      opacity: 1;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      :is(dialog.mc-modal[open]):where(:not([data-closing])) {
+        transform: translateY(0) scale(1);
+      }
+    }
+    :is(dialog.mc-modal[open]):where(:not([data-closing]))::backdrop {
+      background-color: var(--modal-scrim);
+      backdrop-filter: blur(3px);
+    }
+
+    @starting-style {
+      dialog.mc-modal[open] {
+        opacity: 0;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        dialog.mc-modal[open] {
+          transform: translateY(8px) scale(0.97);
+        }
+      }
+      dialog.mc-modal[open]::backdrop {
+        background-color: transparent;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      dialog.mc-modal,
+      dialog.mc-modal::backdrop {
+        transition-duration: 0.08s;
+      }
+    }
+
+    dialog.mc-modal .mc-dialog-shell {
+      max-width: none;
+    }
+
+    /* Native Popover Live Demo */
+    [popover].live-popover {
+      padding: 0;
+      border: none;
+      background: transparent;
+      margin: auto;
+      opacity: 0;
+      transition-property: opacity, transform, display, overlay;
+      transition-duration: 0.16s;
+      transition-timing-function: ease-out;
+      transition-behavior: allow-discrete;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      [popover].live-popover {
+        transform: translateY(6px) scale(0.98);
+      }
+    }
+    [popover].live-popover:is(:popover-open, .\:popover-open) {
+      opacity: 1;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      [popover].live-popover:is(:popover-open, .\:popover-open) {
+        transform: translateY(0) scale(1);
+      }
+    }
+    @starting-style {
+      [popover].live-popover:popover-open {
+        opacity: 0;
+      }
+    }
+    [popover].live-popover::backdrop {
+      background: color-mix(in srgb, var(--modal-scrim) 55%, transparent);
+    }
+
+    /* Checkbox row */
+    .mc-check-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-primary);
+      cursor: pointer;
+    }
+    .mc-check-row input[type="checkbox"] {
+      margin-top: 2px;
+      accent-color: var(--accent-button);
+    }
+
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .field-hint {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .field-error {
+      font-size: 11.5px;
+      color: var(--danger);
+      min-height: 17px;
+    }
+
+    .notice-box {
+      padding: 10px 12px;
+      border-radius: var(--r-control);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .notice-box.subtle {
+      background: var(--card-subtle);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+    .notice-box.danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+    .notice-box.warning {
+      background: var(--warning-soft);
+      color: var(--warning);
+    }
+
+    /* Live Feedback Toast */
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 100;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--card-surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--popover-shadow);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+    .toast.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .toast-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+
+    .annotation-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      padding: 7px 10px;
+      border-radius: var(--r-small);
+      background: var(--card-subtle);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .kbd {
+      display: inline-block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--card-surface);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="mc-brand-mark lg" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">MetalCast 弹窗 UI 现状对比与统一规范演示</h1>
+          <p class="brand-sub">基于 <span class="mono">MCTheme</span> 令牌还原现有问题，并可点击实时体验统一后的原生弹窗交互</p>
+        </div>
+      </div>
+
+      <div class="toolbar-controls">
+        <div class="mc-segmented" role="group" aria-label="外观模式">
+          <button type="button" data-scheme="light" aria-pressed="false">浅色</button>
+          <button type="button" data-scheme="dark" aria-pressed="false">深色</button>
+          <button type="button" data-scheme="system" aria-pressed="true">跟随系统</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Quick live modal triggers -->
+    <section class="launcher-bar" aria-label="实时真弹窗体验">
+      <div class="launcher-bar-left">
+        <span class="launcher-label">一键体验统一后弹窗：</span>
+        <button type="button" class="mc-btn secondary compact" data-open-modal="modal-device-details">设备详情</button>
+        <button type="button" class="mc-btn secondary compact" data-open-modal="modal-edit-name">新建文件夹 / 重命名</button>
+        <button type="button" class="mc-btn secondary compact" data-open-modal="modal-scope">设置生效范围</button>
+        <button type="button" class="mc-btn secondary compact" data-open-modal="modal-diagnostics">单窗管线诊断</button>
+        <button type="button" class="mc-btn destructive-outline compact" data-open-modal="modal-delete-profile">删除投屏方案</button>
+        <button type="button" class="mc-btn secondary compact" popovertarget="live-profile-popover">投屏方案 Popover ▾</button>
+      </div>
+      <span class="field-hint">支持 <span class="kbd">Esc</span> 与点击遮罩关闭</span>
+    </section>
+
+    <!-- Category filter -->
+    <div class="filter-strip">
+      <div class="filter-pills" role="group" aria-label="按弹窗类型筛选">
+        <button type="button" class="filter-chip" data-filter="all" aria-pressed="true">全部 (6)</button>
+        <button type="button" class="filter-chip" data-filter="window" aria-pressed="false">独立窗口 DialogWindow (1)</button>
+        <button type="button" class="filter-chip" data-filter="sheet" aria-pressed="false">模态页 .sheet (3)</button>
+        <button type="button" class="filter-chip" data-filter="alert" aria-pressed="false">NSAlert 确认与表单 (1)</button>
+        <button type="button" class="filter-chip" data-filter="popover" aria-pressed="false">浮层 Popover (1)</button>
+      </div>
+      <span class="field-hint">建议切换右上角「深色」查看窗口边缘对比度变化</span>
+    </div>
+
+    <!-- Comparison Cases -->
+    <div class="case-list">
+
+      <!-- CASE 1: DeviceDetailsSheet -->
+      <section class="case-section" data-category="window">
+        <div class="case-head">
+          <div class="case-head-title">
+            <span class="mc-pill accent">DialogWindow</span>
+            <h2>1. 设备详情（DeviceDetailsSheet）</h2>
+            <span class="case-file mono">DeviceConnectAndInfoSheet.swift</span>
+          </div>
+          <button type="button" class="mc-btn primary compact" data-open-modal="modal-device-details">弹出统一后效果</button>
+        </div>
+
+        <div class="case-grid">
+          <div class="compare-col before">
+            <div class="col-meta">
+              <span class="mc-pill warning">现状 · Before</span>
+              <div class="issue-tags">
+                <span class="mc-pill danger">缺少 MCDialogHeader</span>
+                <span class="mc-pill danger">深色缺 1px 描边</span>
+                <span class="mc-pill warning">与添加设备风格割裂</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="before-device-details">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                  <strong style="font-size:16px;">设备详情</strong>
+                  <span class="mc-pill success">已连接</span>
+                </div>
+                <div class="mc-card">
+                  <div class="info-row"><span class="info-label">设备名称</span><span class="info-val">Pixel 8 Pro</span></div>
+                  <div class="info-row"><span class="info-label">传输通道</span><span class="info-val mono">Wi-Fi · tid:14</span></div>
+                  <div class="info-row"><span class="info-label">ADB 序列号</span><span class="info-val mono">192.168.1.31:41289</span></div>
+                  <div class="info-row"><span class="info-label">文件服务</span><span class="info-val success">可用</span></div>
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:8px;">
+                  <button type="button" class="mc-btn secondary">关闭</button>
+                  <button type="button" class="mc-btn primary">打开设备并投屏</button>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">同属菜单栏打开的独立窗口，`AddDeviceSheet` 有品牌顶栏 + 关闭按钮，而 `DeviceDetailsSheet` 既无顶栏也没有外框描边。</div>
+          </div>
+
+          <div class="compare-col after">
+            <div class="col-meta">
+              <span class="mc-pill success">建议统一 · After</span>
+              <div class="issue-tags">
+                <span class="mc-pill success">复用 MCDialogHeader</span>
+                <span class="mc-pill success">1px MCTheme.border</span>
+                <span class="mc-pill success">统一 MCDialogFooter</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="mc-dialog-shell" style="max-width:410px;">
+                <div class="mc-dialog-header">
+                  <span class="mc-brand-mark" aria-hidden="true"></span>
+                  <h3 class="mc-dialog-header-title">设备详情</h3>
+                  <span class="mc-pill success"><span class="dot"></span>已连接</span>
+                  <span class="mc-dialog-header-spacer"></span>
+                  <button type="button" class="mc-btn ghost icon-only" aria-label="关闭" data-open-modal="modal-device-details">✕</button>
+                </div>
+                <div class="mc-dialog-body">
+                  <div class="mc-card">
+                    <div class="info-row"><span class="info-label">设备名称</span><span class="info-val">Pixel 8 Pro</span></div>
+                    <div class="info-row"><span class="info-label">传输通道</span><span class="info-val mono">Wi-Fi · tid:14</span></div>
+                    <div class="info-row"><span class="info-label">ADB 序列号</span><span class="info-val mono">192.168.1.31:41289</span></div>
+                    <div class="info-row"><span class="info-label">双开引擎</span><span class="info-val">工作资料 · Helper 就绪</span></div>
+                    <div class="info-row"><span class="info-label">文件服务</span><span class="info-val success">可用</span></div>
+                  </div>
+                </div>
+                <div class="mc-dialog-footer">
+                  <span class="field-hint mono">Esc 关闭</span>
+                  <div class="mc-dialog-footer-actions">
+                    <button type="button" class="mc-btn secondary" data-open-modal="modal-device-details">关闭</button>
+                    <button type="button" class="mc-btn primary" data-open-modal="modal-device-details">打开设备并投屏</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">与「添加设备」「偏好设置」共用同一套顶栏、1px 边框与底栏，深色模式下边界锐利清晰。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CASE 2: EditNameSheet -->
+      <section class="case-section" data-category="sheet">
+        <div class="case-head">
+          <div class="case-head-title">
+            <span class="mc-pill neutral">.sheet</span>
+            <h2>2. 新建文件夹 / 重命名（EditNameSheet）</h2>
+            <span class="case-file mono">FileManagerView.swift</span>
+          </div>
+          <button type="button" class="mc-btn primary compact" data-open-modal="modal-edit-name">弹出统一后效果</button>
+        </div>
+
+        <div class="case-grid">
+          <div class="compare-col before">
+            <div class="col-meta">
+              <span class="mc-pill warning">现状 · Before</span>
+              <div class="issue-tags">
+                <span class="mc-pill danger">未接入 MCTheme</span>
+                <span class="mc-pill danger">原生 TextField / Button</span>
+                <span class="mc-pill warning">无目录上下文提示</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="before-native-sheet">
+                <strong style="font-size:13.5px;">新建文件夹</strong>
+                <input class="native-input" type="text" value="新建文件夹" readonly aria-label="原生输入框示例" />
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:2px;">
+                  <button type="button" class="native-btn">取消</button>
+                  <button type="button" class="native-btn default">确定</button>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">同文件的 `BatchConflictSheet` 和 `DeleteConfirmSheet` 已做视觉定制，唯独 `EditNameSheet` 仍是裸奔系统控件。</div>
+          </div>
+
+          <div class="compare-col after">
+            <div class="col-meta">
+              <span class="mc-pill success">建议统一 · After</span>
+              <div class="issue-tags">
+                <span class="mc-pill success">统一 MCSheetContainer</span>
+                <span class="mc-pill success">.mcInputField(height: 36)</span>
+                <span class="mc-pill success">MCButtonStyle</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="mc-dialog-shell" style="max-width:400px;">
+                <div class="mc-dialog-header">
+                  <div>
+                    <h3 class="mc-dialog-header-title">新建文件夹</h3>
+                    <p class="mc-dialog-header-sub mono">位置：/sdcard/Download</p>
+                  </div>
+                  <span class="mc-dialog-header-spacer"></span>
+                  <button type="button" class="mc-btn ghost icon-only" aria-label="关闭" data-open-modal="modal-edit-name">✕</button>
+                </div>
+                <div class="mc-dialog-body">
+                  <div class="field-group">
+                    <label class="field-label" for="preview-folder-input">文件夹名称</label>
+                    <input id="preview-folder-input" class="mc-input" type="text" value="会议截图_2026" readonly />
+                  </div>
+                </div>
+                <div class="mc-dialog-footer">
+                  <div class="mc-dialog-footer-actions">
+                    <button type="button" class="mc-btn secondary" data-open-modal="modal-edit-name">取消</button>
+                    <button type="button" class="mc-btn primary" data-open-modal="modal-edit-name">创建文件夹</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">头/体/尾分层、输入框高度、焦点蓝环与按钮风格完全对齐文件管理其余弹窗，并明确动作文案（创建/重命名）。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CASE 3: ConfigurationScopeSheet -->
+      <section class="case-section" data-category="sheet">
+        <div class="case-head">
+          <div class="case-head-title">
+            <span class="mc-pill neutral">.sheet</span>
+            <h2>3. 设置生效范围（ConfigurationScopeSheet）</h2>
+            <span class="case-file mono">PreferencesView.swift</span>
+          </div>
+          <button type="button" class="mc-btn primary compact" data-open-modal="modal-scope">弹出统一后效果</button>
+        </div>
+
+        <div class="case-grid">
+          <div class="compare-col before">
+            <div class="col-meta">
+              <span class="mc-pill warning">现状 · Before</span>
+              <div class="issue-tags">
+                <span class="mc-pill warning">18pt 独立大标题</span>
+                <span class="mc-pill danger">系统原生「完成」按钮</span>
+                <span class="mc-pill warning">无顶栏/底栏分层</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="before-scope-sheet">
+                <div style="font-size:18px;font-weight:700;">设置生效范围</div>
+                <div style="font-size:12px;color:var(--text-secondary);">每项设置独立继承。单独调整的值优先，设备只读保护始终有效。</div>
+                <div class="mc-card">
+                  <div class="info-row"><span style="font-weight:600;width:72px;flex:none;">本机偏好</span><span style="font-size:11.5px;color:var(--text-secondary);">外观、菜单栏、静音偏好和截图目录共用。</span></div>
+                  <div class="info-row"><span style="font-weight:600;width:72px;flex:none;">投屏方案</span><span style="font-size:11.5px;color:var(--text-secondary);">可创建多套方案，设备可直接指定或跟随默认。</span></div>
+                </div>
+                <div style="display:flex;justify-content:flex-end;">
+                  <button type="button" class="native-btn default">完成</button>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">标题字号与其它弹窗（15/16/17pt）不一致，且底部 `Button("完成")` 漏掉了 `.buttonStyle(MCButtonStyle(.primary))`。</div>
+          </div>
+
+          <div class="compare-col after">
+            <div class="col-meta">
+              <span class="mc-pill success">建议统一 · After</span>
+              <div class="issue-tags">
+                <span class="mc-pill success">标准 15–16pt 顶栏</span>
+                <span class="mc-pill success">优先级徽章清晰</span>
+                <span class="mc-pill success">MCButtonStyle(.primary)</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="mc-dialog-shell" style="max-width:460px;">
+                <div class="mc-dialog-header">
+                  <div>
+                    <h3 class="mc-dialog-header-title">设置生效范围</h3>
+                    <p class="mc-dialog-header-sub">每项设置独立继承，单独调整的值优先，设备只读保护始终有效</p>
+                  </div>
+                  <span class="mc-dialog-header-spacer"></span>
+                  <button type="button" class="mc-btn ghost icon-only" aria-label="关闭" data-open-modal="modal-scope">✕</button>
+                </div>
+                <div class="mc-dialog-body">
+                  <div class="mc-card">
+                    <div class="info-row">
+                      <span class="mc-pill neutral">本机偏好</span>
+                      <span style="font-size:11.5px;color:var(--text-secondary);text-align:left;flex:1;">外观、菜单栏、静音偏好和截图目录由所有设备共用</span>
+                    </div>
+                    <div class="info-row">
+                      <span class="mc-pill accent">投屏方案</span>
+                      <span style="font-size:11.5px;color:var(--text-secondary);text-align:left;flex:1;">可创建与管理多套方案，设备可指定方案或跟随星标默认</span>
+                    </div>
+                    <div class="info-row">
+                      <span class="mc-pill warning">设备设置</span>
+                      <span style="font-size:11.5px;color:var(--text-secondary);text-align:left;flex:1;">画质/电源下次投屏生效，输入与快捷键保存后立即更新</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="mc-dialog-footer">
+                  <span class="field-hint">优先级：只读保护 &gt; 设备覆盖 &gt; 投屏方案</span>
+                  <div class="mc-dialog-footer-actions">
+                    <button type="button" class="mc-btn primary" data-open-modal="modal-scope">我知道了</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">用层级徽章替代纯文字列表，一眼看清配置继承顺序，视觉结构与其他 Sheet 完全一致。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CASE 4: SessionDiagnosticsSheet -->
+      <section class="case-section" data-category="sheet">
+        <div class="case-head">
+          <div class="case-head-title">
+            <span class="mc-pill neutral">.sheet</span>
+            <h2>4. 单窗管线连接诊断（SessionDiagnosticsSheet）</h2>
+            <span class="case-file mono">SessionDiagnosticsSheet.swift</span>
+          </div>
+          <button type="button" class="mc-btn primary compact" data-open-modal="modal-diagnostics">弹出统一后效果</button>
+        </div>
+
+        <div class="case-grid">
+          <div class="compare-col before">
+            <div class="col-meta">
+              <span class="mc-pill warning">现状 · Before</span>
+              <div class="issue-tags">
+                <span class="mc-pill warning">手写重复 Header</span>
+                <span class="mc-pill warning">Header 底色反了(cardSubtle)</span>
+                <span class="mc-pill danger">× 按钮未绑 Esc</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="mc-dialog-shell" style="max-width:460px;">
+                <div class="mc-dialog-header" style="background:var(--card-subtle);">
+                  <span class="mc-brand-mark" aria-hidden="true"></span>
+                  <h3 class="mc-dialog-header-title">单窗管线连接诊断</h3>
+                  <span class="mc-pill neutral">仅作用于此窗口</span>
+                  <span class="mc-dialog-header-spacer"></span>
+                  <button type="button" class="mc-btn ghost icon-only" title="现状未绑定 .cancelAction">✕</button>
+                </div>
+                <div class="mc-dialog-body" style="padding:14px 16px;">
+                  <div class="mc-card">
+                    <div class="stage-row"><span class="stage-dot ok"></span><strong>1. ADB 传输通道</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11px;">Wi-Fi · 18 ms</span></div>
+                    <div class="stage-row"><span class="stage-dot ok"></span><strong>4. VideoToolbox 解码</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11px;">H.265 · 刚刚</span></div>
+                    <div class="stage-row"><span class="stage-dot warn"></span><strong>6. 控制通道状态</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--warning);font-size:11px;">等待输入就绪</span></div>
+                  </div>
+                </div>
+                <div class="mc-dialog-footer">
+                  <button type="button" class="mc-btn ghost compact">显示窗口</button>
+                  <button type="button" class="mc-btn primary compact">仅重连此窗口</button>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">已接近理想形态，但顶栏是复制粘贴的（用了 `cardSubtle` 而非 `cardSurface`），且缺少 `.keyboardShortcut(.cancelAction)`。</div>
+          </div>
+
+          <div class="compare-col after">
+            <div class="col-meta">
+              <span class="mc-pill success">建议统一 · After</span>
+              <div class="issue-tags">
+                <span class="mc-pill success">直接复用 MCDialogHeader</span>
+                <span class="mc-pill success">cardSurface 顶栏统一</span>
+                <span class="mc-pill success">支持 Esc 关闭</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="mc-dialog-shell" style="max-width:460px;">
+                <div class="mc-dialog-header">
+                  <span class="mc-brand-mark" aria-hidden="true"></span>
+                  <h3 class="mc-dialog-header-title">单窗管线连接诊断</h3>
+                  <span class="mc-pill neutral">仅作用于此窗口</span>
+                  <span class="mc-dialog-header-spacer"></span>
+                  <button type="button" class="mc-btn ghost icon-only" aria-label="关闭" data-open-modal="modal-diagnostics">✕</button>
+                </div>
+                <div class="mc-dialog-body" style="padding:14px 16px;">
+                  <div class="mc-card">
+                    <div class="stage-row"><span class="stage-dot ok"></span><strong>1. ADB 传输通道</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11px;">Wi-Fi · 18 ms</span></div>
+                    <div class="stage-row"><span class="stage-dot ok"></span><strong>4. VideoToolbox 解码</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11px;">H.265 · 刚刚</span></div>
+                    <div class="stage-row"><span class="stage-dot warn"></span><strong>6. 控制通道状态</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--warning);font-size:11px;">等待输入就绪</span></div>
+                  </div>
+                </div>
+                <div class="mc-dialog-footer">
+                  <button type="button" class="mc-btn ghost compact" data-open-modal="modal-diagnostics">显示窗口</button>
+                  <div class="mc-dialog-footer-actions">
+                    <button type="button" class="mc-btn secondary compact" data-open-modal="modal-diagnostics">关闭</button>
+                    <button type="button" class="mc-btn primary compact" data-open-modal="modal-diagnostics">仅重连此窗口</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">收口到统一 `MCDialogHeader`（支持左侧徽章插槽），与全局所有对话框保持同一套顶栏底色和 Esc 快捷键。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CASE 5: NSAlert Button Order & Complex Form -->
+      <section class="case-section" data-category="alert">
+        <div class="case-head">
+          <div class="case-head-title">
+            <span class="mc-pill danger">NSAlert</span>
+            <h2>5. 危险确认与复杂表单（删除投屏方案 / 卸载 / 退出拦截）</h2>
+            <span class="case-file mono">ProjectionLibraryView.swift · AppManagerWindow.swift · ProjectionChanges.swift</span>
+          </div>
+          <button type="button" class="mc-btn destructive compact" data-open-modal="modal-delete-profile">弹出统一后效果</button>
+        </div>
+
+        <div class="case-grid">
+          <div class="compare-col before">
+            <div class="col-meta">
+              <span class="mc-pill warning">现状 · Before</span>
+              <div class="issue-tags">
+                <span class="mc-pill danger">「取消」错成蓝底默认键</span>
+                <span class="mc-pill danger">危险按钮未标红</span>
+                <span class="mc-pill warning">NSAlert 硬塞下拉+勾选</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="before-nsalert">
+                <span class="mc-brand-mark lg" aria-hidden="true"></span>
+                <div class="alert-title">删除「高帧率游戏方案」？</div>
+                <p class="alert-body">直接引用 3 处。换用替代方案时保留单独设置。间接跟随关系不变。</p>
+                <div class="alert-accessory">
+                  <span style="font-size:11px;color:var(--text-secondary);">新默认方案及替代方案</span>
+                  <select class="native-input" aria-label="原生下拉示例" disabled><option>日常高清 60fps</option></select>
+                  <label style="display:flex;align-items:center;gap:5px;font-size:11px;">
+                    <input type="checkbox" disabled /> 将直接引用者的全部最终值固定在本地
+                  </label>
+                </div>
+                <div class="alert-buttons">
+                  <button type="button" class="native-btn default">取消 ← 错成默认高亮</button>
+                  <button type="button" class="native-btn">删除方案 ← 无红色警示</button>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">代码中 `addButton("取消")` 写在前面，AppKit 自动把第一个按钮渲染成蓝色默认按钮；重表单塞进窄 `NSAlert` 也显得拥挤。</div>
+          </div>
+
+          <div class="compare-col after">
+            <div class="col-meta">
+              <span class="mc-pill success">建议统一 · After</span>
+              <div class="issue-tags">
+                <span class="mc-pill success">升级为标准 Sheet</span>
+                <span class="mc-pill success">危险操作清晰标红</span>
+                <span class="mc-pill success">安全默认焦点在取消</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="mc-dialog-shell" style="max-width:450px;">
+                <div class="mc-dialog-header">
+                  <div>
+                    <h3 class="mc-dialog-header-title">删除投屏方案</h3>
+                    <p class="mc-dialog-header-sub">将删除「高帧率游戏方案」（当前被 3 台设备直接引用）</p>
+                  </div>
+                  <span class="mc-dialog-header-spacer"></span>
+                  <button type="button" class="mc-btn ghost icon-only" aria-label="关闭" data-open-modal="modal-delete-profile">✕</button>
+                </div>
+                <div class="mc-dialog-body">
+                  <div class="field-group">
+                    <label class="field-label" for="preview-replace-select">新默认方案及替代方案</label>
+                    <select id="preview-replace-select" class="mc-select" disabled>
+                      <option>日常高清 60fps（推荐）</option>
+                    </select>
+                  </div>
+                  <label class="mc-check-row">
+                    <input type="checkbox" disabled />
+                    <span>将直接引用者的全部最终值固定在本地（不再跟随替代方案）</span>
+                  </label>
+                  <div class="notice-box danger">此操作无法撤销，删除后不可恢复原方案预设。</div>
+                </div>
+                <div class="mc-dialog-footer">
+                  <span class="field-hint">保留原设备的单独覆盖项</span>
+                  <div class="mc-dialog-footer-actions">
+                    <button type="button" class="mc-btn secondary" data-open-modal="modal-delete-profile">取消</button>
+                    <button type="button" class="mc-btn destructive" data-open-modal="modal-delete-profile">删除方案</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">带选项的危险操作升级为标准 Sheet（安全焦点默认停在「取消」，红色主按钮在右）；纯二选一 `NSAlert` 则统一主按钮顺序与 `hasDestructiveAction`。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CASE 6: ProjectionChooser Popover -->
+      <section class="case-section" data-category="popover">
+        <div class="case-head">
+          <div class="case-head-title">
+            <span class="mc-pill warning">Popover</span>
+            <h2>6. 投屏方案选择器（ProjectionChooser）</h2>
+            <span class="case-file mono">DeviceSettingsView.swift</span>
+          </div>
+          <button type="button" class="mc-btn primary compact" popovertarget="live-profile-popover">打开交互式 Popover ▾</button>
+        </div>
+
+        <div class="case-grid">
+          <div class="compare-col before">
+            <div class="col-meta">
+              <span class="mc-pill warning">现状 · Before</span>
+              <div class="issue-tags">
+                <span class="mc-pill danger">原生无修饰 TextField</span>
+                <span class="mc-pill warning">无 hover 态反馈</span>
+                <span class="mc-pill warning">缺少底部管理入口</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="before-popover">
+                <input class="native-input" type="text" placeholder="搜索名称、描述或参数" readonly aria-label="原生搜索框示例" />
+                <div style="font-size:12.5px;padding:4px 5px;display:flex;justify-content:space-between;">
+                  <span>跟随全局 · 日常高清</span>
+                  <span style="color:var(--accent);">✓</span>
+                </div>
+                <hr style="border:none;border-top:1px solid var(--native-divider);margin:2px 0;" />
+                <div style="padding:4px 5px;">
+                  <div style="font-size:12.5px;">高帧率游戏方案</div>
+                  <div style="font-size:11px;color:var(--text-secondary);">120 fps · 16 Mbps · H.265</div>
+                </div>
+                <div style="padding:4px 5px;">
+                  <div style="font-size:12.5px;">低延迟办公</div>
+                  <div style="font-size:11px;color:var(--text-secondary);">60 fps · 8 Mbps · 静音</div>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">与项目内已写好的 `KeyMapPickerPopoverView` 风格差了一代：没有搜索图标、没有选中底色和悬停反馈。</div>
+          </div>
+
+          <div class="compare-col after">
+            <div class="col-meta">
+              <span class="mc-pill success">建议统一 · After</span>
+              <div class="issue-tags">
+                <span class="mc-pill success">统一搜索框与分组</span>
+                <span class="mc-pill success">选中态 + Hover 态</span>
+                <span class="mc-pill success">底部快捷操作条</span>
+              </div>
+            </div>
+            <div class="stage">
+              <div class="mc-popover-card">
+                <div style="padding:10px 10px 8px;border-bottom:1px solid var(--border-subtle);">
+                  <div class="popover-search-wrap">
+                    <span style="color:var(--text-tertiary);font-size:12px;">⌕</span>
+                    <input type="text" placeholder="搜索方案名称或参数…" readonly aria-label="美化后搜索框示例" />
+                  </div>
+                </div>
+                <div style="padding:6px;display:flex;flex-direction:column;gap:3px;">
+                  <div style="font-size:10.5px;font-weight:600;color:var(--text-tertiary);padding:3px 8px;">继承规则</div>
+                  <button type="button" class="popover-item" aria-selected="true" popovertarget="live-profile-popover">
+                    <div>
+                      <div style="font-size:12px;font-weight:600;">跟随全局 · 日常高清</div>
+                      <div style="font-size:10.5px;color:var(--text-secondary);">60 fps · 10 Mbps · 自动编码</div>
+                    </div>
+                    <span style="color:var(--accent);font-weight:700;">✓</span>
+                  </button>
+                  <div style="font-size:10.5px;font-weight:600;color:var(--text-tertiary);padding:6px 8px 2px;">可用方案 (3)</div>
+                  <button type="button" class="popover-item" popovertarget="live-profile-popover">
+                    <div>
+                      <div style="font-size:12px;font-weight:600;">高帧率游戏方案</div>
+                      <div style="font-size:10.5px;color:var(--text-tertiary);">120 fps · 16 Mbps · H.265</div>
+                    </div>
+                    <span class="mc-pill neutral">自定义</span>
+                  </button>
+                  <button type="button" class="popover-item" popovertarget="live-profile-popover">
+                    <div>
+                      <div style="font-size:12px;font-weight:600;">低延迟办公</div>
+                      <div style="font-size:10.5px;color:var(--text-tertiary);">60 fps · 8 Mbps · 静音</div>
+                    </div>
+                    <span class="mc-pill neutral">内置</span>
+                  </button>
+                </div>
+                <div style="padding:8px 10px;background:var(--card-subtle);border-top:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:center;">
+                  <span style="font-size:11px;color:var(--text-tertiary);">点击即可切换并预览差异</span>
+                  <button type="button" class="mc-btn ghost compact" popovertarget="live-profile-popover">管理方案…</button>
+                </div>
+              </div>
+            </div>
+            <div class="annotation-strip">复刻 `KeyMapPickerPopoverView` 的高完成度样式，让设备设置里的方案选择与键位选择体验一致。</div>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <!-- Unified Design System Spec Summary -->
+    <section class="spec-section" aria-label="建议沉淀的统一弹窗规范">
+      <div class="case-head">
+        <div class="case-head-title">
+          <span class="mc-pill accent">Spec</span>
+          <h2>建议在 MetalCastTheme.swift 中沉淀的统一弹窗规范</h2>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>层级 / 元素</th>
+              <th>当前现状</th>
+              <th>建议统一标准</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>弹窗外框（DialogWindow / Sheet）</strong></td>
+              <td>无外框描边，深色模式易融入背景</td>
+              <td>统一 <span class="mono">MCRadius.dialog (14pt)</span> + <span class="mono">1px MCTheme.border</span> 描边 + 阴影</td>
+            </tr>
+            <tr>
+              <td><strong>Header（顶栏）</strong></td>
+              <td>15 / 16 / 17 / 18pt / `.headline` 混用，底色不统一</td>
+              <td>统一 <span class="mono">MCDialogHeader</span>：<span class="mono">cardSurface</span> 底色 + <span class="mono">1px border</span> + <span class="mono">15–16pt bold</span> + 右上角 <span class="mono">×</span>（绑 <span class="mono">.cancelAction</span>）</td>
+            </tr>
+            <tr>
+              <td><strong>Body（内容区）</strong></td>
+              <td>`windowBackground` / `cardSurface` / 系统灰混用</td>
+              <td>主体区统一 <span class="mono">MCTheme.windowBackground</span>，内容卡片用 <span class="mono">MCCard</span>（<span class="mono">cardSurface</span>），内边距 <span class="mono">18–20pt</span></td>
+            </tr>
+            <tr>
+              <td><strong>Footer（底栏）</strong></td>
+              <td>部分缺失底栏或混用系统按钮</td>
+              <td>统一 <span class="mono">MCDialogFooter</span>：<span class="mono">cardSubtle</span> 底色 + <span class="mono">1px border</span>；左放次要/说明，右放「取消 + 主操作」</td>
+            </tr>
+            <tr>
+              <td><strong>按钮语义与焦点</strong></td>
+              <td>半数 `NSAlert` 把「取消」放第一位成了蓝色默认键</td>
+              <td>常规操作主按钮在右且高亮；危险操作使用 <span class="mono">.destructive</span>（或 <span class="mono">hasDestructiveAction = true</span>）且初始焦点落在安全按钮「取消」</td>
+            </tr>
+            <tr>
+              <td><strong>NSAlert 使用边界</strong></td>
+              <td>详情、表单输入、下拉+勾选全部硬塞进 `NSAlert`</td>
+              <td>`NSAlert` 仅保留纯 2–3 按钮轻量确认；凡涉及输入框、选项配置、多行详情列表，一律使用统一 <span class="mono">MCSheetContainer</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===== LIVE INTERACTIVE MODALS (Native <dialog> + closedby="any") ===== -->
+
+  <!-- 1. Live Device Details Modal -->
+  <dialog id="modal-device-details" class="mc-modal compact-modal" closedby="any" aria-labelledby="live-dd-title">
+    <div class="mc-dialog-shell">
+      <div class="mc-dialog-header">
+        <span class="mc-brand-mark" aria-hidden="true"></span>
+        <h1 id="live-dd-title" class="mc-dialog-header-title">设备详情</h1>
+        <span class="mc-pill success"><span class="dot"></span>已连接</span>
+        <span class="mc-dialog-header-spacer"></span>
+        <button type="button" class="mc-btn ghost icon-only" data-close-modal aria-label="关闭">✕</button>
+      </div>
+      <div class="mc-dialog-body">
+        <div class="mc-card">
+          <div class="info-row"><span class="info-label">设备名称</span><span class="info-val">Pixel 8 Pro</span></div>
+          <div class="info-row"><span class="info-label">传输通道</span><span class="info-val mono">Wi-Fi · tid:14</span></div>
+          <div class="info-row"><span class="info-label">ADB 序列号</span><span class="info-val mono">192.168.1.31:41289</span></div>
+          <div class="info-row"><span class="info-label">双开引擎</span><span class="info-val">工作资料 · Helper 就绪</span></div>
+          <div class="info-row"><span class="info-label">文件服务</span><span class="info-val success">可用</span></div>
+        </div>
+      </div>
+      <form method="dialog" class="mc-dialog-footer">
+        <span class="field-hint">支持 Esc 或点击遮罩关闭</span>
+        <div class="mc-dialog-footer-actions">
+          <button type="submit" value="cancel" class="mc-btn secondary">关闭</button>
+          <button type="submit" value="open-mirror" class="mc-btn primary" autofocus>打开设备并投屏</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 2. Live Edit Name Modal -->
+  <dialog id="modal-edit-name" class="mc-modal compact-modal" closedby="any" aria-labelledby="live-en-title">
+    <div class="mc-dialog-shell">
+      <div class="mc-dialog-header">
+        <div>
+          <h1 id="live-en-title" class="mc-dialog-header-title">新建文件夹</h1>
+          <p class="mc-dialog-header-sub mono">位置：/sdcard/Download</p>
+        </div>
+        <span class="mc-dialog-header-spacer"></span>
+        <button type="button" class="mc-btn ghost icon-only" data-close-modal aria-label="关闭">✕</button>
+      </div>
+      <form id="form-edit-name" method="dialog">
+        <div class="mc-dialog-body">
+          <div class="field-group">
+            <label class="field-label" for="live-folder-name">文件夹名称</label>
+            <input id="live-folder-name" class="mc-input" type="text" value="会议截图_2026" autocomplete="off" autofocus />
+            <div id="live-folder-error" class="field-error" aria-live="polite"></div>
+          </div>
+        </div>
+        <div class="mc-dialog-footer">
+          <span class="field-hint">不可包含 / 字符</span>
+          <div class="mc-dialog-footer-actions">
+            <button type="button" class="mc-btn secondary" data-close-modal>取消</button>
+            <button id="live-folder-submit" type="submit" value="create" class="mc-btn primary">创建文件夹</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 3. Live Configuration Scope Modal -->
+  <dialog id="modal-scope" class="mc-modal" closedby="any" aria-labelledby="live-scope-title">
+    <div class="mc-dialog-shell">
+      <div class="mc-dialog-header">
+        <div>
+          <h1 id="live-scope-title" class="mc-dialog-header-title">设置生效范围</h1>
+          <p class="mc-dialog-header-sub">每项设置独立继承。单独调整的值优先，设备只读保护始终有效。</p>
+        </div>
+        <span class="mc-dialog-header-spacer"></span>
+        <button type="button" class="mc-btn ghost icon-only" data-close-modal aria-label="关闭">✕</button>
+      </div>
+      <div class="mc-dialog-body">
+        <div class="mc-card">
+          <div class="info-row">
+            <span class="mc-pill neutral" style="width:76px;justify-content:center;">本机偏好</span>
+            <span style="font-size:12px;color:var(--text-secondary);flex:1;">外观、菜单栏、静音偏好和截图目录由这台 Mac 上的所有设备共用。</span>
+          </div>
+          <div class="info-row">
+            <span class="mc-pill accent" style="width:76px;justify-content:center;">投屏方案</span>
+            <span style="font-size:12px;color:var(--text-secondary);flex:1;">可创建与管理多套投屏方案。设备可直接指定方案，也可跟随星标默认。</span>
+          </div>
+          <div class="info-row">
+            <span class="mc-pill warning" style="width:76px;justify-content:center;">设备设置</span>
+            <span style="font-size:12px;color:var(--text-secondary);flex:1;">画质、声音与电源在下次投屏时生效，输入与快捷键偏好保存后立即更新。</span>
+          </div>
+          <div class="info-row">
+            <span class="mc-pill success" style="width:76px;justify-content:center;">当前窗口</span>
+            <span style="font-size:12px;color:var(--text-secondary);flex:1;">工具栏中的音量、静音和置顶操作即时生效，窗口大小可按设备记忆。</span>
+          </div>
+        </div>
+      </div>
+      <form method="dialog" class="mc-dialog-footer">
+        <span class="field-hint">优先级：只读保护 &gt; 设备覆盖 &gt; 投屏方案</span>
+        <div class="mc-dialog-footer-actions">
+          <button type="submit" value="done" class="mc-btn primary" autofocus>完成</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 4. Live Diagnostics Modal -->
+  <dialog id="modal-diagnostics" class="mc-modal wide-modal" closedby="any" aria-labelledby="live-diag-title">
+    <div class="mc-dialog-shell">
+      <div class="mc-dialog-header">
+        <span class="mc-brand-mark" aria-hidden="true"></span>
+        <h1 id="live-diag-title" class="mc-dialog-header-title">单窗管线连接诊断</h1>
+        <span class="mc-pill neutral">仅作用于此窗口</span>
+        <span class="mc-dialog-header-spacer"></span>
+        <button type="button" class="mc-btn ghost icon-only" data-close-modal aria-label="关闭">✕</button>
+      </div>
+      <div class="mc-dialog-body">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+          <div>
+            <div style="font-size:14px;font-weight:700;">Pixel 8 Pro · 主屏</div>
+            <div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Pixel 8 Pro · 192.168.1.31:41289</div>
+          </div>
+          <span class="mc-pill success"><span class="dot"></span>投屏中</span>
+        </div>
+        <div class="mc-card">
+          <div class="stage-row"><span class="stage-dot ok"></span><strong>1. ADB 传输通道</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11.5px;">Wi-Fi · tid:14 · 峰值 18 ms</span></div>
+          <div class="stage-row"><span class="stage-dot ok"></span><strong>2. Android 用户空间</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11.5px;">当前用户 0</span></div>
+          <div class="stage-row"><span class="stage-dot muted"></span><strong>3. 目标显示屏幕</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--text-secondary);font-size:11.5px;">主屏幕 #0 · 60 fps / 10 Mbps</span></div>
+          <div class="stage-row"><span class="stage-dot ok"></span><strong>4. VideoToolbox 解码</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11.5px;">H.265 · 收包 刚刚 · 解码 刚刚</span></div>
+          <div class="stage-row"><span class="stage-dot ok"></span><strong>5. Metal 画面呈现</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11.5px;">最近呈现 刚刚</span></div>
+          <div class="stage-row"><span class="stage-dot ok"></span><strong>6. 控制通道状态</strong><span class="mc-dialog-header-spacer"></span><span class="mono" style="color:var(--success);font-size:11.5px;">已连接 · 剪贴板焦点</span></div>
+        </div>
+        <div class="notice-box subtle">视频实收 8.42 Mbps · 音频 Opus。近期已收到、解码并呈现视频帧，控制通道已就绪。</div>
+      </div>
+      <form method="dialog" class="mc-dialog-footer">
+        <button type="submit" value="focus" class="mc-btn ghost compact">显示窗口</button>
+        <div class="mc-dialog-footer-actions">
+          <button type="submit" value="cancel" class="mc-btn secondary">关闭</button>
+          <button type="submit" value="reconnect" class="mc-btn primary" autofocus>仅重连此窗口</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 5. Live Delete Profile Modal (Safe focus on Cancel!) -->
+  <dialog id="modal-delete-profile" class="mc-modal" closedby="any" aria-labelledby="live-del-title">
+    <div class="mc-dialog-shell">
+      <div class="mc-dialog-header">
+        <div>
+          <h1 id="live-del-title" class="mc-dialog-header-title">删除投屏方案</h1>
+          <p class="mc-dialog-header-sub">将删除「高帧率游戏方案」（3 台设备直接引用）</p>
+        </div>
+        <span class="mc-dialog-header-spacer"></span>
+        <button type="button" class="mc-btn ghost icon-only" data-close-modal aria-label="关闭">✕</button>
+      </div>
+      <form method="dialog">
+        <div class="mc-dialog-body">
+          <div class="field-group">
+            <label class="field-label" for="live-replacement-select">新默认方案及替代方案</label>
+            <select id="live-replacement-select" class="mc-select">
+              <option value="日常高清 60fps">日常高清 60fps（推荐）</option>
+              <option value="低延迟办公">低延迟办公</option>
+              <option value="MuMu 流畅模式">MuMu 流畅模式</option>
+            </select>
+          </div>
+          <label class="mc-check-row">
+            <input id="live-freeze-check" type="checkbox" />
+            <span>将直接引用者的全部最终值固定在本地，不再随替代方案变更</span>
+          </label>
+          <div class="notice-box danger">此操作无法撤销。破坏性弹窗默认聚焦「取消」，避免误按回车导致数据丢失。</div>
+        </div>
+        <div class="mc-dialog-footer">
+          <span class="field-hint">间接跟随关系保持不变</span>
+          <div class="mc-dialog-footer-actions">
+            <button type="submit" value="cancel" class="mc-btn secondary" autofocus>取消</button>
+            <button type="submit" value="delete" class="mc-btn destructive">删除方案</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- 6. Live ProjectionChooser Popover (Native Popover API) -->
+  <div id="live-profile-popover" class="live-popover" popover>
+    <div class="mc-popover-card" style="width:360px;">
+      <div style="padding:10px 10px 8px;border-bottom:1px solid var(--border-subtle);">
+        <div class="popover-search-wrap">
+          <span style="color:var(--text-tertiary);font-size:12px;">⌕</span>
+          <input id="live-popover-search" type="search" placeholder="搜索方案名称或参数…" autocomplete="off" aria-label="搜索投屏方案" />
+        </div>
+      </div>
+      <div id="live-popover-list" style="padding:6px;max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;"></div>
+      <div style="padding:8px 10px;background:var(--card-subtle);border-top:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:center;">
+        <span style="font-size:11px;color:var(--text-tertiary);">点击外部或按 Esc 收起</span>
+        <button type="button" id="live-popover-manage" class="mc-btn ghost compact">管理方案…</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Non-blocking Feedback Toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <span class="toast-dot" aria-hidden="true"></span>
+    <span id="toast-text"></span>
+  </div>
+
+  <script>
+    (() => {
+      // ===== Toast helper (no native alert/confirm) =====
+      const toastEl = document.getElementById('toast');
+      const toastText = document.getElementById('toast-text');
+      let toastTimer = null;
+
+      function showToast(message) {
+        toastText.textContent = message;
+        toastEl.classList.add('visible');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('visible'), 2600);
+      }
+
+      // ===== Theme switcher synced with <meta name="color-scheme"> =====
+      const metaScheme = document.querySelector('meta[name="color-scheme"]');
+      const schemeButtons = document.querySelectorAll('[data-scheme]');
+
+      function currentSchemeSetting() {
+        const content = metaScheme.content;
+        if (content === 'light' || content === 'dark') return content;
+        return 'system';
+      }
+
+      function syncSchemeUI() {
+        const current = currentSchemeSetting();
+        schemeButtons.forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.scheme === current));
+        });
+      }
+
+      schemeButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = btn.dataset.scheme;
+          metaScheme.content = next === 'system' ? 'light dark' : next;
+          try {
+            if (next === 'system') localStorage.removeItem('mc-dialog-demo-scheme');
+            else localStorage.setItem('mc-dialog-demo-scheme', next);
+          } catch (_) {}
+          syncSchemeUI();
+          showToast(next === 'dark' ? '已切换至深色外观' : next === 'light' ? '已切换至浅色外观' : '已切换为跟随系统外观');
+        });
+      });
+      syncSchemeUI();
+
+      // ===== Category Filter =====
+      const filterButtons = document.querySelectorAll('[data-filter]');
+      const sections = document.querySelectorAll('.case-section');
+
+      filterButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.filter;
+          filterButtons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+          sections.forEach((sec) => {
+            sec.hidden = target !== 'all' && sec.dataset.category !== target;
+          });
+        });
+      });
+
+      // ===== Modern Top-Layer Exit Animation Fallback =====
+      let supportsDisplayTransition;
+      function canTransitionDisplay() {
+        if (supportsDisplayTransition !== undefined) return supportsDisplayTransition;
+        if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) {
+          return false;
+        }
+        const probe = document.createElement('div');
+        probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+        document.body.appendChild(probe);
+        getComputedStyle(probe).display;
+        probe.style.display = 'none';
+        supportsDisplayTransition = getComputedStyle(probe).display === 'block';
+        probe.remove();
+        return supportsDisplayTransition;
+      }
+
+      function supportsTopLayerExit() {
+        return Boolean(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay());
+      }
+
+      async function closeTopLayer(dialog, returnValue) {
+        if (!dialog.open) return;
+        if (!supportsTopLayerExit()) {
+          dialog.setAttribute('data-closing', '');
+          const animations = dialog.getAnimations({ subtree: true });
+          if (animations.length > 0) {
+            await Promise.race([
+              Promise.allSettled(animations.map((a) => a.finished)),
+              new Promise((r) => setTimeout(r, 400)),
+            ]);
+          }
+          if (!dialog.hasAttribute('data-closing')) return;
+          dialog.removeAttribute('data-closing');
+        }
+        dialog.close(returnValue);
+      }
+
+      // ===== Open / Close wiring + closedby="any" fallback =====
+      const allDialogs = document.querySelectorAll('dialog.mc-modal');
+
+      document.querySelectorAll('[data-open-modal]').forEach((trigger) => {
+        trigger.addEventListener('click', () => {
+          const dialog = document.getElementById(trigger.dataset.openModal);
+          if (dialog && !dialog.open) {
+            dialog.returnValue = '';
+            dialog.showModal();
+          }
+        });
+      });
+
+      const supportsClosedBy = 'closedBy' in HTMLDialogElement.prototype;
+
+      allDialogs.forEach((dialog) => {
+        dialog.querySelectorAll('[data-close-modal]').forEach((closeBtn) => {
+          closeBtn.addEventListener('click', () => closeTopLayer(dialog, 'cancel'));
+        });
+
+        dialog.addEventListener('cancel', (event) => {
+          if (!supportsTopLayerExit()) {
+            event.preventDefault();
+            closeTopLayer(dialog, '');
+          }
+        });
+
+        if (!supportsClosedBy) {
+          let pressedOutside = false;
+          const isOutside = (e) => {
+            const r = dialog.getBoundingClientRect();
+            return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          };
+          dialog.addEventListener('pointerdown', (e) => { pressedOutside = isOutside(e); });
+          dialog.addEventListener('pointerup', (e) => {
+            if (pressedOutside && isOutside(e)) closeTopLayer(dialog, '');
+          });
+        }
+
+        dialog.addEventListener('close', () => {
+          const val = dialog.returnValue;
+          dialog.returnValue = '';
+          if (val === 'open-mirror') showToast('已打开 Pixel 8 Pro 并开始投屏');
+          else if (val === 'create') {
+            const folderName = document.getElementById('live-folder-name').value.trim();
+            showToast('已在 /sdcard/Download 创建文件夹「' + folderName + '」');
+          } else if (val === 'reconnect') showToast('正在仅重连 Pixel 8 Pro 主屏会话…');
+          else if (val === 'focus') showToast('已聚焦 Pixel 8 Pro 投屏窗口');
+          else if (val === 'delete') {
+            const replacement = document.getElementById('live-replacement-select').value;
+            const frozen = document.getElementById('live-freeze-check').checked;
+            showToast(frozen ? '已删除方案并固定直接引用者的本地配置' : '已删除方案，引用已切换至「' + replacement + '」');
+          }
+        });
+      });
+
+      // ===== Live Edit Name validation =====
+      const folderInput = document.getElementById('live-folder-name');
+      const folderError = document.getElementById('live-folder-error');
+      const folderSubmit = document.getElementById('live-folder-submit');
+
+      function validateFolderName() {
+        const val = folderInput.value.trim();
+        if (!val) {
+          folderError.textContent = '文件夹名称不能为空';
+          folderSubmit.disabled = true;
+          return false;
+        }
+        if (val.includes('/')) {
+          folderError.textContent = '名称不能包含路径分隔符 /';
+          folderSubmit.disabled = true;
+          return false;
+        }
+        folderError.textContent = '';
+        folderSubmit.disabled = false;
+        return true;
+      }
+
+      folderInput.addEventListener('input', validateFolderName);
+      document.getElementById('form-edit-name').addEventListener('submit', (e) => {
+        if (!validateFolderName()) e.preventDefault();
+      });
+
+      // ===== Live ProjectionChooser Popover =====
+      const profiles = [
+        { id: 'global', group: '继承规则', name: '跟随全局 · 日常高清', summary: '60 fps · 10 Mbps · 自动编码', badge: '默认' },
+        { id: 'game', group: '可用方案', name: '高帧率游戏方案', summary: '120 fps · 16 Mbps · H.265', badge: '自定义' },
+        { id: 'office', group: '可用方案', name: '低延迟办公', summary: '60 fps · 8 Mbps · 静音', badge: '内置' },
+        { id: 'mumu', group: '可用方案', name: 'MuMu 流畅模式', summary: '60 fps · 12 Mbps · 应用屏跟随', badge: '内置' },
+      ];
+      let selectedProfileId = 'global';
+      const popEl = document.getElementById('live-profile-popover');
+      const popSearch = document.getElementById('live-popover-search');
+      const popList = document.getElementById('live-popover-list');
+
+      function renderPopoverList() {
+        const q = popSearch.value.trim().toLowerCase();
+        const filtered = profiles.filter((p) =>
+          !q || p.name.toLowerCase().includes(q) || p.summary.toLowerCase().includes(q)
+        );
+        popList.replaceChildren();
+
+        if (filtered.length === 0) {
+          const empty = document.createElement('div');
+          empty.style.padding = '22px 12px';
+          empty.style.textAlign = 'center';
+          empty.style.color = 'var(--text-tertiary)';
+          empty.style.fontSize = '12px';
+          empty.textContent = '未找到匹配的投屏方案';
+          popList.appendChild(empty);
+          return;
+        }
+
+        let lastGroup = '';
+        filtered.forEach((item) => {
+          if (!q && item.group !== lastGroup) {
+            lastGroup = item.group;
+            const header = document.createElement('div');
+            header.style.fontSize = '10.5px';
+            header.style.fontWeight = '600';
+            header.style.color = 'var(--text-tertiary)';
+            header.style.padding = '5px 8px 2px';
+            header.textContent = item.group;
+            popList.appendChild(header);
+          }
+
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'popover-item';
+          btn.setAttribute('aria-selected', String(item.id === selectedProfileId));
+
+          const left = document.createElement('div');
+          const title = document.createElement('div');
+          title.style.fontSize = '12px';
+          title.style.fontWeight = '600';
+          title.textContent = item.name;
+          const desc = document.createElement('div');
+          desc.style.fontSize = '10.5px';
+          desc.style.color = 'var(--text-secondary)';
+          desc.textContent = item.summary;
+          left.append(title, desc);
+
+          const right = document.createElement('div');
+          right.style.display = 'flex';
+          right.style.alignItems = 'center';
+          right.style.gap = '6px';
+
+          const badge = document.createElement('span');
+          badge.className = 'mc-pill neutral';
+          badge.textContent = item.badge;
+          right.appendChild(badge);
+
+          if (item.id === selectedProfileId) {
+            const check = document.createElement('span');
+            check.style.color = 'var(--accent)';
+            check.style.fontWeight = '700';
+            check.textContent = '✓';
+            right.appendChild(check);
+          }
+
+          btn.append(left, right);
+          btn.addEventListener('click', () => {
+            selectedProfileId = item.id;
+            renderPopoverList();
+            if (typeof popEl.hidePopover === 'function') popEl.hidePopover();
+            showToast('已切换投屏方案为「' + item.name + '」');
+          });
+          popList.appendChild(btn);
+        });
+      }
+
+      popSearch.addEventListener('input', renderPopoverList);
+      popEl.addEventListener('toggle', (e) => {
+        if (e.newState === 'open') {
+          popSearch.value = '';
+          renderPopoverList();
+          popSearch.focus();
+        }
+      });
+      document.getElementById('live-popover-manage').addEventListener('click', () => {
+        if (typeof popEl.hidePopover === 'function') popEl.hidePopover();
+        showToast('跳转至「偏好设置 → 投屏方案」');
+      });
+      renderPopoverList();
+    })();
+  </script>
+</body>
+</html>

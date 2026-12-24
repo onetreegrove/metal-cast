@@ -67,10 +67,6 @@ public enum MCTheme {
     public static let accentHover = color(light: rgba(0, 83, 179), dark: rgba(26, 134, 245))
     public static let accentSoft = color(light: rgba(232, 242, 255), dark: rgba(25, 48, 80))
     public static let accentButton = color(light: rgba(0, 104, 214), dark: rgba(11, 116, 229))
-    public static let modalScrim = color(
-        light: NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.24),
-        dark: NSColor(white: 0.0, alpha: 0.50)
-    )
 
     public static let success = color(light: rgba(22, 121, 64), dark: rgba(74, 222, 128))
     public static let successSoft = color(light: rgba(230, 245, 236), dark: rgba(20, 48, 32))
@@ -81,40 +77,12 @@ public enum MCTheme {
     public static let danger = color(light: rgba(196, 30, 42), dark: rgba(255, 107, 99))
     public static let dangerSoft = color(light: rgba(253, 236, 238), dark: rgba(58, 25, 30))
 
-    // MARK: - AppKit Dock Toolbar Tokens
+    // MARK: - AppKit Border Token
 
     public static let nsDockBorder = adaptive(
         light: NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.12),
         dark: NSColor(white: 1.0, alpha: 0.12)
     )
-    public static let nsDockSeparator = adaptive(
-        light: NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.11),
-        dark: NSColor(white: 1.0, alpha: 0.14)
-    )
-    public static let nsDockHover = adaptive(
-        light: NSColor(srgbRed: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.08),
-        dark: NSColor(white: 1.0, alpha: 0.11)
-    )
-    public static let nsDockIcon = adaptive(
-        light: rgba(20, 23, 31, 0.78),
-        dark: rgba(243, 245, 249, 0.80)
-    )
-
-    public static let nsDockActiveGreenBg = adaptive(light: rgba(31, 139, 77, 0.14), dark: rgba(48, 209, 88, 0.17))
-    public static let nsDockActiveGreenBorder = adaptive(light: rgba(31, 139, 77, 0.35), dark: rgba(48, 209, 88, 0.38))
-    public static let nsDockActiveGreenTint = adaptive(light: rgba(31, 139, 77), dark: rgba(48, 209, 88))
-
-    public static let nsDockActiveAmberBg = adaptive(light: rgba(217, 119, 6, 0.14), dark: rgba(255, 159, 10, 0.18))
-    public static let nsDockActiveAmberBorder = adaptive(light: rgba(217, 119, 6, 0.38), dark: rgba(255, 159, 10, 0.40))
-    public static let nsDockActiveAmberTint = adaptive(light: rgba(179, 89, 0), dark: rgba(255, 159, 10))
-
-    public static let nsDockActiveDangerBg = adaptive(light: rgba(207, 34, 46, 0.13), dark: rgba(255, 69, 58, 0.18))
-    public static let nsDockActiveDangerBorder = adaptive(light: rgba(207, 34, 46, 0.35), dark: rgba(255, 69, 58, 0.40))
-    public static let nsDockActiveDangerTint = adaptive(light: rgba(207, 34, 46), dark: rgba(255, 69, 58))
-
-    public static let nsDockActiveAccentBg = adaptive(light: rgba(0, 113, 227, 0.14), dark: rgba(10, 132, 255, 0.22))
-    public static let nsDockActiveAccentBorder = adaptive(light: rgba(0, 113, 227, 0.36), dark: rgba(10, 132, 255, 0.48))
-    public static let nsDockActiveAccentTint = adaptive(light: rgba(0, 104, 214), dark: rgba(107, 180, 255))
 }
 
 @MainActor
@@ -183,20 +151,58 @@ public struct MCBrandMark: View {
 
 // MARK: - Shared SwiftUI Primitives
 
-struct MCDialogHeader<Actions: View>: View {
+struct MCDialogHeader<Badge: View, Actions: View>: View {
     let title: String
+    let subtitle: String?
+    let showBrandMark: Bool
     let close: () -> Void
     let closeShortcut: KeyboardShortcut?
+    let closeDisabled: Bool
+    @ViewBuilder let badge: () -> Badge
     @ViewBuilder let actions: () -> Actions
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showBrandMark: Bool = true,
+        close: @escaping () -> Void,
+        closeShortcut: KeyboardShortcut? = .cancelAction,
+        closeDisabled: Bool = false,
+        @ViewBuilder badge: @escaping () -> Badge,
+        @ViewBuilder actions: @escaping () -> Actions
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.showBrandMark = showBrandMark
+        self.close = close
+        self.closeShortcut = closeShortcut
+        self.closeDisabled = closeDisabled
+        self.badge = badge
+        self.actions = actions
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                MCBrandMark(size: 24)
-                Text(title)
-                    .font(.system(size: 16, weight: .bold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
+                if showBrandMark {
+                    MCBrandMark(size: 24)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(title)
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundStyle(MCTheme.textPrimary)
+                            .accessibilityAddTraits(.isHeader)
+                        badge()
+                    }
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MCTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 8)
                 actions()
                 Button(action: close) {
                     Image(systemName: "xmark")
@@ -204,13 +210,310 @@ struct MCDialogHeader<Actions: View>: View {
                 }
                 .buttonStyle(MCButtonStyle(.ghost, iconOnly: true))
                 .accessibilityLabel("关闭")
-                .keyboardShortcut(closeShortcut)
+                .disabled(closeDisabled)
+                .keyboardShortcut(closeDisabled ? nil : closeShortcut)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
             .background(MCTheme.cardSurface)
             Rectangle().fill(MCTheme.border).frame(height: 1)
         }
+    }
+}
+
+extension MCDialogHeader where Badge == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showBrandMark: Bool = true,
+        close: @escaping () -> Void,
+        closeShortcut: KeyboardShortcut? = .cancelAction,
+        closeDisabled: Bool = false,
+        @ViewBuilder actions: @escaping () -> Actions
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            showBrandMark: showBrandMark,
+            close: close,
+            closeShortcut: closeShortcut,
+            closeDisabled: closeDisabled,
+            badge: { EmptyView() },
+            actions: actions
+        )
+    }
+}
+
+extension MCDialogHeader where Badge == EmptyView, Actions == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showBrandMark: Bool = true,
+        close: @escaping () -> Void,
+        closeShortcut: KeyboardShortcut? = .cancelAction,
+        closeDisabled: Bool = false
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            showBrandMark: showBrandMark,
+            close: close,
+            closeShortcut: closeShortcut,
+            closeDisabled: closeDisabled,
+            badge: { EmptyView() },
+            actions: { EmptyView() }
+        )
+    }
+}
+
+struct MCDialogFooter<Leading: View, Trailing: View>: View {
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let trailing: () -> Trailing
+
+    init(
+        @ViewBuilder leading: @escaping () -> Leading,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
+        self.leading = leading
+        self.trailing = trailing
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(MCTheme.border).frame(height: 1)
+            HStack(spacing: 10) {
+                leading()
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    trailing()
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(MCTheme.cardSubtle)
+        }
+    }
+}
+
+extension MCDialogFooter where Leading == EmptyView {
+    init(@ViewBuilder trailing: @escaping () -> Trailing) {
+        self.init(leading: { EmptyView() }, trailing: trailing)
+    }
+}
+
+struct MCSheetContainer<Badge: View, HeaderActions: View, BodyContent: View, FooterLeading: View, FooterTrailing: View>: View {
+    let title: String
+    let subtitle: String?
+    let showBrandMark: Bool
+    let width: CGFloat
+    let height: CGFloat?
+    let bodyPadding: CGFloat
+    let close: () -> Void
+    let closeShortcut: KeyboardShortcut?
+    let closeDisabled: Bool
+    @ViewBuilder let badge: () -> Badge
+    @ViewBuilder let headerActions: () -> HeaderActions
+    @ViewBuilder let bodyContent: () -> BodyContent
+    @ViewBuilder let footerLeading: () -> FooterLeading
+    @ViewBuilder let footerTrailing: () -> FooterTrailing
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showBrandMark: Bool = false,
+        width: CGFloat,
+        height: CGFloat? = nil,
+        bodyPadding: CGFloat = 18,
+        close: @escaping () -> Void,
+        closeShortcut: KeyboardShortcut? = .cancelAction,
+        closeDisabled: Bool = false,
+        @ViewBuilder badge: @escaping () -> Badge,
+        @ViewBuilder headerActions: @escaping () -> HeaderActions,
+        @ViewBuilder content: @escaping () -> BodyContent,
+        @ViewBuilder footerLeading: @escaping () -> FooterLeading,
+        @ViewBuilder footerTrailing: @escaping () -> FooterTrailing
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.showBrandMark = showBrandMark
+        self.width = width
+        self.height = height
+        self.bodyPadding = bodyPadding
+        self.close = close
+        self.closeShortcut = closeShortcut
+        self.closeDisabled = closeDisabled
+        self.badge = badge
+        self.headerActions = headerActions
+        self.bodyContent = content
+        self.footerLeading = footerLeading
+        self.footerTrailing = footerTrailing
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MCDialogHeader(
+                title: title,
+                subtitle: subtitle,
+                showBrandMark: showBrandMark,
+                close: close,
+                closeShortcut: closeShortcut,
+                closeDisabled: closeDisabled,
+                badge: badge,
+                actions: headerActions
+            )
+            bodyContent()
+                .padding(bodyPadding)
+                .frame(maxWidth: .infinity, maxHeight: height == nil ? nil : .infinity, alignment: .topLeading)
+            MCDialogFooter(leading: footerLeading, trailing: footerTrailing)
+        }
+        .frame(width: width, height: height)
+        .foregroundStyle(MCTheme.textPrimary)
+        .background(MCTheme.windowBackground)
+    }
+}
+
+extension MCSheetContainer where Badge == EmptyView, HeaderActions == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showBrandMark: Bool = false,
+        width: CGFloat,
+        height: CGFloat? = nil,
+        bodyPadding: CGFloat = 18,
+        close: @escaping () -> Void,
+        closeShortcut: KeyboardShortcut? = .cancelAction,
+        closeDisabled: Bool = false,
+        @ViewBuilder content: @escaping () -> BodyContent,
+        @ViewBuilder footerLeading: @escaping () -> FooterLeading,
+        @ViewBuilder footerTrailing: @escaping () -> FooterTrailing
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            showBrandMark: showBrandMark,
+            width: width,
+            height: height,
+            bodyPadding: bodyPadding,
+            close: close,
+            closeShortcut: closeShortcut,
+            closeDisabled: closeDisabled,
+            badge: { EmptyView() },
+            headerActions: { EmptyView() },
+            content: content,
+            footerLeading: footerLeading,
+            footerTrailing: footerTrailing
+        )
+    }
+}
+
+extension MCSheetContainer where Badge == EmptyView, HeaderActions == EmptyView, FooterLeading == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        showBrandMark: Bool = false,
+        width: CGFloat,
+        height: CGFloat? = nil,
+        bodyPadding: CGFloat = 18,
+        close: @escaping () -> Void,
+        closeShortcut: KeyboardShortcut? = .cancelAction,
+        closeDisabled: Bool = false,
+        @ViewBuilder content: @escaping () -> BodyContent,
+        @ViewBuilder footerTrailing: @escaping () -> FooterTrailing
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            showBrandMark: showBrandMark,
+            width: width,
+            height: height,
+            bodyPadding: bodyPadding,
+            close: close,
+            closeShortcut: closeShortcut,
+            closeDisabled: closeDisabled,
+            badge: { EmptyView() },
+            headerActions: { EmptyView() },
+            content: content,
+            footerLeading: { EmptyView() },
+            footerTrailing: footerTrailing
+        )
+    }
+}
+
+/// Standardized `NSAlert` builders that enforce consistent macOS button ordering,
+/// Escape cancellation, and destructive action styling.
+@MainActor
+enum MCAlert {
+    static func makeInfoAlert(
+        title: String,
+        message: String,
+        buttonTitle: String = "好",
+        accessoryView: NSView? = nil
+    ) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.accessoryView = accessoryView
+        alert.addButton(withTitle: buttonTitle)
+        return alert
+    }
+
+    static func info(
+        title: String,
+        message: String,
+        buttonTitle: String = "好",
+        accessoryView: NSView? = nil
+    ) {
+        makeInfoAlert(
+            title: title,
+            message: message,
+            buttonTitle: buttonTitle,
+            accessoryView: accessoryView
+        ).runModal()
+    }
+
+    static func makeConfirmAlert(
+        title: String,
+        message: String,
+        confirmTitle: String,
+        cancelTitle: String = "取消",
+        destructive: Bool = false,
+        style: NSAlert.Style? = nil,
+        accessoryView: NSView? = nil
+    ) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = style ?? (destructive ? .warning : .informational)
+        alert.messageText = title
+        alert.informativeText = message
+        alert.accessoryView = accessoryView
+
+        let primary = alert.addButton(withTitle: confirmTitle)
+        let cancel = alert.addButton(withTitle: cancelTitle)
+        cancel.keyEquivalent = "\u{1b}"
+        if destructive {
+            primary.hasDestructiveAction = true
+            primary.keyEquivalent = ""
+        }
+        return alert
+    }
+
+    static func confirm(
+        title: String,
+        message: String,
+        confirmTitle: String,
+        cancelTitle: String = "取消",
+        destructive: Bool = false,
+        style: NSAlert.Style? = nil,
+        accessoryView: NSView? = nil
+    ) -> Bool {
+        makeConfirmAlert(
+            title: title,
+            message: message,
+            confirmTitle: confirmTitle,
+            cancelTitle: cancelTitle,
+            destructive: destructive,
+            style: style,
+            accessoryView: accessoryView
+        ).runModal() == .alertFirstButtonReturn
     }
 }
 
@@ -614,26 +917,4 @@ public extension View {
     func mcInputField(height: CGFloat = 32) -> some View {
         modifier(MCInputFieldModifier(height: height))
     }
-}
-
-
-extension View {
-    func flatInsetGroup<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 0) {
-            content()
-        }
-        .background(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .fill(MCTheme.cardSubtle)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MCRadius.control, style: .continuous)
-                .strokeBorder(MCTheme.borderSubtle, lineWidth: 1)
-        )
-    }
-
-    var flatDivider: some View {
-        Rectangle().fill(MCTheme.borderSubtle).frame(height: 1)
-    }
-
 }

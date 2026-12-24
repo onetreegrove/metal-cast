@@ -1000,12 +1000,12 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         var opts = sessionManager.preferences.load(for: state.device)
         opts.readOnlyMode.toggle()
         _ = sessionManager.updateFullOptions(opts, for: state.device) { affected in
-            let alert = NSAlert()
-            alert.messageText = "切换只读模式？"
-            alert.informativeText = "将停止当前 \(affected.count) 个投屏会话，重新启动投屏后生效。"
-            alert.addButton(withTitle: "取消")
-            alert.addButton(withTitle: "确认切换")
-            return alert.runModal() == .alertSecondButtonReturn
+            MCAlert.confirm(
+                title: "切换只读模式？",
+                message: "将停止当前 \(affected.count) 个投屏会话，重新启动投屏后生效。",
+                confirmTitle: "确认切换",
+                destructive: true
+            )
         }
     }
 
@@ -1151,23 +1151,22 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
         if isForceClosing { return true }
         if sessionManager.packageOperations.contains(state.device.id) {
-            let alert = NSAlert()
-            alert.messageText = "正在安装或卸载应用"
-            alert.informativeText = "请等待手机返回结果后再关闭此设备窗口。"
-            alert.runModal()
+            MCAlert.info(
+                title: "正在安装或卸载应用",
+                message: "请等待手机返回结果后再关闭此设备窗口。"
+            )
             return false
         }
         if !state.projectionGuard.leave() {
             return false
         }
         if sessionManager.filePanels.existingModel(for: state.device)?.hasActiveOrCommittingWork == true {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "存在进行中的文件传输"
-            alert.informativeText = "关闭窗口会停止投屏，但已入队的文件传输会在后台继续执行。"
-            alert.addButton(withTitle: "取消")
-            alert.addButton(withTitle: "关闭窗口")
-            if alert.runModal() != .alertSecondButtonReturn { return false }
+            if !MCAlert.confirm(
+                title: "存在进行中的文件传输",
+                message: "关闭窗口会停止投屏，但已入队的文件传输会在后台继续执行。",
+                confirmTitle: "关闭窗口",
+                destructive: true
+            ) { return false }
         }
         return true
     }
