@@ -36,10 +36,11 @@ public final class ClipboardManager {
         timer?.invalidate()
         timer = nil
         sendText = send
-        lastChangeCount = pasteboard.changeCount
         lastSentText = nil
         guard id != nil, send != nil else { return }
 
+        // Start at the current contents, including when the same window regains focus.
+        lastChangeCount = pasteboard.changeCount
         let scheduled = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.checkMacClipboard()
@@ -50,7 +51,7 @@ public final class ClipboardManager {
     }
 
     func checkMacClipboard() {
-        guard !isUpdatingFromDevice else { return }
+        guard ownerID != nil, !isUpdatingFromDevice else { return }
         let pboard = pasteboard
         let currentCount = pboard.changeCount
         guard currentCount != lastChangeCount else { return }

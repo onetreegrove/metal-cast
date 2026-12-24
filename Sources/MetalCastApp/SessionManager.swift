@@ -634,9 +634,9 @@ public final class SessionManager: ObservableObject {
     }
 
     private func updateClipboardOwner() {
-        let active = sessions.values.filter { $0.phase != .stopping }
-        let candidate = active.count == 1 ? active.first : active.first { $0.id == focusedID }
-        guard !terminating, let mirror = candidate, mirror.isStreaming, mirror.options.clipboardAllowed,
+        // A single remaining window can still be in the background.
+        guard !terminating, let focusedID, let mirror = sessions.values.first(where: { $0.id == focusedID }),
+              mirror.isStreaming, mirror.options.clipboardAllowed,
               isBound(mirror), let connection = mirror.connection else {
             clipboardOwnerID = nil
             clipboard.setOwner(nil)

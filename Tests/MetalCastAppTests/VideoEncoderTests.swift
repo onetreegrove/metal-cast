@@ -41,6 +41,7 @@ struct VideoEncoderTests {
 
     private func withManager(
         render: Bool = false,
+        clipboard: ClipboardManager? = nil,
         _ test: (SessionManager, URL) async throws -> Void
     ) async throws {
         let suite = "MetalCast.EncoderTests.\(UUID())"
@@ -78,7 +79,7 @@ struct VideoEncoderTests {
         try script.write(to: adb, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: adb.path)
         let service = ADBManager(runner: ADBProcessRunner(customAdbPath: adb.path, environmentProvider: { [:] }))
-        let manager = SessionManager(defaults: defaults, appService: service) { mirror in
+        let manager = SessionManager(defaults: defaults, clipboard: clipboard, appService: service) { mirror in
             if render { await mirror.launch(presentWindow: false, powerOn: false) }
         }
         manager.applyDeviceList([phone, peer], generation: 1)
@@ -329,6 +330,119 @@ struct VideoEncoderTests {
             try await video.writeAll(packet + frame)
             try await wait { mirror.isStreaming && (mirror.options.readOnlyMode || mirror.canControl) }
             return mirror
+        }
+    }
+
+    @Test("Clipboard traffic follows the key window, including when only one stream remains",
+          .enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func clipboardWindowFocus() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = ClipboardManager(pasteboard: board)
+        try await withManager(render: true, clipboard: clipboard) { manager, dir in
+            try Data().write(to: dir.appendingPathComponent("stream"))
+            let streams = MockStreams(manager, dir)
+            defer { streams.close() }
+            let profile = MirrorLaunchOptions(isAudioEnabled: false, stayAwake: false,
+                                              clipboardSyncEnabled: true, keyMapEnabled: false)
+            for device in [phone, peer] { manager.preferences.save(profile, for: device) }
+            func copy(_ text: String) {
+                board.clearContents()
+                board.setString(text, forType: .string)
+            }
+            func expectNext(_ message: ControlMessage, on socket: ADBSocketConnection) async throws {
+                let bytes = message.serialize()
+                let received = try await socket.readExact(bytes.count, timeout: 2)
+                #expect(received == bytes)
+            }
+            let gained = Notification(name: NSWindow.didBecomeKeyNotification)
+            let lost = Notification(name: NSWindow.didResignKeyNotification)
+            manager.startOrFocus(device: phone)
+            let a = try await streams.attach(phone, at: 0)
+            let first = try #require(a.workspace)
+            let connection = try #require(a.connection)
+            let control = streams.sockets[1]
+            #expect(manager.clipboardOwnerID == nil && clipboard.ownerID == nil)
+            copy("before focus")
+            first.windowDidBecomeKey(gained)
+            try #require(a.ownsClipboard && clipboard.ownerID == a.id)
+            clipboard.checkMacClipboard()
+            copy("focused")
+            clipboard.checkMacClipboard()
+            try await expectNext(.setClipboard(text: "focused", paste: false), on: control)
+
+            let oldVersion = clipboard.lease.current
+            first.windowDidResignKey(lost)
+            #expect(manager.clipboardOwnerID == nil && clipboard.ownerID == nil)
+            copy("while inactive")
+            clipboard.checkMacClipboard()
+            clipboard.handleDeviceClipboard("background", from: a.id, version: clipboard.lease.current)
+            #expect(board.string(forType: .string) == "while inactive")
+            copy("just before refocus")
+            first.windowDidBecomeKey(gained)
+            clipboard.handleDeviceClipboard("delayed", from: a.id, version: oldVersion)
+            #expect(board.string(forType: .string) == "just before refocus")
+            clipboard.checkMacClipboard()
+            // Only the explicit paste should reach the socket, with no queued auto-sync.
+            first.mtkView.pasteText("manual")
+            try await expectNext(.setClipboard(text: "manual", paste: true), on: control)
+            copy("after refocus")
+            clipboard.checkMacClipboard()
+            try await expectNext(.setClipboard(text: "after refocus", paste: false), on: control)
+
+            first.windowWillMiniaturize(Notification(name: NSWindow.willMiniaturizeNotification))
+            #expect(!a.ownsClipboard && clipboard.ownerID == nil)
+            first.windowDidBecomeKey(gained)
+            #expect(a.ownsClipboard)
+            first.applicationActivityChanged(isActive: false)
+            #expect(!a.ownsClipboard && clipboard.ownerID == nil)
+            copy("while another app was active")
+            first.applicationActivityChanged(isActive: true)
+            #expect(!a.ownsClipboard) // The offscreen window has not become key.
+            first.windowDidBecomeKey(gained)
+            clipboard.checkMacClipboard()
+
+            manager.startOrFocus(device: peer)
+            let b = try await streams.attach(peer, at: 1)
+            let second = try #require(b.workspace)
+            #expect(a.ownsClipboard && !b.ownsClipboard)
+            second.windowDidBecomeKey(gained)
+            first.windowDidResignKey(lost)
+            #expect(b.ownsClipboard && clipboard.ownerID == b.id)
+            copy("second only")
+            clipboard.checkMacClipboard()
+            try await expectNext(.setClipboard(text: "second only", paste: false), on: streams.sockets[3])
+            second.windowDidResignKey(lost)
+            b.stop()
+            await b.cleanupTask?.value
+            #expect(a.isStreaming && manager.clipboardOwnerID == nil && clipboard.ownerID == nil)
+            copy("unfocused survivor")
+            clipboard.checkMacClipboard()
+            connection.sendControlMessage(.rotateDevice)
+            try await expectNext(.rotateDevice, on: control)
+        }
+    }
+
+    @Test("Focus cannot override read-only mode or disabled clipboard sync",
+          .enabled(if: MTLCreateSystemDefaultDevice() != nil), arguments: [true, false])
+    func clipboardPermissions(_ readOnly: Bool) async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        try await withManager(render: true, clipboard: ClipboardManager(pasteboard: board)) { manager, dir in
+            try Data().write(to: dir.appendingPathComponent("stream"))
+            let streams = MockStreams(manager, dir)
+            defer { streams.close() }
+            let profile = MirrorLaunchOptions(isAudioEnabled: false, stayAwake: false,
+                                              clipboardSyncEnabled: readOnly, readOnlyMode: readOnly, keyMapEnabled: false)
+            manager.preferences.save(profile, for: phone)
+            manager.startOrFocus(device: phone)
+            let a = try await streams.attach(phone, at: 0)
+            let workspace = try #require(a.workspace)
+            workspace.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+            #expect(a.canControl == !readOnly)
+            #expect(!a.ownsClipboard && manager.clipboard.ownerID == nil)
         }
     }
 

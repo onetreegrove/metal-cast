@@ -72,7 +72,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     let taskModel: TaskSwitcherModel
     private var autoOverlay: AutoClickOverlay?
     private var keyMonitor: Any?
-    private var appResignObserver: Any?
+    private var appActivityObservers: [NSObjectProtocol] = []
     private var stageFrameObserver: NSObjectProtocol?
     private var videoWidth: CGFloat = 1080
     private var videoHeight: CGFloat = 2400
@@ -218,7 +218,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
 
     deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        if let appResignObserver { NotificationCenter.default.removeObserver(appResignObserver) }
+        for observer in appActivityObservers { NotificationCenter.default.removeObserver(observer) }
         if let stageFrameObserver { NotificationCenter.default.removeObserver(stageFrameObserver) }
         let mtk = mtkView
         DispatchQueue.main.async {
@@ -581,15 +581,23 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
             return event
         }
 
-        appResignObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.mtkView.gameInputController.isGameModeActive else { return }
-                self.mtkView.gameInputController.deactivateGameMode()
+        for name in [NSApplication.willResignActiveNotification, NSApplication.didBecomeActiveNotification] {
+            let observer = NotificationCenter.default.addObserver(forName: name, object: NSApp, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.applicationActivityChanged(isActive: name == NSApplication.didBecomeActiveNotification)
+                }
             }
+            appActivityObservers.append(observer)
+        }
+    }
+
+    func applicationActivityChanged(isActive: Bool) {
+        // Invalidate the clipboard lease synchronously before pending device callbacks run.
+        if !isActive {
+            mirror?.focusChanged(isKey: false)
+            mtkView.gameInputController.deactivateGameMode()
+        } else if window?.isKeyWindow == true {
+            mirror?.focusChanged(isKey: true)
         }
     }
 
@@ -598,7 +606,7 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     func bind(session: MirrorSession) {
         guard session.isCurrent, session.device.id == state.device.id else { return }
         session.workspace = self
-        if window?.isKeyWindow == true { session.focusChanged(isKey: true) }
+        if NSApp.isActive, window?.isKeyWindow == true { session.focusChanged(isKey: true) }
         self.mirror = session
         self.state.activeSession = session
         self.state.failureMessage = nil
@@ -1095,7 +1103,11 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        mirror?.focusChanged(isKey: false)
         mtkView.releaseInputFocus()
+    }
+
+    public func windowWillMiniaturize(_ notification: Notification) {
         mirror?.focusChanged(isKey: false)
     }
 

@@ -114,6 +114,37 @@ struct MirrorSessionTests {
         await manager.stopAllAndAwaitCleanup()
     }
 
+    @Test("Refocusing the same mirror starts a fresh clipboard session in both directions")
+    func clipboardRefocus() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = ClipboardManager(pasteboard: board)
+        defer { clipboard.setOwner(nil) }
+        let id = UUID()
+        var sent: [String] = []
+        clipboard.setOwner(id) { sent.append($0) }
+        let previous = clipboard.lease.current
+        clipboard.setOwner(nil)
+        let inactive = clipboard.lease.current
+        board.clearContents()
+        board.setString("copied in background", forType: .string)
+        clipboard.setOwner(id) { sent.append($0) }
+        clipboard.checkMacClipboard()
+        #expect(sent.isEmpty)
+        for stale in [previous, inactive] {
+            clipboard.handleDeviceClipboard("stale", from: id, version: stale)
+        }
+        #expect(board.string(forType: .string) == "copied in background")
+        clipboard.handleDeviceClipboard("new from phone", from: id, version: clipboard.lease.current)
+        #expect(board.string(forType: .string) == "new from phone")
+        clipboard.checkMacClipboard()
+        #expect(sent.isEmpty)
+        board.clearContents()
+        board.setString("new from Mac", forType: .string)
+        clipboard.checkMacClipboard()
+        #expect(sent == ["new from Mac"])
+    }
+
     @Test("Clipboard handoff ignores previous content, background devices and delayed events")
     func clipboardHandoff() {
         let board = NSPasteboard.withUniqueName()
