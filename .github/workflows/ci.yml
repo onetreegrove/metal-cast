@@ -25,14 +25,17 @@ jobs:
         run: bash scripts/test-upgrade.sh
       - name: Test recording on a full temporary disk image
         run: bash scripts/test-full-disk.sh
-      # AppKit windows share NSApplication and the main run loop. Exercise all
-      # suites serially below, in addition to running non-UI tests in parallel.
-      - name: Debug and Release with parallel core, media and CLI tests
-        timeout-minutes: 12
-        run: bash scripts/test-offline.sh --skip MetalCastAppTests
+      # Run every suite before the additional parallel socket and recovery
+      # checks. Avoid launching all mock processes and listeners at once.
       - name: Debug and Release with all suites and simulated displays
-        timeout-minutes: 12
-        run: METALCAST_MOCK_RENDERER=1 bash scripts/test-offline.sh --no-parallel
+        timeout-minutes: 15
+        env:
+          METALCAST_MOCK_RENDERER: '1'
+          NSUnbufferedIO: 'YES'
+        run: bash scripts/test-offline.sh --no-parallel
+      - name: Exercise concurrent ADB sockets, transfers and ledger recovery
+        timeout-minutes: 5
+        run: bash scripts/test-offline.sh --filter 'ADBDeviceAndSocketTests|ADBTransferIntegrityTests|ADBLedgerRecoveryTests'
       - name: Build and verify Universal packages
         run: |
           bash build_app.sh --universal --package --version "$(cat VERSION)"
