@@ -46,8 +46,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - name: Install pinned SDKs
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platforms;android-37.2' 'build-tools;37.0.0'
+      - name: Install pinned SDKs using the runner's Android command-line tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+            'platforms;android-35' 'build-tools;35.0.0' 'platforms;android-37.2' 'build-tools;37.0.0'
       - name: Test both servers and verify bundled JARs and Helper
         run: bash scripts/verify-android.sh
