@@ -1,49 +1,53 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 cd "$DIR"
 
-VERSION="1.0.0"
+source scripts/version.sh
 UNIVERSAL=false
 PACKAGE=false
-
+REQUESTED=
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        --universal)
-            UNIVERSAL=true
-            shift
-            ;;
-        --package)
-            PACKAGE=true
-            shift
-            ;;
+    case "$1" in
+        --universal) UNIVERSAL=true ;;
+        --package) PACKAGE=true ;;
         --version)
-            VERSION="${2#v}"
-            shift 2
-            ;;
-        v*|[0-9]*)
-            VERSION="${1#v}"
-            shift
-            ;;
-        *)
-            shift
-            ;;
+            [[ $# -ge 2 && -z "$REQUESTED" && -n "$2" ]] || { echo "Expected one version" >&2; exit 1; }
+            REQUESTED="$2"
+            shift ;;
+        *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
+    shift
 done
 
-# If GITHUB_REF_NAME is set and looks like a tag, use it
-if [[ -n "$GITHUB_REF_NAME" && "$GITHUB_REF_NAME" =~ ^v?[0-9] ]]; then
-    VERSION="${GITHUB_REF_NAME#v}"
+if [[ "$PACKAGE" == false && -z "$REQUESTED" ]]; then REQUESTED=$(cat VERSION); fi
+metalcast_version "$REQUESTED"
+REVISION=$(git rev-parse --verify HEAD 2>/dev/null || echo "${METALCAST_BUILD_SHA:-local}")
+[[ "$REVISION" == local || "$REVISION" =~ ^[a-f0-9]{40}$ ]] || exit 1
+if [[ -n "${GITHUB_SHA:-}" && "$REVISION" != "$GITHUB_SHA" ]]; then
+    echo "Wrong checkout" >&2
+    exit 1
 fi
+shasum -a 256 -c Resources/Notices/SHA256SUMS.txt
 
 echo "🔨 [Build] 正在构建 MetalCast v${VERSION} Release 版本..."
 
 APP_NAME="MetalCast.app"
 OUTPUT_DIR="$DIR/output"
-APP_DIR="$OUTPUT_DIR/$APP_NAME"
-
-rm -rf "$OUTPUT_DIR"
+mkdir -p "$OUTPUT_DIR"
+if [[ "$PACKAGE" == true ]]; then
+    ARCH_SUFFIX="Universal"
+    if [[ "$UNIVERSAL" != true ]]; then ARCH_SUFFIX="$(uname -m)"; fi
+    DMG_NAME="MetalCast-${VERSION}-macOS-${ARCH_SUFFIX}.dmg"
+    ZIP_NAME="MetalCast-${VERSION}-macOS-${ARCH_SUFFIX}.zip"
+    for file in "$DMG_NAME" "$ZIP_NAME" SHA256SUMS.txt; do
+        [[ ! -e "$OUTPUT_DIR/$file" && ! -L "$OUTPUT_DIR/$file" ]] || { echo "Output already exists: $file" >&2; exit 1; }
+    done
+fi
+stage=$(mktemp -d "$OUTPUT_DIR/.build.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+APP_DIR="$stage/$APP_NAME"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
 
@@ -78,6 +82,11 @@ cp Resources/adb "$APP_DIR/Contents/Resources/"
 cp Resources/scrcpy-server Resources/mumu-server.jar Resources/wireless-server.jar "$APP_DIR/Contents/Resources/"
 cp Resources/MetalCastHelper.apk Resources/MetalCastHelper.version "$APP_DIR/Contents/Resources/"
 cp -R Resources/keymap "$APP_DIR/Contents/Resources/"
+cp -R Resources/Notices "$APP_DIR/Contents/Resources/"
+cp LICENSE "$APP_DIR/Contents/Resources/Notices/MetalCast-LICENSE.txt"
+for flavor in mumu wireless; do
+    cp "AndroidHelper/$flavor-server/NOTICE" "$APP_DIR/Contents/Resources/Notices/$flavor-NOTICE.txt"
+done
 cp Resources/AppIcon.icns "$APP_DIR/Contents/Resources/"
 chmod +x "$APP_DIR/Contents/Resources/adb"
 chmod +x "$APP_DIR/Contents/MacOS/MetalCast"
@@ -101,8 +110,12 @@ cat <<EOF > "$APP_DIR/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
+    <string>${SHORT_VERSION}</string>
     <key>CFBundleVersion</key>
+    <string>${BUNDLE_VERSION}</string>
+    <key>MetalCastRevision</key>
+    <string>${REVISION}</string>
+    <key>MetalCastReleaseVersion</key>
     <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
@@ -112,38 +125,21 @@ cat <<EOF > "$APP_DIR/Contents/Info.plist"
 </plist>
 EOF
 
-# 4. 本地 ad-hoc 签名，避免通用二进制在 Apple Silicon / macOS 上因未签名触发拦截
-if command -v codesign >/dev/null 2>&1; then
-    echo "🔏 [Sign] 正在执行 ad-hoc 代码签名..."
-    codesign --force --deep --sign - "$APP_DIR"
-fi
+# Local ad-hoc signature only. There is no Developer ID or notarization step.
+codesign --force --deep --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
-touch "$APP_DIR"
-
-echo "✅ [Success] 构建完成！原生应用已打包至: $APP_DIR"
-
-if [ "$PACKAGE" = true ]; then
-    echo "📦 [Package] 正在生成发布压缩包与 DMG 安装镜像..."
-    ARCH_SUFFIX="Universal"
-    if [ "$UNIVERSAL" != true ]; then
-        ARCH_SUFFIX="$(uname -m)"
-    fi
-
-    DMG_NAME="MetalCast-${VERSION}-macOS-${ARCH_SUFFIX}.dmg"
-    ZIP_NAME="MetalCast-${VERSION}-macOS-${ARCH_SUFFIX}.zip"
-
-    # 1. 生成保留 macOS 扩展属性的 Release ZIP
-    cd "$OUTPUT_DIR"
+if [[ "$PACKAGE" == true ]]; then
+    cd "$stage"
     ditto -c -k --keepParent "$APP_NAME" "$ZIP_NAME"
-
-    # 2. 生成原生独立 DMG 挂载镜像
-    hdiutil create -volname "MetalCast" -srcfolder "$APP_NAME" -ov -format UDZO "$DMG_NAME"
-
-    # 3. 计算 SHA-256 校验和
+    hdiutil create -volname MetalCast -srcfolder "$APP_NAME" -format UDZO "$DMG_NAME"
     shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
-
-    echo "🎉 [Artifacts] 发布制品生成完成:"
-    echo "   - $OUTPUT_DIR/$DMG_NAME"
-    echo "   - $OUTPUT_DIR/$ZIP_NAME"
-    echo "   - $OUTPUT_DIR/SHA256SUMS.txt"
+    for file in "$DMG_NAME" "$ZIP_NAME" SHA256SUMS.txt; do
+        ln "$file" "$OUTPUT_DIR/$file"
+    done
 fi
+if [[ -e "$OUTPUT_DIR/$APP_NAME" || -L "$OUTPUT_DIR/$APP_NAME" ]]; then
+    mv "$OUTPUT_DIR/$APP_NAME" "$stage/previous.app"
+fi
+mv "$APP_DIR" "$OUTPUT_DIR/$APP_NAME"
+echo "Built MetalCast $VERSION ($REVISION) in $OUTPUT_DIR"

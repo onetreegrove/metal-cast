@@ -1,85 +1,62 @@
-name: Release Build & Publish
+name: Internal release validation
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       version:
-        description: '发布版本号 (例如 1.0.0 或 v1.0.0，留空则自动从 tag 读取)'
-        required: false
-        default: ''
-      draft:
-        description: '是否发布为草稿 (Draft)'
-        required: false
-        type: boolean
-        default: false
-      prerelease:
-        description: '是否标记为预发布版 (Pre-release)'
-        required: false
-        type: boolean
-        default: false
+        description: '选择已存在的标签并填写对应版本号，例如 1.2.0-rc.1'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build Universal Release & Publish
-    runs-on: macos-latest
-    timeout-minutes: 30
-
+  guard:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - run: bash scripts/check-release.sh "$REQUESTED"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
 
-      - name: Select Xcode
-        run: |
-          echo "Xcode Current Path:"
-          xcode-select -p
-          swift --version
+  checks:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
 
-      - name: Determine Version
-        id: get_version
-        run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            RAW_VER="${{ github.event.inputs.version }}"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            RAW_VER="${GITHUB_REF_NAME}"
-          else
-            RAW_VER="1.0.0"
-          fi
-          # Strip leading v
-          CLEAN_VER="${RAW_VER#v}"
-          echo "version=${CLEAN_VER}" >> $GITHUB_OUTPUT
-          echo "tag=v${CLEAN_VER}" >> $GITHUB_OUTPUT
-          echo "Tag: v${CLEAN_VER}, Version: ${CLEAN_VER}"
-
-      - name: Build Universal App & Generate Packages
-        run: |
-          chmod +x build_app.sh
-          chmod +x Resources/adb
-          ./build_app.sh --universal --package --version "${{ steps.get_version.outputs.version }}"
-
-      - name: Verify Generated Artifacts
-        run: |
-          ls -lh output/
-          cat output/SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+  candidate:
+    needs: checks
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
         with:
-          tag_name: ${{ steps.get_version.outputs.tag }}
-          name: MetalCast ${{ steps.get_version.outputs.tag }}
-          files: |
+          fetch-depth: 0
+      - name: Verify the actual candidate, including Metal and ad-hoc signature
+        run: |
+          bash build_app.sh --universal --package --version "$GITHUB_REF_NAME"
+          mv .build "$RUNNER_TEMP/metalcast-build"
+          bash scripts/verify-package.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
+      - name: Recheck tag and release availability before storing the candidate
+        run: bash scripts/check-release.sh "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Store a unique artifact without writing to GitHub Releases
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetalCast-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: false
+          path: |
             output/MetalCast-*.dmg
             output/MetalCast-*.zip
             output/SHA256SUMS.txt
-          generate_release_notes: true
-          draft: ${{ github.event.inputs.draft || false }}
-          prerelease: ${{ github.event.inputs.prerelease || false }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

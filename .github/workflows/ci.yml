@@ -2,45 +2,52 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
-    paths:
-      - 'Sources/**'
-      - 'Tests/**'
-      - 'Resources/**'
-      - 'Package.swift'
-      - 'build_app.sh'
-      - 'scripts/test-offline.sh'
-      - '.github/workflows/**'
+    branches: ['**']
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
-  build-check:
-    name: Build & Smoke Test
+  mac:
     runs-on: macos-latest
-    timeout-minutes: 20
-
+    timeout-minutes: 40
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v5
-
-      - name: Run Swift tests
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check release guard failures in an isolated repository
+        run: bash scripts/test-release.sh
+      - name: Test upgrade and rollback with v1.1.0 keymaps
+        run: bash scripts/test-upgrade.sh
+      - name: Test recording on a full temporary disk image
+        run: bash scripts/test-full-disk.sh
+      - name: Debug and Release with parallel tests
         run: bash scripts/test-offline.sh
-
-      - name: Verify Build Script & Universal Compilation
+      - name: Debug and Release with simulated displays
+        run: METALCAST_MOCK_RENDERER=1 bash scripts/test-offline.sh --no-parallel
+      - name: Build and verify Universal packages
         run: |
-          chmod +x build_app.sh
-          chmod +x Resources/adb
-          ./build_app.sh --universal
-          ls -lh output/
-
-      - name: Check packaged renderer without SwiftPM resources
-        run: |
+          bash build_app.sh --universal --package --version "$(cat VERSION)"
           mv .build "$RUNNER_TEMP/metalcast-build"
-          result=0
-          output/MetalCast.app/Contents/MacOS/MetalCast --check-renderer || result=$?
-          if [ "$result" = 77 ]; then
-            echo "::warning::No Metal device on runner, skipped pipeline initialization"
-          else
-            exit "$result"
-          fi
+          ALLOW_MISSING_METAL=1 bash scripts/verify-package.sh "$(cat VERSION)" "$GITHUB_SHA"
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install pinned SDKs
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platforms;android-37.2' 'build-tools;37.0.0'
+      - name: Test both servers and verify bundled JARs and Helper
+        run: bash scripts/verify-android.sh

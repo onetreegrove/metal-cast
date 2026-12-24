@@ -28,21 +28,13 @@ bash AndroidHelper/build.sh
 
 请在仓库外备份签名文件并限制访问。更新辅助程序时应提高清单中的版本号，使用相同的密钥签名。换用新密钥构建的 APK 无法覆盖已安装版本。不要为解决签名冲突直接删除工作资料。
 
-## 隔离测试
+## 无设备校验与隔离验收
 
-常规 `swift test` 使用模拟 ADB。另有一项端到端测试只允许名为 `MetalCastProbe` 的临时 Android 模拟器，测试会创建和移除离线测试应用的工作资料副本，向两个测试窗口输入固定文字，覆盖模拟器剪贴板。若已有较旧的同签名 Helper，测试还会更新它。请使用支持工作资料的空白 Android 14 ARM64 模拟器，确认下方序列号与实际相符。
+在仓库根目录运行 `bash scripts/verify-android.sh /path/to/scrcpy-4.1.tar.gz`。省略路径会下载并校验固定版本的源码。JDK 21 搭配 Android 平台 35、37.2 和 Build Tools 35.0.0、37.0.0。Helper 的独立路径可用 `HELPER_ANDROID_JAR`、`HELPER_BUILD_TOOLS` 指定，两套服务端使用 `ANDROID_JAR`、`BUILD_TOOLS`。校验会编译 Helper、运行 ReDroid 条件测试、核对 APK 签名证书与版本，并重建比对两个服务器 JAR。无需访问私钥，不会安装 APK 或更新 Resources。若更换证书，先评估旧安装的兼容性。
 
-```sh
-bash AndroidHelper/build.sh --fixture
-adb -s emulator-5578 install -r --user 0 Resources/MetalCastHelper.apk
-adb -s emulator-5578 install -r --user 0 .build/CloneProbe.apk
-adb -s emulator-5578 shell am start --user 0 -n com.justonetree.metalcast.helper/.MainActivity
-```
+`bash scripts/test-offline.sh --filter 'ADBAppProfileTests|AppManagerTests'` 使用模拟 ADB。工作资料创建、升级、个人空间隔离和删除仍需人工验收。只在无个人数据、支持工作资料的独立测试模拟器快照上操作。
 
-在模拟器里走完系统工作资料设置，再运行
-
-```sh
-METALCAST_CLONE_EMULATOR=emulator-5578 swift test --filter liveAppClone
-```
-
-测试会让系统权限窗口停留 7 秒后按返回键，验证两块虚拟屏的画面解码、别名更新、点击计数、离线登录页跳转及中文输入的目标、重启分身后数据保留，以及删除分身后原窗口仍可操作。测试包使用单独的临时签名，不会随 Mac 版分发。
+1. 记录系统版本、主用户以及已有资料，确认目标没有单位工作资料。安装同签名旧版 Helper，再通过 MetalCast 的提示升级，核对包名、版本与原有数据。
+2. 运行 `bash AndroidHelper/build.sh --fixture` 生成临时签名的 `.build/CloneProbe.apk`。通过应用管理安装到个人空间，按系统提示创建工作资料和测试分身。
+3. 分别在个人应用和分身输入不同内容，重启后核对数据归属、别名、暂停和锁定状态。开启只读，核对安装、卸载、新增及删除均不可用。
+4. 解除测试设备的只读后，仅删除测试分身，确认个人应用数据保留。回退整个模拟器快照，保留测试结论。不要在日用设备移除工作资料。

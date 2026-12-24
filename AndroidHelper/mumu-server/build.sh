@@ -53,4 +53,4 @@ java -ea -cp "tests:classes:$platform" com.genymobile.scrcpy.device.StreamerTest
 cp "$variant/NOTICE" .
 TZ=UTC touch -t 202601010000 classes.dex LICENSE NOTICE
 TZ=UTC zip -q -X "$flavor-server.jar" classes.dex LICENSE NOTICE
-cp "$flavor-server.jar" "$repo/Resources/$flavor-server.jar"
+cp "$flavor-server.jar" "${METALCAST_SERVER_OUTPUT_DIR:-$repo/Resources}/$flavor-server.jar"
