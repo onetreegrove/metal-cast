@@ -5,6 +5,10 @@ import MetalCastCore
 import Testing
 @testable import MetalCastApp
 
+private var canTestOffscreenStream: Bool {
+    MTLCreateSystemDefaultDevice() != nil || ProcessInfo.processInfo.environment["METALCAST_MOCK_RENDERER"] == "1"
+}
+
 @MainActor
 @Suite("Video encoder negotiation")
 struct VideoEncoderTests {
@@ -83,7 +87,10 @@ struct VideoEncoderTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: adb.path)
         let service = ADBManager(runner: ADBProcessRunner(customAdbPath: adb.path, environmentProvider: { [:] }))
         let manager = SessionManager(defaults: defaults, clipboard: clipboard, appService: service) { mirror in
-            if render { await mirror.launch(presentWindow: false, powerOn: false) }
+            if render {
+                await mirror.launch(presentWindow: false, powerOn: false,
+                                    allowHeadless: MTLCreateSystemDefaultDevice() == nil)
+            }
         }
         manager.applyDeviceList([phone, peer], generation: 1)
         do {
@@ -337,7 +344,7 @@ struct VideoEncoderTests {
     }
 
     @Test("Clipboard traffic follows the key window, including when only one stream remains",
-          .enabled(if: MTLCreateSystemDefaultDevice() != nil))
+          .enabled(if: canTestOffscreenStream))
     func clipboardWindowFocus() async throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
@@ -428,7 +435,7 @@ struct VideoEncoderTests {
     }
 
     @Test("Focus cannot override read-only mode or disabled clipboard sync",
-          .enabled(if: MTLCreateSystemDefaultDevice() != nil), arguments: [true, false])
+          .enabled(if: canTestOffscreenStream), arguments: [true, false])
     func clipboardPermissions(_ readOnly: Bool) async throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
@@ -506,7 +513,7 @@ struct VideoEncoderTests {
     }
 
     @Test("Touch sync is opt-in, normalized and releases before control stops",
-          .enabled(if: MTLCreateSystemDefaultDevice() != nil))
+          .enabled(if: canTestOffscreenStream))
     func groupGesture() async throws {
         _ = NSApplication.shared
         try await withManager(render: true) { manager, dir in
@@ -560,7 +567,7 @@ struct VideoEncoderTests {
     }
 
     @Test("Closing group control from the launcher stops broadcasts from both windows",
-          .enabled(if: MTLCreateSystemDefaultDevice() != nil), arguments: [false, true])
+          .enabled(if: canTestOffscreenStream), arguments: [false, true])
     func closeGroupControl(_ firstReadOnly: Bool) async throws {
         _ = NSApplication.shared
         try await withManager(render: true) { manager, dir in

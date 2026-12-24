@@ -34,7 +34,8 @@ struct ADBManagerTests {
             echo "List of devices attached"
             ;;
           connect)
-            sleep 30
+            echo $$ > "\(dir.path)/connect.pid"
+            exec /bin/sleep 30
             ;;
           disconnect)
             echo "disconnected $2"
@@ -49,15 +50,24 @@ struct ADBManagerTests {
         )
         let manager = ADBManager(runner: runner)
 
-        let start = Date()
-        await #expect(throws: ADBError.self) {
+        do {
             _ = try await manager.connectWifi(ip: "10.128.0.151", port: 5555, timeout: 0.3)
+            Issue.record("Expected adb connect to time out")
+        } catch ADBError.commandFailed(let message) {
+            #expect(message.contains("连接 10.128.0.151:5555 超时"))
         }
-        #expect(Date().timeIntervalSince(start) < 2.0)
 
+        // The preflight and cleanup commands can queue behind other suites.
+        // Verify the timed-out process and protocol, independent of that delay.
+        let text = try String(contentsOf: dir.appendingPathComponent("connect.pid"), encoding: .utf8)
+        let pid = try #require(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        try #require(pid > 0)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while kill(pid, 0) == 0 && .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(kill(pid, 0) == -1 && errno == ESRCH)
         let calls = try String(contentsOf: logFile, encoding: .utf8)
-        #expect(calls.contains("connect 10.128.0.151:5555"))
-        #expect(calls.contains("disconnect 10.128.0.151:5555"))
+        let commands = calls.split(separator: "\n").map { $0.split(separator: " ").dropFirst(2).joined(separator: " ") }
+        #expect(commands == ["devices -l", "connect 10.128.0.151:5555", "disconnect 10.128.0.151:5555"])
     }
 
     @Test("connectWifi clears stale offline transport before reconnecting and rejects offline status")

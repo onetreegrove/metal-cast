@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import MetalCastCore
 import Testing
 @testable import MetalCastApp
@@ -306,7 +307,8 @@ extension MuMuDisplayTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let manager = SessionManager(defaults: defaults, appService: adb) { mirror in
-            await mirror.launch(presentWindow: false, powerOn: false)
+            await mirror.launch(presentWindow: false, powerOn: false,
+                                allowHeadless: MTLCreateSystemDefaultDevice() == nil)
         }
         manager.applyDeviceList([device], generation: 1)
         manager.options = MirrorLaunchOptions(isAudioEnabled: false, stayAwake: false, clipboardSyncEnabled: false,

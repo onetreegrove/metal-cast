@@ -469,7 +469,8 @@ final class MirrorSession: ObservableObject, Identifiable {
         return recoveryScreenOff == nil ? ScrcpyConnection.Feedback.none : nil
     }
 
-    func launch(presentWindow: Bool = true, powerOn: Bool = true, pushTimeout: TimeInterval = 15) async {
+    func launch(presentWindow: Bool = true, powerOn: Bool = true, pushTimeout: TimeInterval = 15,
+                allowHeadless: Bool = false) async {
         self.presentWindow = presentWindow
         guard isCurrent, let clipboard = owner?.clipboard else { return }
         startupTimeout = Task { @MainActor [weak self] in
@@ -564,7 +565,9 @@ final class MirrorSession: ObservableObject, Identifiable {
             ws.setAlwaysOnTop(options.alwaysOnTop)
             applyLiveOptions(liveOptions)
             updateKeyMapProfile()
-            guard ws.rendererReady else {
+            // Offscreen protocol tests can exercise decoding without a GPU.
+            // A visible session must always have a working Metal renderer.
+            guard ws.rendererReady || (!presentWindow && allowHeadless) else {
                 stop(failure: "无法初始化 Metal 渲染器")
                 return
             }
