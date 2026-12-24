@@ -468,6 +468,10 @@ public final class SessionManager: ObservableObject {
         !terminating && isOnline(device) && device.transportId?.isEmpty == false && !isSwitching(device)
     }
 
+    func isReadOnly(_ device: ADBDevice) -> Bool {
+        session(for: device)?.options.readOnlyMode == true || preferences.load(for: device).readOnlyMode
+    }
+
     private func readCatalog(for device: ADBDevice, generation expected: UInt64?) async throws -> AndroidAppCatalog {
         let previous = appLists[device.id]
         for attempt in 0...1 {
@@ -515,42 +519,39 @@ public final class SessionManager: ObservableObject {
         if refresh { refreshAppManager(on: device) }
     }
 
-    private func beginPackageOperation(on device: ADBDevice) throws {
-        guard !terminating, isOnline(device), !isSwitching(device),
-              packageOperations.insert(device.id).inserted else {
-            throw ADBError.commandFailed("设备不可用或正在处理其他应用操作")
-        }
-        appLists[device.id] = nil
-    }
-
-    private func finishPackageOperation(on device: ADBDevice) {
-        appLists[device.id] = nil
-        packageOperations.remove(device.id)
-    }
-
     func installDroppedAPK(_ file: URL, on device: ADBDevice, user: Int) async throws {
-        try beginPackageOperation(on: device)
-        let expectedGeneration = generation
-        defer {
-            finishPackageOperation(on: device)
-            if generation == expectedGeneration { refreshAppManager(on: device) }
-        }
-        try await appService.installApk(serial: device.serial, transportId: device.transportId, apkPath: file.path, user: user)
+        try await changePackage(.install(file), on: device, user: user, refreshManager: true)
     }
 
-    func changePackage(_ change: AppPackageChange, on device: ADBDevice, user: Int) async throws {
-        guard canManageApps(on: device) else { throw ADBError.commandFailed("请重新打开该设备的应用管理") }
-        try beginPackageOperation(on: device)
-        defer { finishPackageOperation(on: device) }
-        let originalGeneration = generation
+    func changePackage(_ change: AppPackageChange, on device: ADBDevice, user: Int, refreshManager: Bool = false) async throws {
+        guard canManageApps(on: device), let lifetime = transportLifetimes[device.id] else {
+            throw ADBError.commandFailed("请重新打开该设备的应用管理")
+        }
+        let readOnlyError = ADBError.commandFailed("只读模式下无法安装、卸载应用或管理设备上的分身。")
+        guard !isReadOnly(device) else { throw readOnlyError }
         if case .uninstall(let app) = change {
             guard app.canRemove, app.space.parent == user else { throw ADBError.commandFailed("此应用不可移除") }
         }
         try Task.checkCancellation()
-        guard originalGeneration == generation, canManageApps(on: device) else {
-            throw ADBError.commandFailed("设备连接已变化，已取消操作")
+        guard packageOperations.insert(device.id).inserted else {
+            throw ADBError.commandFailed("正在处理其他应用操作")
         }
-        try await appService.changePackage(change, on: device, user: user)
+        appLists[device.id] = nil
+        defer {
+            appLists[device.id] = nil
+            packageOperations.remove(device.id)
+            if refreshManager, transportLifetimes[device.id] == lifetime { refreshAppManager(on: device) }
+        }
+        // Device identity and permissions can change while ADB checks the Android user or profile.
+        let service = appService.scoped { [weak self] target in
+            guard let self, target.id == device.id, self.transportLifetimes[target.id] == lifetime else { return false }
+            return self.canManageApps(on: target) && !self.isReadOnly(target)
+        }
+        do {
+            try await service.changePackage(change, on: device, user: user)
+        } catch is CancellationError where !Task.isCancelled && isReadOnly(device) {
+            throw readOnlyError
+        }
         if case .uninstall(let app) = change {
             preferences.removeCopyAlias(id: app.id, serial: device.serial)
             objectWillChange.send()

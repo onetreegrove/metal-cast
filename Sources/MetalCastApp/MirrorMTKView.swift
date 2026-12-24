@@ -406,7 +406,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         return 0
     }
 
-    // MARK: - Drag and Drop (File push & APK silent install)
+    // MARK: - Drag and Drop (File push & confirmed APK install)
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard !isReadOnly, mirror?.canControl == true else { return [] }
@@ -428,6 +428,7 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
         let device = mirror.device
         let files = items.filter { $0.pathExtension.lowercased() != "apk" }
         let packages = items.filter { $0.pathExtension.lowercased() == "apk" }
+        guard let owner = mirror.owner, packages.isEmpty || !owner.isReadOnly(device) else { return false }
         if !files.isEmpty && device.transportId == nil {
             showFeedback("设备缺少 transport_id，无法安全上传")
             return false
@@ -440,8 +441,9 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             var installUser: Int?
             if !packages.isEmpty {
                 do {
-                    let user = try await ADBManager.shared.activeAppUser(on: device)
-                    guard canContinue(), AppManagerModel.confirmInstall(packages, on: device, user: user) else { return }
+                    let user = try await owner.appService.activeAppUser(on: device)
+                    guard canContinue(), !owner.isReadOnly(device),
+                          AppManagerModel.confirmInstall(packages, on: device, user: user) else { return }
                     installUser = user
                 } catch {
                     self?.showFeedback(error.localizedDescription)
@@ -450,14 +452,14 @@ public final class MirrorMTKView: MTKView, NSTextInputClient {
             }
             for package in packages {
                 guard let installUser else { return }
-                guard canContinue() else { return }
+                guard canContinue(), !owner.isReadOnly(device) else { return }
                 self?.showFeedback("正在安装 \(package.lastPathComponent)")
                 do {
-                    try await SessionManager.shared.installDroppedAPK(package, on: device, user: installUser)
+                    try await owner.installDroppedAPK(package, on: device, user: installUser)
                     self?.showFeedback("已安装 \(package.lastPathComponent)")
                 } catch {
                     if case ADBError.appUserChanged = error {
-                        SessionManager.shared.appUserChanged(on: device)
+                        owner.appUserChanged(on: device)
                         self?.showFeedback(error.localizedDescription)
                         return
                     }

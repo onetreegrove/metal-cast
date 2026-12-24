@@ -52,12 +52,11 @@ final class AppManagerModel: ObservableObject {
 
     var isConnected: Bool { !invalidated && session.generation == generation && session.canManageApps(on: device) }
     var busy: Bool { loading || mutatingPackage }
-    var canChange: Bool {
+    var canUseCatalog: Bool {
         isConnected && !busy && openingAppID == nil && !session.packageOperations.contains(device.id) && catalog != nil
     }
-    var isReadOnly: Bool {
-        session.session(for: device)?.options.readOnlyMode == true || session.preferences.load(for: device).readOnlyMode
-    }
+    var isReadOnly: Bool { session.isReadOnly(device) }
+    var canChange: Bool { canUseCatalog && !isReadOnly }
 
     func cancelLoading() {
         loadTask?.cancel()
@@ -113,7 +112,7 @@ final class AppManagerModel: ObservableObject {
     }
 
     func open(_ app: AndroidApp) async {
-        guard canChange, !isReadOnly, let catalog, catalog.user == app.space.parent,
+        guard canChange, let catalog, catalog.user == app.space.parent,
               let entry = catalog.apps.first(where: { $0.id == app.id && $0.space == app.space }),
               entry.canLaunch, !catalog.isUnavailable(entry) else { return }
         openingAppID = entry.id
@@ -248,7 +247,7 @@ final class AppManagerModel: ObservableObject {
     }
 
     func renameCopy(_ app: AndroidApp) {
-        guard canChange, app.space.badge != nil else { return }
+        guard canUseCatalog, app.space.badge != nil else { return }
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         input.stringValue = session.copyAlias(for: app, on: device) ?? ""
         input.placeholderString = "留空恢复原名称"
@@ -259,7 +258,7 @@ final class AppManagerModel: ObservableObject {
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
         alert.window.initialFirstResponder = input
-        guard alert.runModal() == .alertFirstButtonReturn, canChange else { return }
+        guard alert.runModal() == .alertFirstButtonReturn, canUseCatalog else { return }
         let alias = String(input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
         session.setCopyAlias(alias.isEmpty ? nil : alias, for: app, on: device)
     }

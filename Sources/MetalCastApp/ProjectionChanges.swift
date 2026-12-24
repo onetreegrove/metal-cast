@@ -2,6 +2,8 @@ import AppKit
 import MetalCastCore
 
 struct ProjectionImpact {
+    static let readOnlyNotice = "只读时暂停投屏控制和剪贴板同步，禁止安装或卸载应用、创建或删除分身。文件管理不受影响。"
+
     var changes: [String] = []
     var warnings: Set<String> = []
     var stops: [UUID: String] = [:]
@@ -65,7 +67,9 @@ extension SessionManager {
             impact.compare(old.effective(serial), next.effective(serial), label: label)
         }
         for (serial, enabled) in next.protection where enabled != old.protected(serial) {
-            impact.warnings.insert(enabled ? "\(serial) 将开启设备只读保护（禁止键鼠控制）。" : "\(serial) 将解除只读保护。")
+            impact.warnings.insert(enabled
+                ? "\(serial) 将开启设备只读保护。\(ProjectionImpact.readOnlyNotice)"
+                : "\(serial) 将解除只读保护。")
         }
         for mirror in orderedSessions where mirror.isCurrent {
             let serial = mirror.device.serial

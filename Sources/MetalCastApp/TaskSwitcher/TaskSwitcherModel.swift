@@ -34,7 +34,7 @@ final class TaskSwitcherModel: ObservableObject {
         return isConnected && generation == session.generation && session.canManageApps(on: device)
     }
 
-    private var canWrite: Bool { canQuery && !isReadOnly }
+    private var canWrite: Bool { canQuery && !isReadOnly && session?.isReadOnly(device) == false }
 
     private func acceptsWrite(_ revision: UInt64) -> Bool {
         canWrite && revision == bindingRevision && !Task.isCancelled
@@ -52,8 +52,7 @@ final class TaskSwitcherModel: ObservableObject {
 
     func syncPermissions() {
         guard let session else { return }
-        let readOnly = session.preferences.load(for: device).readOnlyMode ||
-            session.session(for: device)?.options.readOnlyMode == true
+        let readOnly = session.isReadOnly(device)
         guard readOnly != isReadOnly else { return }
         isReadOnly = readOnly
         operation?.cancel()

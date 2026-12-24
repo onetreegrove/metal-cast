@@ -1008,9 +1008,12 @@ public final class DeviceWorkspaceWindowController: NSWindowController, NSWindow
         var opts = sessionManager.preferences.load(for: state.device)
         opts.readOnlyMode.toggle()
         _ = sessionManager.updateFullOptions(opts, for: state.device) { affected in
-            MCAlert.confirm(
+            let scope = opts.readOnlyMode
+                ? ProjectionImpact.readOnlyNotice
+                : "解除只读后可控制设备、安装和卸载应用、创建和删除分身。"
+            return MCAlert.confirm(
                 title: "切换只读模式？",
-                message: "将停止当前 \(affected.count) 个投屏会话，重新启动投屏后生效。",
+                message: "将停止当前 \(affected.count) 个投屏会话。\(scope)",
                 confirmTitle: "确认切换",
                 destructive: true
             )

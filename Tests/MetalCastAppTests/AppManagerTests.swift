@@ -4,10 +4,14 @@ import Testing
 @testable import MetalCastApp
 
 @MainActor
-@Suite("App manager workflow")
+// Each catalog refresh spawns several mock ADB processes. Keep independent fixtures
+// sequential while still exercising concurrent operations on the same device.
+@Suite("App manager workflow", .serialized)
 struct AppManagerTests {
-    @Test("An open manager stays bound to its phone, handles concurrent APK installs, and clears aliases on uninstall")
-    func manageWhileAnotherDeviceIsSelected() async throws {
+    private let a = ADBDevice(serial: "SERIAL", state: .device, transportId: "42")
+    private let b = ADBDevice(serial: "OTHER", state: .device, transportId: "43")
+
+    private func withManager(_ body: (SessionManager, AppManagerModel, URL) async throws -> Void) async throws {
         let suite = "MetalCast.Tests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -18,9 +22,14 @@ struct AppManagerTests {
         let script = """
         #!/bin/sh
         shift 2
+        echo "$*" >> "\(dir.path)/calls"
         case "$*" in
           "-t 42 get-serialno") echo SERIAL ;;
           "-t 42 shell am get-current-user")
+            if [ -e "\(dir.path)/hold" ]; then
+              touch "\(dir.path)/checking"
+              while [ -e "\(dir.path)/hold" ]; do sleep 0.02; done
+            fi
             if [ -e "\(dir.path)/changed-user" ]; then echo 11; else echo 0; fi ;;
           "-t 42 shell pm list packages "*"--user 11") echo 'package:com.other.client versionCode:4' ;;
           "-t 42 shell cmd package query-activities --components --user 11 "*) echo 'com.other.client/.Other' ;;
@@ -64,11 +73,23 @@ struct AppManagerTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
         let adb = ADBManager(runner: ADBProcessRunner(customAdbPath: exe.path, environmentProvider: { [:] }))
         let manager = SessionManager(defaults: defaults, appService: adb) { _ in }
-        let a = ADBDevice(serial: "SERIAL", state: .device, transportId: "42")
-        let b = ADBDevice(serial: "OTHER", state: .device, transportId: "43")
         manager.applyDeviceList([a, b], generation: 1)
         let model = manager.appManager(for: a)
         manager.selectedDevice = b
+        try Data().write(to: dir.appendingPathComponent("sample.apk"))
+        try await body(manager, model, dir)
+        await manager.stopAllAndAwaitCleanup()
+    }
+
+    @Test("An open manager stays bound to its phone, handles concurrent APK installs, and clears aliases on uninstall")
+    func manageWhileAnotherDeviceIsSelected() async throws {
+        try await withManager { manager, model, dir in
+            manager.preferences.setProtection(true, serial: b.serial)
+            try await manageApps(on: manager, model: model, dir: dir)
+        }
+    }
+
+    private func manageApps(on manager: SessionManager, model: AppManagerModel, dir: URL) async throws {
         manager.startOrFocus(device: b)
         model.refresh()
         let deadline = ContinuousClock.now + .seconds(5)
@@ -80,9 +101,11 @@ struct AppManagerTests {
         let opened = dir.appendingPathComponent("opened")
         await model.open(hidden)
         manager.preferences.setProtection(true, serial: a.serial)
+        #expect(!model.canChange && model.canUseCatalog)
         await model.open(notes)
         #expect(!FileManager.default.fileExists(atPath: opened.path))
         manager.preferences.setProtection(false, serial: a.serial)
+        #expect(model.canChange)
         await model.open(notes)
         #expect(!model.hasError && model.openingAppID == nil)
         await model.open(copy)
@@ -93,7 +116,6 @@ struct AppManagerTests {
         #expect(full.isCurrent && manager.session(for: b)?.isCurrent == true)
 
         let file = dir.appendingPathComponent("sample.apk")
-        try Data().write(to: file)
         let install = Task { try await manager.installDroppedAPK(file, on: a, user: catalog.user) }
         let startDeadline = ContinuousClock.now + .seconds(2)
         while manager.packageOperations.isEmpty && ContinuousClock.now < startDeadline { await Task.yield() }
@@ -130,6 +152,127 @@ struct AppManagerTests {
         while model.loading && ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(10)) }
         #expect(model.catalog?.user == 11)
         #expect(manager.session(for: b)?.isCurrent == true)
-        await manager.stopAllAndAwaitCleanup()
+    }
+
+    @Test("Read-only devices allow catalog queries but refuse every package change before contacting ADB",
+          arguments: ["device", "profile", "override", "running"])
+    func readOnlyPackages(_ source: String) async throws {
+        try await withManager { manager, model, dir in
+            switch source {
+            case "profile":
+                let old = manager.projectionSnapshot()
+                var next = old
+                let plan = ProjectionProfile(name: "Read only", values: .init(readOnly: true))
+                try #require(next.library.put(plan) == true)
+                next.links[a.serial] = ProjectionLink(profileID: plan.id)
+                try #require(manager.commitProjection(next, from: old) { _ in true })
+            case "override":
+                manager.preferences.saveLink(.init(custom: .init(readOnly: true)), serial: a.serial)
+            case "running":
+                manager.preferences.setProtection(true, serial: a.serial)
+                manager.startOrFocus(device: a)
+                try #require(manager.session(for: a)?.options.readOnlyMode == true)
+                manager.preferences.setProtection(false, serial: a.serial)
+            default:
+                manager.preferences.setProtection(true, serial: a.serial)
+            }
+            manager.selectedDevice = b
+            model.refresh()
+            let deadline = ContinuousClock.now + .seconds(5)
+            while model.loading && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            let catalog = try #require(model.catalog)
+            let app = try #require(catalog.apps.first { $0.name == "Notes" && $0.space == .personal(0) })
+            let work = AppSpace.work(user: 12, parent: 0)
+            let copy = try #require(AndroidApp(packageName: app.packageName, name: app.name, isSystem: false, space: work))
+            manager.setCopyAlias("Local", for: copy, on: a)
+            #expect(model.canUseCatalog && model.isReadOnly && !model.canChange)
+            #expect(!manager.isReadOnly(b))
+            let calls = dir.appendingPathComponent("calls")
+            let before = try Data(contentsOf: calls)
+            let file = dir.appendingPathComponent("sample.apk")
+            let changes: [AppPackageChange] = [
+                .install(file), .uninstall(app), .uninstall(copy), .createCopy(app, target: work),
+                .setUpProfile(file), .updateHelper(file, target: work, version: 3), .openMuMuCloner
+            ]
+            for change in changes {
+                do {
+                    try await manager.changePackage(change, on: a, user: catalog.user)
+                    Issue.record("Read-only device accepted \(change)")
+                } catch ADBError.commandFailed(let message) {
+                    #expect(message.contains("只读"))
+                }
+            }
+            do {
+                try await manager.installDroppedAPK(file, on: a, user: catalog.user)
+                Issue.record("Read-only device accepted an APK drop")
+            } catch ADBError.commandFailed(let message) {
+                #expect(message.contains("只读"))
+            }
+            #expect(try Data(contentsOf: calls) == before)
+            #expect(manager.packageOperations.isEmpty && !model.busy)
+            #expect(manager.copyAlias(for: copy, on: a) == "Local")
+            #expect(manager.cachedCatalog(for: a) != nil)
+        }
+    }
+
+    @Test("Enabling protection during Android user verification stops the pending install",
+          arguments: [true, false])
+    func revokePendingInstall(_ dropped: Bool) async throws {
+        try await withManager { manager, _, dir in
+            let hold = dir.appendingPathComponent("hold")
+            let checking = dir.appendingPathComponent("checking")
+            let file = dir.appendingPathComponent("sample.apk")
+            try Data().write(to: hold)
+            defer { try? FileManager.default.removeItem(at: hold) }
+            let install = Task {
+                if dropped { try await manager.installDroppedAPK(file, on: a, user: 0) }
+                else { try await manager.changePackage(.install(file), on: a, user: 0) }
+            }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !FileManager.default.fileExists(atPath: checking.path) && .now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(FileManager.default.fileExists(atPath: checking.path))
+            manager.preferences.setProtection(true, serial: a.serial)
+            try FileManager.default.removeItem(at: hold)
+            if case .success = await install.result { Issue.record("Install continued after permission revocation") }
+            let calls = try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8)
+            #expect(!calls.contains("install -r") && manager.packageOperations.isEmpty)
+            manager.preferences.setProtection(false, serial: a.serial)
+            try await manager.changePackage(.install(file), on: a, user: 0)
+            #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("installed").path))
+        }
+    }
+
+    @Test("Read-only protection leaves file transfers and file deletion available, including APK files")
+    func filePanelRemainsWritable() async throws {
+        try await withManager { manager, _, _ in
+            let panel = manager.filePanels.model(for: a)
+            let id = ADBFileSessionID(endpoint: try ADBServerEndpoint(port: 1), serverGeneration: 1,
+                                      transportId: "42", serial: a.serial)
+            panel.sessionSnapshot = ADBFileSessionSnapshot(
+                sessionId: id, deviceName: a.serial, isWifi: false, physicalRoot: "/sdcard",
+                capabilities: .init(features: ["shell_v2"], commitMode: .mvNoClobberNoTarget), initialComponents: [])
+            panel.viewState = .normal
+            let entry = ADBRemoteEntry(rawNameBytes: Data("sample.apk".utf8), displayName: "sample.apk",
+                                       isLosslessUTF8: true, kind: .regular, size: 32, isSizeReliable: true, mtime: nil)
+            panel.rawEntries = [entry]
+            await panel.waitForSorting()
+            panel.selectedEntryIds = [entry.id]
+            let old = manager.projectionSnapshot()
+            var next = old
+            next.protection[a.serial] = true
+            try #require(manager.commitProjection(next, from: old) { _ in true })
+            #expect(manager.appManager(for: a).isReadOnly)
+            #expect(manager.filePanels.model(for: a) === panel)
+            #expect(panel.canUpload && panel.canEditName && panel.canDownloadOrDeleteSelection)
+            #expect(panel.operableSelectedEntries == [entry])
+            panel.beginDelete()
+            guard case .deleteConfirm(let sheet) = panel.activeSheet else {
+                Issue.record("Read-only protection intercepted file deletion")
+                return
+            }
+            #expect(sheet.targets.map(\.remoteEntry) == [entry])
+        }
     }
 }

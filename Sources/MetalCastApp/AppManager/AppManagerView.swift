@@ -90,7 +90,7 @@ struct AppManagerView: View {
         .frame(minWidth: embedded ? 0 : 760, maxWidth: .infinity, minHeight: embedded ? 0 : 470, maxHeight: .infinity)
         .clipped()
         .overlay {
-            if dropping {
+            if dropping && model.canChange {
                 RoundedRectangle(cornerRadius: MCRadius.card, style: .continuous)
                     .fill(MCTheme.accentSoft)
                     .overlay(
@@ -199,7 +199,7 @@ struct AppManagerView: View {
 
                 Spacer(minLength: 4)
 
-                Text("显示 \(count) 项 · 支持拖入 .apk")
+                Text(model.isReadOnly ? "显示 \(count) 项 · 只读" : "显示 \(count) 项 · 支持拖入 .apk")
                     .font(.system(size: 11))
                     .foregroundStyle(MCTheme.textTertiary)
                     .monospacedDigit()
@@ -217,6 +217,9 @@ struct AppManagerView: View {
     @ViewBuilder
     private var notices: some View {
         if model.isConnected {
+            if model.isReadOnly {
+                note("只读模式下无法打开、安装或卸载应用，也无法创建或删除分身。文件管理不受影响。", warning: false)
+            }
             if model.busy || !model.message.isEmpty {
                 HStack(spacing: 8) {
                     if model.busy { ProgressView().controlSize(.small) }
@@ -268,6 +271,7 @@ struct AppManagerView: View {
                   symbol: "square.grid.2x2")
         } else {
             let readOnly = model.isReadOnly
+            let canChange = model.canChange
             ScrollView {
                 VStack(spacing: 0) {
                     LazyVStack(spacing: 0) {
@@ -276,6 +280,7 @@ struct AppManagerView: View {
                                 app: app,
                                 model: model,
                                 readOnly: readOnly,
+                                canChange: canChange,
                                 unavailable: model.catalog?.isUnavailable(app) == true
                             )
                             Rectangle()
@@ -314,6 +319,7 @@ private struct AppManagerRow: View {
     @ObservedObject var model: AppManagerModel
     @ObservedObject private var iconCache = AppIconCache.shared
     let readOnly: Bool
+    let canChange: Bool
     let unavailable: Bool
     @State private var hovering = false
 
@@ -363,7 +369,7 @@ private struct AppManagerRow: View {
                 }
                 .buttonStyle(MCButtonStyle(.secondary, compact: true))
                 .fixedSize()
-                .disabled(readOnly || !model.canChange)
+                .disabled(!canChange)
                 .accessibilityLabel("打开\(app.title)")
                 .help(readOnly ? "只读模式下无法打开应用" : "在设备上打开「\(app.title)」")
             }
@@ -398,11 +404,11 @@ private struct AppManagerRow: View {
     @ViewBuilder
     private var actions: some View {
         if app.space.badge != nil {
-            Button("修改分身别名…") { model.renameCopy(app) }.disabled(!model.canChange)
+            Button("修改分身别名…") { model.renameCopy(app) }.disabled(!model.canUseCatalog)
         } else if !app.isSystem && !app.isHelper && app.canLaunch {
             let exists = model.catalog?.profile != .muMu && model.catalog?.copyExists(for: app) == true
             Button(exists ? "已创建分身" : "创建分身…") { model.configureProfile(for: app) }
-                .disabled(exists || !model.canChange)
+                .disabled(exists || !canChange)
         }
         Button("应用详情") {
             MCAlert.info(
@@ -418,12 +424,12 @@ private struct AppManagerRow: View {
         }
         Divider()
         if model.catalog?.requiresMuMuManager(app) == true {
-            Button("请先在 MuMu 中管理分身…") { model.configureProfile(for: app) }.disabled(!model.canChange)
+            Button("请先在 MuMu 中管理分身…") { model.configureProfile(for: app) }.disabled(!canChange)
         } else if app.canRemove {
             Button(app.space.badge == nil ? "卸载应用…" : "删除分身…", role: .destructive) { model.uninstall(app) }
-                .disabled(!model.canChange || unavailable)
+                .disabled(!canChange || unavailable)
         } else if case .muMu = app.space {
-            Button("在 MuMu 中管理分身…") { model.configureProfile(for: app) }.disabled(!model.canChange)
+            Button("在 MuMu 中管理分身…") { model.configureProfile(for: app) }.disabled(!canChange)
         } else {
             Button(app.isSystem ? "系统应用不可卸载" : "请在手机设置中管理") {}.disabled(true)
         }

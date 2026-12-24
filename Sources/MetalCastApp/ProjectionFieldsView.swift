@@ -201,7 +201,7 @@ struct ProjectionFieldsView: View {
             Divider()
             toggle("反转滚轮", \.invert, disabled: readOnly)
         }
-        note("只读时暂停输入和同步，保留设置。更改控制通道需确认停止受影响的投屏。")
+        note(ProjectionImpact.readOnlyNotice + "更改控制通道需确认停止受影响的投屏。")
     }
 
     @ViewBuilder private var audio: some View {

@@ -154,8 +154,8 @@ struct ProjectionTargetEditor: View {
             }
             HStack {
                 Toggle("设备只读保护", isOn: Binding(get: { draft.protected }, set: { enabled in edit { $0.protected = enabled } }))
-                    .toggleStyle(.switch).controlSize(.small)
-                Text("强制投屏为只读模式，不影响文件管理。")
+                    .toggleStyle(.switch).controlSize(.small).fixedSize()
+                Text(ProjectionImpact.readOnlyNotice)
                     .font(.caption).foregroundStyle(MCTheme.textSecondary)
             }.font(.callout)
             ProjectionFieldsView(base: baseline, patch: Binding(get: { draft.link.custom }, set: { value in
