@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Testing
 @testable import MetalCastCore
 
@@ -109,12 +110,22 @@ struct ADBRealDeviceSmokeTests {
             }
         }
 
-        let service = ADBFileService(endpoint: endpoint, ledgerURL: directory.appendingPathComponent("ledger.json"))
+        let interrupt = ProcessInfo.processInfo.environment["METALCAST_FILE_INTERRUPT"] == "1"
+        let shell = ADBShellClient { command, connection in
+            // After mv, drop this socket before reading its exit code. Never
+            // disconnect the ADB server, tracker or another device's projection.
+            if interrupt, command.contains("mv -n"), command.contains("mc_verify_"),
+               command.contains(" (2).bin") {
+                connection.close()
+            }
+        }
+        let service = ADBFileService(endpoint: endpoint, ledgerURL: directory.appendingPathComponent("ledger.json"),
+                                     shellClient: shell)
         let tracker = try await service.ensureTrackerStarted()
         let device = try await target.select(using: tracker)
         let session = try await service.openSession(for: device)
         try #require(session.capabilities.hasShellV2 && session.physicalRoot.hasPrefix("/"))
-        let run = FileSmokeRun(service: service, session: session.sessionId, directory: directory)
+        let run = FileSmokeRun(service: service, session: session.sessionId, directory: directory, root: session.physicalRoot)
         print("[FileSmoke] model=\(session.deviceName) transport=\(target.transport) prefix=\(run.prefix)")
         let android = try await run.list([Data("Android".utf8)])
         #expect(android.first { $0.displayName.lowercased() == "data" }?.isRestricted == true)
@@ -125,7 +136,7 @@ struct ADBRealDeviceSmokeTests {
         let existing = try await run.list(run.download)
         try #require(!existing.contains { $0.displayName.lowercased().hasPrefix(run.prefix) })
         var failure: Error?
-        do { try await run.roundTrip() } catch { failure = error }
+        do { try await run.roundTrip(interrupt: interrupt) } catch { failure = error }
 
         // Cleanup must also run after a failed assertion, task deadline, or cancellation.
         do {
@@ -143,6 +154,7 @@ private struct FileSmokeRun: Sendable {
     let service: ADBFileService
     let session: ADBFileSessionID
     let directory: URL
+    let root: String
     let download = [Data("Download".utf8)]
     let prefix = "mc_verify_" + UUID().uuidString.lowercased()
     var name: String { prefix + ".bin" }
@@ -165,10 +177,11 @@ private struct FileSmokeRun: Sendable {
         return result
     }
 
-    func roundTrip() async throws {
+    func roundTrip(interrupt: Bool) async throws {
         let names = [name, secondName]
+        let count = ProcessInfo.processInfo.environment["METALCAST_FILE_LARGE"] == "1" ? 32 * 1024 * 1024 + 7 : 262_159
         let payloads = [Data((0..<200_003).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 7) }),
-                        Data(repeating: 0xA5, count: 262_159)]
+                        Data(repeating: 0xA5, count: count)]
         let output = directory.appendingPathComponent("downloaded")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
 
@@ -179,7 +192,19 @@ private struct FileSmokeRun: Sendable {
             let item = ADBUploadPlanItem(localURL: source, targetFileName: name,
                 conflictResolution: index == 1 ? .keepBoth : .skip, fileSize: UInt64(bytes.count))
             let ids = try await service.enqueueUpload(sessionId: session, targetComponents: download, items: [item])
-            let result = try await wait(try #require(ids.first), for: index == 2 ? .skipped : .completed)
+            let id = try #require(ids.first)
+            if index == 1 && interrupt {
+                let pending = try await wait(id, for: .pendingConfirmation)
+                let ledgerID = try #require(pending.ledgerEntryId)
+                let stored = ADBLedgerStore(fileURL: directory.appendingPathComponent("ledger.json"))
+                let record = try #require(await stored.entry(id: ledgerID))
+                try #require(record.state == .pendingConfirmation && record.finalTargetName == secondName)
+                try #require(record.uploadIdentity?.byteCount == UInt64(count))
+                let result = try await service.verifyPendingTask(taskId: id)
+                try #require(result?.state == .completed)
+                print("[FileSmoke] 已中断提交连接，从磁盘读回待确认记录并经新连接核对成功")
+            }
+            let result = try await wait(id, for: index == 2 ? .skipped : .completed)
             if index < 2 {
                 try #require(result.displayName == names[index] && result.bytesTransferred == UInt64(bytes.count))
             }
@@ -205,7 +230,33 @@ private struct FileSmokeRun: Sendable {
             let received = try Data(contentsOf: output.appendingPathComponent(names[index]))
             try #require(received == payloads[index], "第 \(index + 1) 份下载内容与原始文件不一致")
         }
-        print("[FileSmoke] 双向同名保留和跳过、两个文件逐字节比对通过")
+        print("[FileSmoke] 双向同名保留和跳过、两个文件逐字节比对通过，第二个文件 \(count) 字节")
+        // Recreate a lost acknowledgement without disrupting the shared ADB transport.
+        // Use only the two files this isolated service just delivered and read back.
+        let ledger = await service.ledgerStore
+        var record = ADBLedgerEntry(taskId: UUID(), endpoint: session.endpoint, serial: session.serial,
+            transportId: session.transportId, serverGeneration: session.serverGeneration,
+            targetParentPhysicalPath: root + "/Download", tempDirName: ".metalcast-tmp-\(UUID())",
+            finalTargetName: secondName, state: .pendingConfirmation)
+        let id = record.id
+        let digest = SHA256.hash(data: payloads[1]).map { String(format: "%02x", $0) }.joined()
+        do {
+            for (length, hash) in [(count - 1, digest), (count, String(repeating: "0", count: 64))] {
+                record.uploadIdentity = .init(byteCount: UInt64(length), sha256: hash)
+                try await ledger.upsert(record)
+                await #expect(throws: ADBFileError.self) { try await service.verifyPendingLedgerEntry(entryId: id) }
+                try #require(await ledger.entry(id: id)?.state == .pendingConfirmation)
+            }
+            record.uploadIdentity = .init(byteCount: UInt64(count), sha256: digest)
+            try await ledger.upsert(record)
+            let verified = try await service.verifyPendingLedgerEntry(entryId: id)
+            try #require(verified?.committed == true)
+            try #require(await ledger.entry(id: id) == nil)
+            print("[FileSmoke] 大小错误、等长内容不同均保留记录，完整内容核对通过")
+        } catch {
+            try await ledger.remove(id: id)
+            throw error
+        }
     }
 
     func cleanup() async throws {

@@ -154,6 +154,21 @@ public final class FileManagerViewModel: ObservableObject {
     @Published private(set) var ledgerNotice: String?
     @Published private(set) var ledgerBlocked = false
 
+    @Published private(set) var canRetryLedgerWrite = false
+
+    func retryLedgerWrite() async {
+        do {
+            try await fileService.retryLedgerWrite()
+            bannerMessage = nil
+            ledgerEntries = await fileService.actionableLedgerEntries(serial: boundDevice.serial)
+            if !ledgerEntries.isEmpty {
+                isDrawerOpen = true
+                drawerTab = .ledger
+            }
+        } catch { bannerMessage = error.localizedDescription }
+        await loadLedgerStatus()
+    }
+
     func showLedgerFolder() {
         Task {
             let url = await fileService.ledgerStore.fileURL
@@ -164,6 +179,7 @@ public final class FileManagerViewModel: ObservableObject {
     func loadLedgerStatus() async {
         ledgerNotice = await fileService.ledgerStore.recoveryNotice
         ledgerBlocked = await fileService.ledgerStore.isWriteBlocked
+        canRetryLedgerWrite = await fileService.ledgerStore.canRetryWrite
     }
 
     @Published public var activeSheet: ActiveSheet?
@@ -484,6 +500,7 @@ public final class FileManagerViewModel: ObservableObject {
             globalActiveTransferSlots = count
 
         case .ledgerUpdated(let entries):
+            Task { [weak self] in await self?.loadLedgerStatus() }
             let filtered = entries.filter { $0.serial == boundDevice.serial }
             let wasEmpty = ledgerEntries.isEmpty
             ledgerEntries = filtered
@@ -1128,6 +1145,7 @@ public final class FileManagerViewModel: ObservableObject {
                 bannerMessage = "关联暂存记录不存在，无法确认上传是否成功。请核对原目录。"
             }
         } catch {
+            await loadLedgerStatus()
             bannerMessage = error.localizedDescription
         }
     }
@@ -1179,7 +1197,8 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public func dismissLedgerEntry(id: UUID) async {
-        await fileService.dismissLedgerEntry(entryId: id)
+        do { try await fileService.dismissLedgerEntry(entryId: id) }
+        catch { await loadLedgerStatus(); bannerMessage = error.localizedDescription }
         ledgerEntries = await fileService.actionableLedgerEntries(serial: boundDevice.serial)
     }
 

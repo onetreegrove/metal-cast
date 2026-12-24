@@ -7,6 +7,7 @@ public actor ADBLedgerStore {
     private var persistedData: Data?
     private var blockedReason: String?
     public private(set) var recoveryNotice: String?
+    public private(set) var canRetryWrite = false
     public var isWriteBlocked: Bool { blockedReason != nil }
 
     private static let encoder: JSONEncoder = {
@@ -98,9 +99,10 @@ public actor ADBLedgerStore {
         }
     }
 
-    public func updateState(id: UUID, state: ADBLedgerEntryState) throws {
+    public func updateState(id: UUID, state: ADBLedgerEntryState, uploadIdentity: ADBUploadIdentity? = nil) throws {
         guard let idx = ledger.entries.firstIndex(where: { $0.id == id }) else { return }
         let previous = ledger.entries
+        if let uploadIdentity { ledger.entries[idx].uploadIdentity = uploadIdentity }
         ledger.entries[idx].state = state
         ledger.entries[idx].updatedAt = Date()
         do {
@@ -168,11 +170,38 @@ public actor ADBLedgerStore {
         return changed
     }
 
+    /// Retry only a runtime write failure. Never replace a ledger changed by
+    /// another process, or unlock an unreadable/unknown schema from startup.
+    func retryWrite() throws {
+        guard canRetryWrite else { return try requireWritable() }
+        let backup = try Self.read(fileURL.appendingPathExtension("bak"))
+        guard backup == nil || backup == persistedData else {
+            throw ADBFileError.operationUnconfirmed("备份内容已变化，已保留文件。请退出应用后核对账本。")
+        }
+        var recovered = ledger
+        _ = Self.recoverUnfinished(&recovered)
+        let data = try Self.encoder.encode(recovered)
+        try Self.write(data, to: fileURL, replacing: persistedData)
+        ledger = recovered
+        persistedData = data
+        blockedReason = nil
+        canRetryWrite = false
+        recoveryNotice = ledger.entries.isEmpty ? nil : "账本已恢复写入。请在「清理账本」核对未完成的上传。"
+    }
+
     public func persist() throws {
         try requireWritable()
-        let data = try Self.encoder.encode(ledger)
-        try Self.write(data, to: fileURL, replacing: persistedData)
-        persistedData = data
+        do {
+            let data = try Self.encoder.encode(ledger)
+            try Self.write(data, to: fileURL, replacing: persistedData)
+            persistedData = data
+        } catch {
+            canRetryWrite = true
+            let reason = "本机上传账本写入失败，已暂停上传和账本操作。请检查磁盘空间和权限，修复后重试写入并核对记录。\(error.localizedDescription)"
+            blockedReason = reason
+            recoveryNotice = reason
+            throw ADBFileError.operationUnconfirmed(reason)
+        }
     }
 
     private static func write(_ data: Data, to url: URL, replacing previous: Data?) throws {

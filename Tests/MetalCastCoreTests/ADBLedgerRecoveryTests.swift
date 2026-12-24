@@ -135,12 +135,16 @@ struct ADBLedgerRecoveryTests {
             try changed.write(to: url)
             await #expect(throws: ADBFileError.self) { try await store.remove(id: item.id) }
             #expect(await store.entry(id: item.id) != nil)
+            await #expect(throws: ADBFileError.self) { try await store.retryWrite() }
+            #expect(await store.isWriteBlocked)
             #expect(try Data(contentsOf: url) == changed)
             #expect(try Data(contentsOf: backup) == saved)
             try FileManager.default.removeItem(at: url)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
             let blocked = ADBLedgerStore(fileURL: url)
             #expect(await blocked.isWriteBlocked)
+            #expect(await !blocked.canRetryWrite)
+            await #expect(throws: ADBFileError.self) { try await blocked.retryWrite() }
             await #expect(throws: ADBFileError.self) { try await blocked.upsert(item) }
             #expect(try Data(contentsOf: backup) == saved)
             #expect(try FileManager.default.contentsOfDirectory(atPath: url.path).isEmpty)
@@ -209,6 +213,113 @@ struct ADBLedgerRecoveryTests {
             #expect(await blocked.entry(id: old.id)?.state == .pendingConfirmation)
             #expect(try Data(contentsOf: backup) == newer)
             #expect(try Data(contentsOf: url) == good)
+        }
+    }
+}
+
+extension ADBLedgerRecoveryTests {
+    private var sampleIdentity: ADBUploadIdentity {
+        .init(byteCount: 3, sha256: "b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78")
+    }
+
+    @Test("Only the exact uploaded bytes confirm a missing commit reply")
+    func verifyActualContents() async throws {
+        try await isolated { url in
+            let resolved = try #require(realpath(url.deletingLastPathComponent().path, nil))
+            defer { free(resolved) }
+            let root = URL(fileURLWithPath: String(cString: resolved))
+            let folder = root.appendingPathComponent(".metalcast-tmp-test")
+            let name = "file's (2).bin"
+            let target = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            func check(_ identity: ADBUploadIdentity?) throws -> Int32 {
+                let script = try ADBShellClient.pendingUploadScript(parentPhysicalPath: root.path,
+                    tempDirName: folder.lastPathComponent, tempPayloadName: "payload",
+                    finalTargetName: name, identity: identity)
+                // Adapt only the two Android utilities to macOS. Run the production template
+                // against isolated fixtures, never a command received on a socket.
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", """
+                    stat() { /usr/bin/stat -f '%z:%d:%i:%m:%c' "./$4"; }
+                    sha256sum() { /usr/bin/shasum -a 256; }
+                    \(script)
+                    """]
+                try process.run()
+                process.waitUntilExit()
+                return process.terminationStatus
+            }
+            #expect(throws: ADBFileError.self) { try check(nil) }
+            #expect(throws: ADBFileError.self) { try check(.init(byteCount: 3, sha256: "bad")) }
+            #expect(try check(sampleIdentity) == 3)
+            for data in ["SOMETHING ELSE", "XYZ"] {
+                try Data(data.utf8).write(to: target)
+                #expect(try check(sampleIdentity) == 3)
+                #expect(try Data(contentsOf: target) == Data(data.utf8))
+                #expect(FileManager.default.fileExists(atPath: folder.path))
+            }
+            try Data("ABC".utf8).write(to: target)
+            #expect(try check(sampleIdentity) == 0)
+            #expect(!FileManager.default.fileExists(atPath: folder.path))
+        }
+    }
+
+    @Test("Legacy, mismatched and unpersistable results remain pending after verification")
+    func pendingVerificationFailures() async throws {
+        try await isolated { url in
+            let server = try await MockADBTCPServer { conn in
+                Task {
+                    defer { conn.close() }
+                    guard try await conn.readHostRequest() == "host:transport-id:1" else { return }
+                    try await conn.send(Data("OKAY".utf8))
+                    let request = try await conn.readHostRequest()
+                    guard request.contains("sha256sum") else { Issue.record("Missing content check"); return }
+                    let code: UInt8 = request.contains("match.bin") ? 0 : 3
+                    try await conn.send(Data("OKAY".utf8) + Data([3,1,0,0,0,code]))
+                }
+            }
+            defer { server.stop() }
+            let endpoint = try ADBServerEndpoint(port: server.port)
+            let service = ADBFileService(endpoint: endpoint, ledgerURL: url)
+            let session = ADBFileSessionID(endpoint: endpoint, serverGeneration: 1, transportId: "1", serial: "test")
+            await service.registerSessionForTesting(sessionId: session, physicalRoot: "/sdcard",
+                capabilities: .init(features: ["shell_v2"], commitMode: .mvNoClobberNoTarget))
+            let store = await service.ledgerStore
+            var record = ADBLedgerEntry(taskId: UUID(), endpoint: endpoint, serial: "test", transportId: "1",
+                serverGeneration: 1, targetParentPhysicalPath: "/sdcard/Download", tempDirName: ".metalcast-tmp-test",
+                finalTargetName: "other.bin", state: .pendingConfirmation)
+            let id = record.id
+            for iteration in 0...2 {
+                if iteration == 1 { record.uploadIdentity = sampleIdentity }
+                if iteration == 2 { record.finalTargetName = "match.bin" }
+                try await store.upsert(record)
+                if iteration == 2 {
+                    let backup = url.appendingPathExtension("bak")
+                    try FileManager.default.removeItem(at: backup)
+                    try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+                }
+                await #expect(throws: ADBFileError.self) { try await service.verifyPendingLedgerEntry(entryId: id) }
+                #expect(await store.entry(id: id)?.state == .pendingConfirmation)
+                #expect(await store.isWriteBlocked == (iteration == 2))
+            }
+            #expect(await store.recoveryNotice?.contains("写入失败") == true)
+            #expect(await store.canRetryWrite)
+            let backupURL = url.appendingPathExtension("bak")
+            try FileManager.default.removeItem(at: backupURL)
+            let external = Data("other data".utf8)
+            try external.write(to: backupURL)
+            await #expect(throws: ADBFileError.self) { try await service.retryLedgerWrite() }
+            #expect(try Data(contentsOf: backupURL) == external)
+            try FileManager.default.removeItem(at: backupURL)
+            try await service.retryLedgerWrite()
+            #expect(await !store.isWriteBlocked)
+            #expect(await store.entry(id: id)?.state == .pendingConfirmation)
+            let restarted = ADBLedgerStore(fileURL: url)
+            #expect(await restarted.entry(id: id)?.uploadIdentity == sampleIdentity)
+            #expect(await !restarted.isWriteBlocked)
+            let verified = try await service.verifyPendingLedgerEntry(entryId: id)
+            #expect(verified?.committed == true)
+            #expect(await store.entries().isEmpty)
         }
     }
 }

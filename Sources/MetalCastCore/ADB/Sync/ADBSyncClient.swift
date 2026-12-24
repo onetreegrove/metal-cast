@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Implements ADB `sync:` v1/v2 binary framing for attribute queries (`STAT`/`STA2`/`LST2`),
 /// directory listing (`LIST`/`LIS2`), and `QUIT` termination.
@@ -276,6 +277,20 @@ public struct ADBSyncClient: Sendable {
         idleTimeout: TimeInterval = transferIdleTimeout,
         onProgress: @escaping @Sendable (UInt64) -> Void
     ) async throws -> UInt64 {
+        try await sendFileWithIdentity(connection: connection, localFileURL: localFileURL,
+            remoteTempPath: remoteTempPath, mtime: mtime, plan: plan, idleTimeout: idleTimeout,
+            onProgress: onProgress).byteCount
+    }
+
+    func sendFileWithIdentity(
+        connection: ADBSocketConnection,
+        localFileURL: URL,
+        remoteTempPath: String,
+        mtime: Date?,
+        plan: ADBUploadPlanItem?,
+        idleTimeout: TimeInterval,
+        onProgress: @escaping @Sendable (UInt64) -> Void
+    ) async throws -> ADBUploadIdentity {
         let sendSpec = "\(remoteTempPath),33188"
         let specBytes = Data(sendSpec.utf8)
         try validatePathLength(specBytes)
@@ -300,13 +315,13 @@ public struct ADBSyncClient: Sendable {
 
         enum SendRaceEvent: Sendable {
             case serverOkay
-            case writerDone(UInt64)
+            case writerDone(ADBUploadIdentity)
         }
 
         let mtimeU32 = Self.clampMtimeToUInt32(mtime)
         let doneState = SendDoneState()
 
-        return try await withThrowingTaskGroup(of: SendRaceEvent.self) { group -> UInt64 in
+        return try await withThrowingTaskGroup(of: SendRaceEvent.self) { group -> ADBUploadIdentity in
             // 1. Reader task: listens for early FAIL during streaming or OKAY after DONE.
             group.addTask {
                 let tagData = try await connection.readExact(4, timeout: nil, stage: "SEND")
@@ -335,6 +350,7 @@ public struct ADBSyncClient: Sendable {
             // 2. Writer task: streams <= 64 KiB DATA chunks sequentially using a reused staging buffer, then sends DONE(mtime).
             group.addTask {
                 var totalSent: UInt64 = 0
+                var digest = SHA256()
                 var lastProgressTime = Date.distantPast
                 var lastReportedBytes: UInt64 = 0
                 let fd = descriptor
@@ -379,6 +395,7 @@ public struct ADBSyncClient: Sendable {
                     }
                     try await connection.writeAll(frame, timeout: idleTimeout, stage: "SEND")
 
+                    digest.update(data: frame.dropFirst(8))
                     totalSent &+= UInt64(bytesRead)
                     let now = Date()
                     if now.timeIntervalSince(lastProgressTime) >= 0.08 {
@@ -402,7 +419,8 @@ public struct ADBSyncClient: Sendable {
                 doneFrame.appendUInt32LE(mtimeU32)
                 doneState.markSendingDone()
                 try await connection.writeAll(doneFrame, timeout: idleTimeout, stage: "SEND")
-                return .writerDone(totalSent)
+                let sha256 = digest.finalize().map { String(format: "%02x", $0) }.joined()
+                return .writerDone(.init(byteCount: totalSent, sha256: sha256))
             }
 
             guard let first = try await group.next() else {

@@ -10,7 +10,7 @@ public protocol ADBFileServicing: Actor {
     func cancelTransfer(taskId: UUID) async
     func cancelWindowTasks(sessionId: ADBFileSessionID) async
     func retryLedgerCleanup(entryId: UUID) async throws
-    func dismissLedgerEntry(entryId: UUID) async
+    func dismissLedgerEntry(entryId: UUID) async throws
     var events: AsyncStream<ADBFileTaskEvent> { get }
 }
 
@@ -72,14 +72,15 @@ public actor ADBFileService: ADBFileServicing {
         endpoint: ADBServerEndpoint? = nil,
         ledgerURL: URL = ADBLedgerStore.defaultLedgerURL(),
         starter: ADBServerStarter = .shared,
-        transferIdleTimeout: TimeInterval = ADBSyncClient.transferIdleTimeout
+        transferIdleTimeout: TimeInterval = ADBSyncClient.transferIdleTimeout,
+        shellClient: ADBShellClient = .init()
     ) {
         precondition(transferIdleTimeout.isFinite && transferIdleTimeout > 0)
         self.transferIdleTimeout = transferIdleTimeout
         self.endpointOverride = endpoint
         self.starter = starter
         self.syncClient = ADBSyncClient()
-        self.shellClient = ADBShellClient()
+        self.shellClient = shellClient
         self.browser = ADBDirectoryBrowser(syncClient: self.syncClient, shellClient: self.shellClient)
         self.ledgerStore = ADBLedgerStore(fileURL: ledgerURL)
         Task.detached(priority: .utility) { ADBDownloadReceipt.recover(ledgerURL: ledgerURL) }
@@ -672,6 +673,14 @@ public actor ADBFileService: ADBFileServicing {
         return [.queued, .transferring, .committing].contains(managed.snapshot.state)
     }
 
+    public func retryLedgerWrite() async throws {
+        guard !hasActiveWork(), activeDeviceHeadTasks.isEmpty else {
+            throw ADBFileError.operationUnconfirmed("请等待进行中的文件操作结束后重试。")
+        }
+        try await ledgerStore.retryWrite()
+        await emitActionableLedger()
+    }
+
     public func ledgerEntries() async -> [ADBLedgerEntry] {
         await ledgerStore.entries()
     }
@@ -732,9 +741,9 @@ public actor ADBFileService: ADBFileServicing {
         await emitActionableLedger()
     }
 
-    public func dismissLedgerEntry(entryId: UUID) async {
+    public func dismissLedgerEntry(entryId: UUID) async throws {
         guard let entry = await ledgerStore.entry(id: entryId), !isActiveInFlightLedgerEntry(entry) else { return }
-        do { try await ledgerStore.remove(id: entryId) } catch { return }
+        try await ledgerStore.remove(id: entryId)
         if tasks[entry.taskId]?.snapshot.state == .pendingConfirmation {
             updateTaskTerminal(taskId: entry.taskId, state: .skipped, detail: "已忽略暂存记录，未确认上传结果")
         }
@@ -749,6 +758,9 @@ public actor ADBFileService: ADBFileServicing {
         guard !isActiveInFlightLedgerEntry(entry), entry.state == .pendingConfirmation else {
             throw ADBFileError.operationUnconfirmed("只有待确认的上传可以核对")
         }
+        guard entry.uploadIdentity != nil else {
+            throw ADBFileError.operationUnconfirmed("旧账本缺少上传内容校验信息，请手动核对原文件。记录已保留。")
+        }
         let bound = try recoverySession(for: entry)
         let conn = ADBSocketConnection(endpoint: bound.sessionId.endpoint)
         defer { conn.close() }
@@ -760,15 +772,24 @@ public actor ADBFileService: ADBFileServicing {
             parentPhysicalPath: entry.targetParentPhysicalPath,
             tempDirName: entry.tempDirName,
             tempPayloadName: entry.tempPayloadName,
-            finalTargetName: entry.finalTargetName
+            finalTargetName: entry.finalTargetName,
+            identity: entry.uploadIdentity
         )
-
-        if check.committed {
-            if check.tempDirCleaned {
-                try? await ledgerStore.remove(id: entryId)
+        guard sessions[bound.sessionId] != nil, await ledgerStore.entry(id: entryId) == entry else {
+            throw ADBFileError.sessionInvalidated
+        }
+        do {
+            if check.committed && check.tempDirCleaned {
+                try await ledgerStore.remove(id: entryId)
             } else {
-                try? await ledgerStore.updateState(id: entryId, state: .cleanupPending)
+                try await ledgerStore.updateState(id: entryId, state: .cleanupPending)
             }
+        } catch {
+            await emitActionableLedger()
+            let result = check.committed ? "远端文件内容一致" : "远端仍有暂存文件"
+            throw ADBFileError.operationUnconfirmed("\(result)，但核对结果未能保存。\(error.localizedDescription)")
+        }
+        if check.committed {
             var updatedTask: ADBFileTaskSnapshot?
             if let managed = tasks[entry.taskId] {
                 let updated = updatingSnapshot(
@@ -790,7 +811,6 @@ public actor ADBFileService: ADBFileServicing {
                 taskSnapshot: updatedTask
             )
         } else {
-            try? await ledgerStore.updateState(id: entryId, state: .cleanupPending)
             var updatedTask: ADBFileTaskSnapshot?
             if let managed = tasks[entry.taskId] {
                 let updated = updatingSnapshot(
@@ -911,7 +931,8 @@ public actor ADBFileService: ADBFileServicing {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        try? await ledgerStore.markUnfinishedForTermination()
+        do { try await ledgerStore.markUnfinishedForTermination() }
+        catch { await emitActionableLedger() }
     }
 
     // MARK: - Per-Device FIFO + Global 2-Slot Scheduler
@@ -1117,7 +1138,7 @@ public actor ADBFileService: ADBFileServicing {
                 stage: "sync"
             )
 
-            let sent = try await syncClient.sendFile(
+            let identity = try await syncClient.sendFileWithIdentity(
                 connection: syncConn,
                 localFileURL: item.localURL,
                 remoteTempPath: tempFilePath,
@@ -1134,9 +1155,10 @@ public actor ADBFileService: ADBFileServicing {
 
             try Task.checkCancellation()
             try item.verifySource()
+            let sent = identity.byteCount
             guard sent == item.fileSize else { throw ADBFileError.targetChanged("上传字节数不符") }
             // Commit phase
-            try await ledgerStore.updateState(id: entry.id, state: .committing)
+            try await ledgerStore.updateState(id: entry.id, state: .committing, uploadIdentity: identity)
             try Task.checkCancellation()
             updateTaskProgressState(taskId: taskId, state: .committing, detail: "正在提交…")
 
@@ -1163,27 +1185,14 @@ public actor ADBFileService: ADBFileServicing {
                         commitMode: commitMode,
                         timeout: min(ADBShellClient.defaultTimeout, transferIdleTimeout)
                     )
-                } catch let err as ADBFileError {
-                    let isUnconfirmed: Bool
-                    switch err {
-                    case .operationUnconfirmed:
-                        isUnconfirmed = true
-                    case .protocolError(let stage, _) where stage == "shell_v2":
-                        isUnconfirmed = true
-                    default:
-                        isUnconfirmed = false
-                    }
-                    if isUnconfirmed {
-                        try? await ledgerStore.updateState(id: entry.id, state: .pendingConfirmation)
-                        updateTaskTerminal(
-                            taskId: taskId,
-                            state: .pendingConfirmation,
-                            detail: "提交命令已发出但未收到退出回执，请重连后核对结果"
-                        )
-                        await emitActionableLedger()
-                        return
-                    }
-                    throw err
+                } catch ADBFileError.operationUnconfirmed {
+                    var detail = "未收到可靠的提交回执，请重连后核对结果"
+                    do { try await ledgerStore.updateState(id: entry.id, state: .pendingConfirmation) }
+                    catch { detail += "。\(error.localizedDescription)" }
+                    updateTaskTerminal(taskId: taskId, state: .pendingConfirmation,
+                        displayName: candidateName, bytesTransferred: sent, detail: detail)
+                    await emitActionableLedger()
+                    return
                 }
                 commitConn.close()
                 guard outcome == .targetConflict, item.conflictResolution == .keepBoth else {
@@ -1216,24 +1225,25 @@ public actor ADBFileService: ADBFileServicing {
             }
 
             switch commitOutcome {
-            case .committedAndCleaned:
-                try? await ledgerStore.remove(id: entry.id)
+            case .committedAndCleaned, .committedPendingDirCleanup:
+                let cleaned = commitOutcome == .committedAndCleaned
+                do {
+                    if cleaned { try await ledgerStore.remove(id: entry.id) }
+                    else { try await ledgerStore.updateState(id: entry.id, state: .cleanupPending) }
+                } catch {
+                    // The remote rename succeeded. Never enter the pre-commit cleanup path.
+                    updateTaskTerminal(taskId: taskId, state: .pendingConfirmation,
+                        displayName: candidateName, bytesTransferred: sent,
+                        detail: "远端文件已提交，本机记录未保存。请勿重复上传。\(error.localizedDescription)")
+                    await emitActionableLedger()
+                    return
+                }
                 updateTaskTerminal(
                     taskId: taskId,
                     state: .completed,
                     displayName: candidateName,
                     bytesTransferred: sent,
-                    detail: "已完成上传并清理临时目录"
-                )
-                await emitActionableLedger()
-            case .committedPendingDirCleanup:
-                try? await ledgerStore.updateState(id: entry.id, state: .cleanupPending)
-                updateTaskTerminal(
-                    taskId: taskId,
-                    state: .completed,
-                    displayName: candidateName,
-                    bytesTransferred: sent,
-                    detail: "文件已提交（空暂存目录待清理）"
+                    detail: cleaned ? "已完成上传并清理临时目录" : "文件已提交（空暂存目录待清理）"
                 )
                 await emitActionableLedger()
             case .targetConflict:

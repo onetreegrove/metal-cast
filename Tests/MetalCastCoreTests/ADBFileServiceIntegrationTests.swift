@@ -238,6 +238,8 @@ struct ADBFileServiceIntegrationTests {
         let ledgerEntries = await service.ledgerStore.entries()
         #expect(ledgerEntries.count == 1)
         #expect(ledgerEntries[0].state == .pendingConfirmation)
+        #expect(ledgerEntries[0].uploadIdentity == ADBUploadIdentity(byteCount: UInt64(fileData.count),
+            sha256: "6a9dd98cb1b85b58ae5df68a8a04fc6a0a8e6fad99c865a3b653a559271abc7c"))
 
         let verified = try await service.verifyPendingTask(taskId: taskIds[0])
         #expect(verified?.state == .completed)
@@ -920,7 +922,7 @@ struct ADBFileServiceIntegrationTests {
 
         let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: server.port)
         let ledgerURL = tempDir.appendingPathComponent("ledger.json")
-        let entry = ADBLedgerEntry(
+        var entry = ADBLedgerEntry(
             taskId: UUID(),
             endpoint: endpoint,
             serial: "dev7",
@@ -932,6 +934,7 @@ struct ADBFileServiceIntegrationTests {
             finalTargetName: "after-restart.bin",
             state: .pendingConfirmation
         )
+        entry.uploadIdentity = .init(byteCount: 3, sha256: String(repeating: "a", count: 64))
         let preStore = ADBLedgerStore(fileURL: ledgerURL)
         try await preStore.upsert(entry)
 
@@ -1189,7 +1192,7 @@ struct ADBFileServiceIntegrationTests {
         await #expect(throws: ADBFileError.self) {
             try await service.retryLedgerCleanup(entryId: activeEntryId)
         }
-        await service.dismissLedgerEntry(entryId: activeEntryId)
+        try await service.dismissLedgerEntry(entryId: activeEntryId)
         #expect((await service.ledgerEntries()).count == 1)
 
         await gate.release()

@@ -212,6 +212,11 @@ public struct FileManagerView: View {
                         .lineLimit(3)
                         .help(msg)
                     Spacer()
+                    if viewModel.canRetryLedgerWrite {
+                        Button("重试账本写入") { Task { await viewModel.retryLedgerWrite() } }
+                            .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                            .help("修复磁盘或权限问题后重试，仅恢复本地账本，不会重新上传文件。")
+                    }
                     if viewModel.ledgerNotice != nil && viewModel.bannerMessage == nil {
                         Button("打开账本目录") { viewModel.showLedgerFolder() }
                             .buttonStyle(MCButtonStyle(.ghost, compact: true))

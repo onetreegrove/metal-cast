@@ -37,6 +37,7 @@ struct ADBTransferIntegrityTests {
     private typealias Connection = MockADBTCPServer.MockConnection
 
     private func withService(
+        beforeCommit: @escaping @Sendable (URL) throws -> Void = { _ in },
         respond: @escaping @Sendable (Connection, String, Int) async throws -> Void,
         check: (ADBFileService, ADBFileSessionID, URL, Requests) async throws -> Void
     ) async throws {
@@ -76,6 +77,7 @@ struct ADBTransferIntegrityTests {
                     Issue.record("Unexpected service \(command)")
                     return
                 }
+                if key == "commit" { try beforeCommit(dir) }
                 try await respond(conn, key, requests.record(key))
             }
         }
@@ -183,6 +185,29 @@ struct ADBTransferIntegrityTests {
             await #expect(throws: ADBFileError.self) { try await service.retryLedgerCleanup(entryId: entry.id) }
             #expect(await requests.counts["cleanup"] == nil)
             #expect(await requests.counts["commit"] == 1)
+        }
+    }
+
+    @Test("A remote commit survives failure to persist its local acknowledgement")
+    func failedLocalAcknowledgement() async throws {
+        try await withService(beforeCommit: { dir in
+            let backup = dir.appendingPathComponent("ledger.json.bak")
+            try FileManager.default.removeItem(at: backup)
+            try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+        }) { conn, key, _ in
+            try await conn.send(key == "SEND" ? Self.packet("OKAY") : Self.exitFrame(0))
+        } check: { service, id, dir, requests in
+            let ids = try await service.enqueueUpload(sessionId: id, targetComponents: [], items: [upload(dir)])
+            let result = try await service.waitForFileTask(ids[0])
+            #expect(result.state == .pendingConfirmation)
+            #expect(result.detail.contains("本机记录未保存"))
+            #expect(await service.ledgerStore.isWriteBlocked)
+            #expect(await requests.counts["cleanup"] == nil)
+            #expect(await requests.counts["commit"] == 1)
+            try FileManager.default.removeItem(at: dir.appendingPathComponent("ledger.json.bak"))
+            let reopened = ADBLedgerStore(fileURL: dir.appendingPathComponent("ledger.json"))
+            let entry = try #require(await reopened.entries().first)
+            #expect(entry.state == .pendingConfirmation && entry.uploadIdentity?.byteCount == 3)
         }
     }
 

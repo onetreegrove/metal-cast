@@ -37,7 +37,15 @@ public struct ADBShellClient: Sendable {
     private static let idCloseStdin: UInt8 = 4
     private static let idWindowSizeChange: UInt8 = 5
 
-    public init() {}
+    private let beforeExit: (@Sendable (String, ADBSocketConnection) throws -> Void)?
+
+    public init() { beforeExit = nil }
+
+    // Per-client fault injection at the frame boundary, before the exit code
+    // is consumed. No global state or changes to shared ADB transports.
+    init(beforeExit: @escaping @Sendable (String, ADBSocketConnection) throws -> Void) {
+        self.beforeExit = beforeExit
+    }
 
     /// Executes `command` over `shell,v2,raw:` on a fresh `ADBSocketConnection` bound to `transportId`.
     /// Automatically switches to `shell,v2,raw:sh` + stdin feeding when the service string is `>= 3800` bytes.
@@ -113,6 +121,7 @@ public struct ADBShellClient: Sendable {
                 )
             }
 
+            if frameId == Self.idExit { try beforeExit?(command, connection) }
             let payload = length > 0
                 ? try await connection.readExact(length, timeout: try remainingChecked(until: deadline), stage: "shell_v2")
                 : Data()
@@ -355,7 +364,14 @@ public struct ADBShellClient: Sendable {
 
         let script = try Self.commitScript(parentPhysicalPath: parentPhysicalPath, tempDirName: tempDirName,
             tempPayloadName: tempPayloadName, destinationName: destinationName, commitMode: commitMode)
-        let result = try await execute(connection: connection, transportId: transportId, command: script, timeout: timeout)
+        let result: ADBShellResult
+        do {
+            result = try await execute(connection: connection, transportId: transportId, command: script, timeout: timeout)
+        } catch {
+            // Even a socket failure between reads (or a cancellation after send)
+            // may arrive after the rename. Never infer failure from its stage.
+            throw ADBFileError.operationUnconfirmed("未收到可靠的提交回执。\(error.localizedDescription)")
+        }
         switch result.exitCode {
         case 0:
             return .committedAndCleaned
@@ -375,7 +391,7 @@ public struct ADBShellClient: Sendable {
         case 27:
             return .committedPendingDirCleanup
         default:
-            throw ADBFileError.protocolError(stage: "commit", detail: "提交返回未知退出码 \(result.exitCode)")
+            throw ADBFileError.operationUnconfirmed("提交返回未知退出码 \(result.exitCode)")
         }
     }
 
@@ -455,8 +471,41 @@ public struct ADBShellClient: Sendable {
         }
     }
 
-    /// Read-only verification after a commit-stage disconnect (`pendingConfirmation`),
-    /// optionally removing the leftover empty temp dir if the target regular file is already committed.
+    /// Bash-free Android shell. Only a stable regular file matching the bytes sent
+    /// can settle a lost reply. Missing tools, old records and ambiguity stay pending.
+    static func pendingUploadScript(parentPhysicalPath: String, tempDirName: String,
+                                    tempPayloadName: String, finalTargetName: String,
+                                    identity: ADBUploadIdentity?) throws -> String {
+        guard let identity, identity.sha256.utf8.count == 64,
+              identity.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw ADBFileError.operationUnconfirmed("缺少上传内容校验信息，请手动核对原文件。记录已保留。")
+        }
+        let quote = ADBPathUtils.escapeShellSingleQuoted
+        let parent = try quote(parentPhysicalPath)
+        let expected = try quote(parentPhysicalPath + "\nx")
+        let dir = try quote(tempDirName)
+        let payload = try quote("\(tempDirName)/\(tempPayloadName)")
+        let dst = try quote(finalTargetName)
+        return """
+        cd -P -- \(parent) 2>/dev/null || exit 20
+        p=$(pwd -P && echo x) || exit 20
+        [ "$p" = \(expected) ] || exit 20
+        [ ! -L \(dir) ] && [ ! -L \(payload) ] && [ ! -L \(dst) ] || exit 3
+        if [ -f \(payload) ]; then exit 1; fi
+        [ ! -e \(payload) ] && [ -f \(dst) ] || exit 3
+        before=$(stat -c '%s:%d:%i:%Y:%Z' -- \(dst)) || exit 4
+        [ "${before%%:*}" = '\(identity.byteCount)' ] || exit 3
+        digest=$(sha256sum < \(dst)) || exit 4
+        [ "${digest%% *}" = '\(identity.sha256)' ] || exit 3
+        after=$(stat -c '%s:%d:%i:%Y:%Z' -- \(dst)) || exit 4
+        [ "$before" = "$after" ] && [ ! -L \(dst) ] && [ ! -e \(payload) ] || exit 3
+        if [ -d \(dir) ] && [ ! -L \(dir) ]; then
+          rmdir -- \(dir) 2>/dev/null || exit 2
+        fi
+        exit 0
+        """
+    }
+
     public func verifyPendingUpload(
         connection: ADBSocketConnection,
         transportId: String,
@@ -464,42 +513,21 @@ public struct ADBShellClient: Sendable {
         tempDirName: String,
         tempPayloadName: String,
         finalTargetName: String,
-        timeout: TimeInterval = defaultTimeout
+        identity: ADBUploadIdentity? = nil,
+        timeout: TimeInterval = 120
     ) async throws -> (committed: Bool, tempDirCleaned: Bool) {
-        let escapedParent = try ADBPathUtils.escapeShellSingleQuoted(parentPhysicalPath)
-        let escapedExpected = try ADBPathUtils.escapeShellSingleQuoted(parentPhysicalPath + "\nx")
-        let escapedTmpDir = try ADBPathUtils.escapeShellSingleQuoted(tempDirName)
-        let escapedTmpPayload = try ADBPathUtils.escapeShellSingleQuoted("\(tempDirName)/\(tempPayloadName)")
-        let escapedDst = try ADBPathUtils.escapeShellSingleQuoted(finalTargetName)
-
-        let script = """
-        cd -P -- \(escapedParent) 2>/dev/null || exit 20
-        p=$(pwd -P && echo x) || exit 20
-        [ "$p" = \(escapedExpected) ] || exit 20
-        if [ -f \(escapedDst) ] && [ ! -L \(escapedDst) ] && [ ! -e \(escapedTmpPayload) ]; then
-          if [ -d \(escapedTmpDir) ] && [ ! -L \(escapedTmpDir) ]; then
-            rmdir -- \(escapedTmpDir) 2>/dev/null && exit 0 || exit 2
-          fi
-          exit 0
-        fi
-        if [ -e \(escapedTmpPayload) ]; then
-          exit 1
-        fi
-        exit 3
-        """
-
+        let script = try Self.pendingUploadScript(parentPhysicalPath: parentPhysicalPath,
+            tempDirName: tempDirName, tempPayloadName: tempPayloadName,
+            finalTargetName: finalTargetName, identity: identity)
         let result = try await execute(connection: connection, transportId: transportId, command: script, timeout: timeout)
         switch result.exitCode {
-        case 0:
-            return (committed: true, tempDirCleaned: true)
-        case 2:
-            return (committed: true, tempDirCleaned: false)
-        case 1, 3:
-            return (committed: false, tempDirCleaned: false)
-        case 20:
-            throw ADBFileError.pathChanged("核对时物理父目录发生变化")
-        default:
-            throw ADBFileError.protocolError(stage: "verifyPending", detail: "核对退出码 \(result.exitCode)")
+        case 0: return (true, true)
+        case 2: return (true, false)
+        case 1: return (false, false)
+        case 3: throw ADBFileError.operationUnconfirmed("目标不存在、内容不一致或核对时发生变化。已保留待确认记录。")
+        case 4: throw ADBFileError.operationUnconfirmed("设备无法读取文件或计算 SHA-256，已保留待确认记录。")
+        case 20: throw ADBFileError.pathChanged("核对时物理父目录发生变化")
+        default: throw ADBFileError.protocolError(stage: "verifyPending", detail: "核对退出码 \(result.exitCode)")
         }
     }
 

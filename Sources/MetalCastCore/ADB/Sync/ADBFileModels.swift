@@ -463,6 +463,16 @@ public enum ADBLedgerEntryState: String, Sendable, Codable, Equatable {
     case cleanupPending
 }
 
+public struct ADBUploadIdentity: Codable, Equatable, Sendable {
+    public let byteCount: UInt64
+    public let sha256: String
+
+    public init(byteCount: UInt64, sha256: String) {
+        self.byteCount = byteCount
+        self.sha256 = sha256
+    }
+}
+
 public struct ADBLedgerEntry: Identifiable, Sendable, Codable, Equatable {
     public let id: UUID
     public let taskId: UUID
@@ -474,6 +484,8 @@ public struct ADBLedgerEntry: Identifiable, Sendable, Codable, Equatable {
     public let tempDirName: String
     public let tempPayloadName: String
     public var finalTargetName: String
+    // Absent in pre-verification ledgers. Never infer success from just a name.
+    public var uploadIdentity: ADBUploadIdentity?
     public var state: ADBLedgerEntryState
     public let createdAt: Date
     public var updatedAt: Date
