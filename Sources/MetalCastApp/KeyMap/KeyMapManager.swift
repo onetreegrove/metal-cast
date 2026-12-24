@@ -47,7 +47,10 @@ public final class KeyMapManager: ObservableObject {
 
     private var profileCache: [String: KeyMapProfile] = [:]
 
-    private init() {
+    private let searchDirectories: [(path: String, source: KeyMapPresetSource)]?
+
+    init(searchDirectories: [(path: String, source: KeyMapPresetSource)]? = nil) {
+        self.searchDirectories = searchDirectories
         refreshPresets()
     }
 
@@ -62,7 +65,7 @@ public final class KeyMapManager: ObservableObject {
         var presets: [KeyMapPreset] = []
         var seenFileNames = Set<String>()
 
-        for (dir, source) in resolveSearchDirectories() {
+        for (dir, source) in searchDirectories ?? resolveSearchDirectories() {
             guard FileManager.default.fileExists(atPath: dir) else { continue }
             do {
                 let files = try FileManager.default.contentsOfDirectory(atPath: dir)

@@ -150,39 +150,37 @@ struct ADBDeviceAndSocketTests {
 
     @Test("Concurrent ECONNREFUSED coalesces into a single start-server call")
     func concurrentECONNREFUSEDCoalesces() async throws {
-        let probeServer = try await MockADBTCPServer { _ in }
-        let freePort = probeServer.port
-        probeServer.stop()
-        try await Task.sleep(nanoseconds: 80_000_000)
-
-        let endpoint = try ADBServerEndpoint(host: "127.0.0.1", port: freePort)
-
+        // Keep the real retry listener bound throughout. Inject just the first
+        // refusal instead of racing other tests to re-bind a released port.
+        let server = try await MockADBTCPServer { conn in
+            Task {
+                defer { conn.close() }
+                guard try await conn.readHostRequest() == "host:devices-l" else { return }
+                let reply = MockADBTCPServer.MockConnection.hostFrame("abc device transport_id:1\n")
+                try await conn.send(Data("OKAY".utf8) + reply)
+            }
+        }
+        defer { server.stop() }
+        let endpoint = try ADBServerEndpoint(port: server.port)
         actor Counter {
             var count = 0
-            var activeServer: MockADBTCPServer?
-            func incrementAndStartServer(port: UInt16) async throws {
+            var attempts = 0
+            func start() async throws {
                 count += 1
-                try await Task.sleep(nanoseconds: 120_000_000)
-                activeServer = try await MockADBTCPServer(port: port) { conn in
-                    Task {
-                        defer { conn.close() }
-                        let req = try await conn.readHostRequest()
-                        if req == "host:devices-l" {
-                            let response = Data("OKAY".utf8) + MockADBTCPServer.MockConnection.hostFrame("abc device transport_id:1\n")
-                            try await conn.send(response)
-                        }
-                    }
+                let deadline = ContinuousClock.now + .seconds(2)
+                while attempts < 5 {
+                    guard .now < deadline else { throw POSIXError(.ETIMEDOUT) }
+                    try await Task.sleep(for: .milliseconds(5))
                 }
+                try await Task.sleep(for: .milliseconds(50))
             }
-            func cleanup() {
-                activeServer?.stop()
+            func refuse() throws {
+                attempts += 1
+                throw POSIXError(.ECONNREFUSED)
             }
         }
-
         let counter = Counter()
-        let starter = ADBServerStarter { ep in
-            try await counter.incrementAndStartServer(port: ep.port)
-        }
+        let starter = ADBServerStarter { _ in try await counter.start() }
 
         let results = try await withThrowingTaskGroup(of: (Int, Bool).self) { group in
             for _ in 0..<5 {
@@ -190,7 +188,8 @@ struct ADBDeviceAndSocketTests {
                     let (conn, didStart) = try await ADBSocketConnection.connectWithAutoStart(
                         endpoint: endpoint,
                         starter: starter,
-                        timeout: 2.0
+                        timeout: 2.0,
+                        firstAttempt: { _, _ in try await counter.refuse() }
                     )
                     defer { conn.close() }
                     let devices = try await conn.listDevicesLong()
@@ -205,7 +204,7 @@ struct ADBDeviceAndSocketTests {
             return out
         }
 
-        await counter.cleanup()
+        #expect(await counter.attempts == 5)
 
         let startCount = await counter.count
         #expect(startCount == 1)

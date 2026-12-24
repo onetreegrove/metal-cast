@@ -104,8 +104,8 @@ final class MockADBTCPServer: @unchecked Sendable {
 
     init(port: UInt16 = 0, handler: @escaping ConnectionHandler) async throws {
         let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
         let nwPort: NWEndpoint.Port = port == 0 ? .any : NWEndpoint.Port(rawValue: port)!
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
         let listener = try NWListener(using: params, on: nwPort)
         let listenerQueue = DispatchQueue(label: "com.metalcast.mock.adb.server")
         self.listener = listener

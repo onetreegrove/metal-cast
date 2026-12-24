@@ -168,9 +168,17 @@ public final class ADBSocketConnection: @unchecked Sendable {
         starter: ADBServerStarter = .shared,
         timeout: TimeInterval = defaultHandshakeTimeout
     ) async throws -> (connection: ADBSocketConnection, didStartServer: Bool) {
+        try await connectWithAutoStart(endpoint: endpoint, starter: starter, timeout: timeout,
+            firstAttempt: { try await $0.connect(timeout: $1) })
+    }
+
+    static func connectWithAutoStart(
+        endpoint: ADBServerEndpoint, starter: ADBServerStarter, timeout: TimeInterval,
+        firstAttempt: @Sendable (ADBSocketConnection, TimeInterval) async throws -> Void
+    ) async throws -> (connection: ADBSocketConnection, didStartServer: Bool) {
         let first = ADBSocketConnection(endpoint: endpoint)
         do {
-            try await first.connect(timeout: timeout)
+            try await firstAttempt(first, timeout)
             return (first, false)
         } catch let error as POSIXError where error.code == .ECONNREFUSED {
             first.close()
