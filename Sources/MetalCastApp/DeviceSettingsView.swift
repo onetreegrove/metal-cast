@@ -94,7 +94,8 @@ struct ProjectionTargetEditor: View {
         return library.resolve(link, muMu: isMuMu)
     }
 
-    private var effective: ProjectionValues { baseline.merging(draft.link.custom) }
+    private var effective: ProjectionValues { library.resolve(draft.link, muMu: isMuMu) }
+    private var bindingIssue: String? { library.bindingIssue(draft.link, muMu: isMuMu) }
 
     private func edit(_ change: (inout TargetDraft) -> Void) {
         var next = draft
@@ -111,7 +112,7 @@ struct ProjectionTargetEditor: View {
         let follow = "跟随全局 · " + inheritedName
         let automatic = isMuMu ? library.muMuDailyID.flatMap { library.profile($0) }.map { "自动 · " + $0.name } : nil
         let inherited = draft.link.followsGlobal == true ? follow : (automatic ?? follow)
-        let name = draft.link.profileID.map { library.profile($0)?.name ?? "方案已删除，请重新选择" } ?? inherited
+        let name = draft.link.unreadable ? "请重新选择投屏方案" : draft.link.profileID.map { library.profile($0)?.name ?? "方案已删除，请重新选择" } ?? inherited
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Button { picking.toggle() } label: {
@@ -149,6 +150,9 @@ struct ProjectionTargetEditor: View {
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("另存为方案或恢复跟随")
             }
+            if let bindingIssue {
+                Text(bindingIssue).font(.caption).foregroundStyle(MCTheme.warning)
+            }
             if draft.link.legacy {
                 Text("旧版独立值已保留，可通过更多菜单将相同项恢复跟随。").font(.caption).foregroundStyle(MCTheme.warning)
             }
@@ -160,7 +164,7 @@ struct ProjectionTargetEditor: View {
             }.font(.callout)
             ProjectionFieldsView(base: baseline, patch: Binding(get: { draft.link.custom }, set: { value in
                 edit { $0.link.custom = value }
-            }), source: "方案", protected: draft.protected, encoders: session.videoEncoders[device.id],
+            }), source: "方案", protected: draft.protected || bindingIssue != nil, encoders: session.videoEncoders[device.id],
                 usesMuMuPacing: isMuMu, wireless: device.isRemoteVideoTransport)
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(MCTheme.warning) }
             if !validTarget { Text("设备状态已变化，请刷新后重新打开设置。").font(.caption).foregroundStyle(MCTheme.warning) }
@@ -196,14 +200,14 @@ struct ProjectionTargetEditor: View {
             Spacer(minLength: 0)
             if let mirror {
                 Button("保存并重连…") { launch(mirror) }
-                    .disabled(!mirror.isStreaming || !validTarget || effective.validationError != nil)
+                    .disabled(!mirror.isStreaming || !validTarget || bindingIssue != nil || effective.validationError != nil)
                     .buttonStyle(MCButtonStyle(.secondary, compact: true))
             }
             Button("放弃") { cancel() }
                 .buttonStyle(MCButtonStyle(.secondary, compact: true)).disabled(!dirty)
             Button("保存更改") {
                 _ = save()
-            }.keyboardShortcut("s").disabled(!dirty || !validTarget || effective.validationError != nil)
+            }.keyboardShortcut("s").disabled(!dirty || !validTarget || bindingIssue != nil || effective.validationError != nil)
                 .buttonStyle(MCButtonStyle(.primary, compact: true))
         }
     }
@@ -216,7 +220,7 @@ struct ProjectionTargetEditor: View {
     }
 
     private func choose(_ id: UUID?, global: Bool) {
-        guard id != draft.link.profileID || global != (draft.link.followsGlobal == true) else { return }
+        guard draft.link.unreadable || id != draft.link.profileID || global != (draft.link.followsGlobal == true) else { return }
         var clear = false
         if draft.link.custom.count > 0 {
             let alert = NSAlert()
@@ -230,7 +234,7 @@ struct ProjectionTargetEditor: View {
             clear = result == .alertSecondButtonReturn
         }
         edit {
-            if clear { $0.link = .init() }
+            if clear || $0.link.unreadable { $0.link = .init() }
             $0.link.profileID = id
             $0.link.followsGlobal = global ? true : nil
         }
@@ -270,7 +274,7 @@ struct ProjectionTargetEditor: View {
     private func save(reconnecting: MirrorSession? = nil) -> Bool {
         guard dirty else { return validTarget && saved == original }
         let old = session.projectionSnapshot()
-        guard validTarget, saved == original, effective.validationError == nil,
+        guard validTarget, saved == original, bindingIssue == nil, effective.validationError == nil,
               draft.link.profileID == nil || old.library.profile(draft.link.profileID) != nil else {
             error = "配置、方案或设备已变化，请放弃草稿后重试。"; return false
         }
@@ -458,7 +462,7 @@ private struct ProjectionChooser: View {
     }
 
     private func option(_ name: String, _ id: UUID?, _ summary: String?, badge: String? = nil, global: Bool = false) -> some View {
-        let isSelected = id == selected.profileID && (automatic == nil || global == (selected.followsGlobal == true))
+        let isSelected = !selected.unreadable && id == selected.profileID && (automatic == nil || global == (selected.followsGlobal == true))
         return ProjectionChooserRow(
             name: name,
             summary: summary,

@@ -386,6 +386,7 @@ public actor ADBFileService: ADBFileServicing {
             if source.kind == .directory {
                 let folder = try ADBPathUtils.buildRemotePath(physicalRoot: bound.physicalRoot,
                                                              components: directory + [source.rawNameBytes])
+                try await ledgerStore.requireWritable()
                 let entries = await ledgerStore.entries()
                 guard !entries.contains(where: {
                     $0.serial == sessionId.serial && $0.endpoint == sessionId.endpoint &&
@@ -434,6 +435,7 @@ public actor ADBFileService: ADBFileServicing {
         targetComponents: [Data],
         items: [ADBUploadPlanItem]
     ) async throws -> [UUID] {
+        try await ledgerStore.requireWritable()
         guard let bound = sessions[sessionId] else {
             throw ADBFileError.sessionInvalidated
         }
@@ -716,6 +718,7 @@ public actor ADBFileService: ADBFileServicing {
     }
 
     public func retryLedgerCleanup(entryId: UUID) async throws {
+        try await ledgerStore.requireWritable()
         guard let entry = await ledgerStore.entry(id: entryId) else { return }
         guard !isActiveInFlightLedgerEntry(entry) else {
             throw ADBFileError.operationUnconfirmed("该记录对应上传任务正在进行中，无法清理暂存目录")
@@ -739,6 +742,7 @@ public actor ADBFileService: ADBFileServicing {
     }
 
     public func verifyPendingLedgerEntry(entryId: UUID) async throws -> ADBPendingVerifyResult? {
+        try await ledgerStore.requireWritable()
         guard let entry = await ledgerStore.entry(id: entryId) else {
             return nil
         }

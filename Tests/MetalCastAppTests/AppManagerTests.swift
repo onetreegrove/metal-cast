@@ -323,4 +323,29 @@ struct AppManagerTests {
         await panel.confirmConflictSheet(globalResolution: .keepBoth)
         #expect(panel.bannerMessage?.contains("目标目录") == true)
     }
+
+    @Test("A damaged ledger shows a warning and blocks uploads without disabling ordinary file selection")
+    func ledgerStatusInFilePanel() async throws {
+        try await withManager { _, _, dir in
+            let url = dir.appendingPathComponent("broken.json")
+            try Data("invalid".utf8).write(to: url)
+            let service = ADBFileService(ledgerURL: url)
+            let panel = FileManagerViewModel(device: a, fileService: service)
+            let id = ADBFileSessionID(endpoint: try ADBServerEndpoint(port: 1), serverGeneration: 1,
+                                      transportId: "42", serial: a.serial)
+            panel.sessionSnapshot = ADBFileSessionSnapshot(
+                sessionId: id, deviceName: a.serial, isWifi: false, physicalRoot: "/sdcard",
+                capabilities: .init(features: ["shell_v2"], commitMode: .mvNoClobberNoTarget), initialComponents: [])
+            panel.viewState = .normal
+            await panel.loadLedgerStatus()
+            #expect(panel.ledgerBlocked && !panel.canUpload)
+            #expect(panel.ledgerNotice?.contains("暂停上传") == true)
+            let entry = ADBRemoteEntry(rawNameBytes: Data("one".utf8), displayName: "one",
+                isLosslessUTF8: true, kind: .regular, size: 10, isSizeReliable: true, mtime: nil)
+            panel.rawEntries = [entry]
+            await panel.waitForSorting()
+            panel.selectedEntryIds = [entry.id]
+            #expect(panel.canDownloadOrDeleteSelection)
+        }
+    }
 }

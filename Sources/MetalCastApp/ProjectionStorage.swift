@@ -49,13 +49,16 @@ extension MirrorPreferenceStore {
     static let libraryKey = "MetalCast.ProjectionLibrary.v3"
     static let legacyLibraryKey = "MetalCast.ProjectionLibrary.v2"
     static let backupKey = "MetalCast.ProjectionBackup.v1"
+    static let recoveryPrefix = "MetalCast.ProjectionRecovery."
     static let protectionPrefix = "MetalCast.ProjectionProtection.v2."
 
     func library() -> ProjectionLibrary {
-        let current = defaults.data(forKey: Self.libraryKey)
-        guard let data = current ?? defaults.data(forKey: Self.legacyLibraryKey) else { return migrateProfiles() }
+        let current = defaults.object(forKey: Self.libraryKey)
+        guard let stored = current ?? defaults.object(forKey: Self.legacyLibraryKey) else { return migrateProfiles() }
         // Never overwrite a damaged library or silently enable input.
-        guard var decoded = try? JSONDecoder().decode(ProjectionLibrary.self, from: data) else {
+        guard let data = stored as? Data,
+              var decoded = try? JSONDecoder().decode(ProjectionLibrary.self, from: data),
+              Set(decoded.profiles.map(\.id)).count == decoded.profiles.count else {
             return ProjectionLibrary(legacyProtection: true, unreadable: true)
         }
         // Persist new IDs once in v3, leaving the original v2 app profiles intact.
@@ -115,16 +118,23 @@ extension MirrorPreferenceStore {
     }
 
     func deviceLink(_ serial: String) -> ProjectionLink {
-        guard let data = defaults.data(forKey: deviceKey(serial)) else { return .init() }
+        guard let stored = defaults.object(forKey: deviceKey(serial)) else { return .init() }
+        guard let data = stored as? Data else { return .init(unreadable: true) }
         let decoder = JSONDecoder()
         if let link = try? decoder.decode(ProjectionLink.self, from: data) { return link }
         if let full = try? decoder.decode(MirrorLaunchOptions.self, from: data) {
             return .init(custom: .full(full), legacy: true)
         }
-        return .init()
+        return .init(unreadable: true)
+    }
+
+    func bindingIssue(for device: ADBDevice) -> String? {
+        library().bindingIssue(deviceLink(device.serial), muMu: muMuDevices[device.id] != nil)
     }
 
     func saveLink(_ link: ProjectionLink, serial: String) {
+        guard !link.unreadable,
+              library().bindingIssue(deviceLink(serial), muMu: muMuDevices.values.contains(serial)) == nil else { return }
         let key = deviceKey(serial)
         if link.isEmpty { defaults.removeObject(forKey: key) }
         else if let data = try? JSONEncoder().encode(link) { defaults.set(data, forKey: key) }
@@ -147,8 +157,10 @@ extension MirrorPreferenceStore {
 
     func load(for device: ADBDevice?, ignoringOverrides: Bool = false) -> MirrorLaunchOptions {
         let library = library()
-        let link = ignoringOverrides ? ProjectionLink() : device.map { deviceLink($0.serial) } ?? .init()
-        let values = library.resolve(link, muMu: device.map { muMuDevices[$0.id] != nil } ?? false)
+        let saved = device.map { deviceLink($0.serial) } ?? .init()
+        let muMu = device.map { muMuDevices[$0.id] != nil } ?? false
+        let link = ignoringOverrides && library.bindingIssue(saved, muMu: muMu) == nil ? ProjectionLink() : saved
+        let values = library.resolve(link, muMu: muMu)
         return values.fullOptions(protected: device.map { protected($0.serial) } ?? false)
     }
 
@@ -163,7 +175,7 @@ extension MirrorPreferenceStore {
 
     func save(_ options: MirrorLaunchOptions, for device: ADBDevice?) {
         guard let device else { replaceDefault(.full(options)); return }
-        _ = library()
+        guard bindingIssue(for: device) == nil else { return }
         setProtection(options.readOnlyMode, serial: device.serial)
         var values = ProjectionValues.full(options)
         values.readOnly = false
@@ -197,9 +209,21 @@ extension MirrorPreferenceStore {
         var changes: [(String, Data?)] = []
         for serial in Set(state.links.keys).union(old.links.keys) where state.links[serial] != old.links[serial] {
             let link = state.links[serial] ?? .init()
+            if let issue = state.library.bindingIssue(link, muMu: state.muMuSerials.contains(serial)) {
+                throw ADBError.commandFailed(issue)
+            }
             changes.append((serial, link.isEmpty ? nil : try encoder.encode(link)))
         }
         for (serial, data) in changes {
+            // Only an explicit, validated replacement may supersede a damaged binding.
+            if let prior = old.links[serial],
+               old.library.bindingIssue(prior, muMu: old.muMuSerials.contains(serial)) != nil,
+               let raw = defaults.object(forKey: deviceKey(serial)) {
+                let key = Self.recoveryPrefix + serial
+                var copies = defaults.dictionary(forKey: key) ?? [:]
+                copies[UUID().uuidString] = raw
+                defaults.set(copies, forKey: key)
+            }
             defaults.set(data, forKey: deviceKey(serial))
         }
         for (serial, allowed) in state.protection where old.protection[serial] != allowed {

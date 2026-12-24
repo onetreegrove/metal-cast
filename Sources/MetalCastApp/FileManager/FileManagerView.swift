@@ -199,7 +199,7 @@ public struct FileManagerView: View {
 
     @ViewBuilder
     private var bannerArea: some View {
-        let notices = activeCapabilityNotices
+        let notices = viewModel.ledgerNotice ?? activeCapabilityNotices
         if let msg = viewModel.bannerMessage ?? notices {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
@@ -209,8 +209,13 @@ public struct FileManagerView: View {
                     Text(msg)
                         .font(.system(size: 12))
                         .foregroundColor(MCTheme.warning)
-                        .lineLimit(2)
+                        .lineLimit(3)
+                        .help(msg)
                     Spacer()
+                    if viewModel.ledgerNotice != nil && viewModel.bannerMessage == nil {
+                        Button("打开账本目录") { viewModel.showLedgerFolder() }
+                            .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                    }
                     if viewModel.bannerMessage != nil {
                         Button("关闭") {
                             viewModel.bannerMessage = nil
@@ -651,6 +656,7 @@ public struct FileManagerView: View {
                                 }
                                 .buttonStyle(MCButtonStyle(.ghost, compact: true))
                             }
+                            .disabled(viewModel.ledgerBlocked)
                         }
                     }
                 }

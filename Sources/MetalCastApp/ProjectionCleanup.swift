@@ -47,7 +47,7 @@ struct ProjectionCleanupPlan {
 /// Only enumerate our own per-device preferences. Never delete by matching a serial prefix.
 extension MirrorPreferenceStore {
     static let aliasPrefix = "MetalCast.CopyAlias."
-    private static let devicePrefixes = [fullPrefix + "device.", protectionPrefix, DeviceHistoryStore.prefix]
+    private static let devicePrefixes = [fullPrefix + "device.", protectionPrefix, recoveryPrefix, DeviceHistoryStore.prefix]
 
     private static func aliasSerial(_ key: String) -> String? {
         guard key.hasPrefix(aliasPrefix),
@@ -92,6 +92,7 @@ extension MirrorPreferenceStore {
     func cleanupDetail(serial: String, values: [String: Any]) -> String {
         var parts: [String] = []
         if values[deviceKey(serial)] != nil { parts.append("投屏设置") }
+        if values[Self.recoveryPrefix + serial] != nil { parts.append("异常配置备份") }
         if values[Self.protectionPrefix + serial] != nil { parts.append("只读设置") }
         if MirrorLayoutKey.all.contains(where: { $0 != MirrorLayoutKey.pinnedApps && values[$0 + "." + serial] != nil }) {
             parts.append("窗口布局")

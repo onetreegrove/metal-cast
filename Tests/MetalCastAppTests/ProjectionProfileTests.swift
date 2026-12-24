@@ -427,3 +427,137 @@ extension ProjectionProfileTests {
         #expect(window.delegate === original)
     }
 }
+
+extension ProjectionProfileTests {
+    @Test("An unreadable per-device binding or missing profile cannot grant control")
+    func damagedProjectionBinding() async throws {
+        try await isolated { store in
+            let original = store.snapshot()
+            var setup = original
+            let profile = ProjectionProfile(name: "只读测试", values: .init(readOnly: true))
+            let inserted = setup.library.put(profile)
+            try #require(inserted)
+            setup.links[a.serial] = .init(profileID: profile.id)
+            try store.persist(setup, from: original)
+            try #require(store.load(for: a).readOnlyMode)
+            let raw = try #require(store.defaults.data(forKey: store.deviceKey(a.serial)))
+            let broken = Data(raw.dropLast(3))
+            store.defaults.set(broken, forKey: store.deviceKey(a.serial))
+            #expect(store.load(for: a).readOnlyMode)
+            #expect(!store.load(for: a).clipboardAllowed)
+            #expect(store.snapshot().effective(a.serial).readOnly == true)
+            #expect(!store.load(for: b).readOnlyMode)
+            store.save(MirrorLaunchOptions(), for: a)
+            #expect(store.defaults.data(forKey: store.deviceKey(a.serial)) == broken)
+
+            store.defaults.set(raw, forKey: store.deviceKey(a.serial))
+            store.defaults.set(try JSONEncoder().encode(original.library), forKey: MirrorPreferenceStore.libraryKey)
+            #expect(store.load(for: a).readOnlyMode)
+            #expect(store.snapshot().effective(a.serial).readOnly == true)
+            let session = SessionManager(defaults: store.defaults) { _ in }
+            session.applyDeviceList([a, b], generation: 1)
+            #expect(session.isReadOnly(a))
+            #expect(!session.isReadOnly(b))
+            await session.stopAllAndAwaitCleanup()
+        }
+    }
+}
+
+extension ProjectionProfileTests {
+    @Test("A broken binding stops only its running session and requires an explicit replacement")
+    func recoverBinding() async throws {
+        try await isolated { store in
+            let manager = SessionManager(defaults: store.defaults) { _ in }
+            manager.applyDeviceList([a, b], generation: 1)
+            manager.selectedDevice = a
+            manager.startOrFocus(device: a)
+            manager.startOrFocus(device: b)
+            let active = try #require(manager.session(for: a))
+            let other = try #require(manager.session(for: b))
+            let bad = Data("invalid".utf8)
+            store.defaults.set(bad, forKey: store.deviceKey(a.serial))
+            manager.refreshProjectionSettings()
+            #expect(!active.isCurrent && other.isCurrent)
+            #expect(manager.options.readOnlyMode && !manager.options.clipboardAllowed)
+            manager.options.readOnlyMode = false
+            #expect(manager.options.readOnlyMode)
+            #expect(!manager.updateFullOptions(nil, for: a) { _ in true })
+            #expect(store.defaults.data(forKey: store.deviceKey(a.serial)) == bad)
+
+            let before = manager.projectionSnapshot()
+            var unrelated = before
+            unrelated.links[b.serial] = .init(custom: .init(fps: 24))
+            try #require(manager.commitProjection(unrelated, from: before) { _ in true })
+            #expect(store.defaults.data(forKey: store.deviceKey(a.serial)) == bad)
+            let current = manager.projectionSnapshot()
+            var repaired = current
+            repaired.links[a.serial] = .init(profileID: current.library.defaultProfileID)
+            #expect(!manager.commitProjection(repaired, from: current) { _ in false })
+            #expect(manager.isReadOnly(a))
+            #expect(manager.commitProjection(repaired, from: current) { _ in true })
+            #expect(!manager.isReadOnly(a) && other.isCurrent)
+            let backupKey = MirrorPreferenceStore.recoveryPrefix + a.serial
+            let backups = try #require(store.defaults.dictionary(forKey: backupKey))
+            #expect(backups.count == 1 && backups.values.first as? Data == bad)
+            #expect(store.deviceKeys(serial: a.serial).contains(backupKey))
+            await manager.stopAllAndAwaitCleanup()
+        }
+    }
+
+    @Test("A missing profile cannot be overridden by explicit control, and a valid repair keeps device protection")
+    func missingProfileProtection() async throws {
+        try await isolated { store in
+            let link = ProjectionLink(profileID: UUID(), custom: .init(readOnly: false, sync: true))
+            store.saveLink(link, serial: a.serial)
+            #expect(store.load(for: a).readOnlyMode)
+            #expect(store.load(for: a, ignoringOverrides: true).readOnlyMode)
+            #expect(!store.load(for: a).clipboardAllowed)
+            #expect(store.bindingIssue(for: a) != nil)
+            store.setProtection(true, serial: a.serial)
+            let old = store.snapshot()
+            var invalid = old
+            invalid.links[a.serial]?.custom.fps = 15
+            #expect(throws: ADBError.self) { try store.persist(invalid, from: old) }
+            #expect(store.deviceLink(a.serial) == link)
+            var repaired = old
+            repaired.links[a.serial] = .init()
+            try store.persist(repaired, from: old)
+            #expect(store.bindingIssue(for: a) == nil)
+            #expect(store.load(for: a).readOnlyMode && store.protected(a.serial))
+        }
+    }
+
+    @Test("Dangling automatic and default IDs protect only devices relying on them")
+    func missingInheritedProfiles() async throws {
+        try await isolated { store in
+            var library = store.library()
+            let explicit = ProjectionLink(profileID: library.defaultProfileID)
+            library.muMuDailyID = UUID()
+            #expect(library.resolve(.init(), muMu: true).readOnly == true)
+            #expect(library.resolve(.init(followsGlobal: true), muMu: true).readOnly == false)
+            library.defaultProfileID = UUID()
+            #expect(library.resolve(.init()).readOnly == true)
+            #expect(library.resolve(explicit).readOnly == false)
+            library.defaultProfileID = nil
+            #expect(library.resolve(.init()).readOnly == true)
+            #expect(ProjectionLibrary().resolve(.init()).readOnly == false)
+        }
+    }
+
+    @Test("Unexpected storage types and partial library data are preserved, never treated as new settings")
+    func invalidStoredTypes() async throws {
+        try await isolated { store in
+            _ = store.library()
+            store.defaults.set("invalid", forKey: store.deviceKey(a.serial))
+            #expect(store.load(for: a).readOnlyMode)
+            #expect(store.defaults.string(forKey: store.deviceKey(a.serial)) == "invalid")
+            store.defaults.set("invalid", forKey: MirrorPreferenceStore.libraryKey)
+            #expect(store.load(for: b).readOnlyMode)
+            #expect(store.defaults.string(forKey: MirrorPreferenceStore.libraryKey) == "invalid")
+            let incomplete = Data("{}".utf8)
+            store.defaults.set(incomplete, forKey: MirrorPreferenceStore.libraryKey)
+            #expect(store.load(for: b).readOnlyMode)
+            #expect(store.defaults.data(forKey: MirrorPreferenceStore.libraryKey) == incomplete)
+        }
+    }
+}

@@ -3,7 +3,11 @@ import Foundation
 /// Atomically persists unfinished staging upload records (`~/Library/Application Support/MetalCast/file-transfer-ledger.json`).
 public actor ADBLedgerStore {
     public let fileURL: URL
-    private var ledger: ADBLedgerFile
+    private var ledger = ADBLedgerFile()
+    private var persistedData: Data?
+    private var blockedReason: String?
+    public private(set) var recoveryNotice: String?
+    public var isWriteBlocked: Bool { blockedReason != nil }
 
     private static let encoder: JSONEncoder = {
         let enc = JSONEncoder()
@@ -18,7 +22,11 @@ public actor ADBLedgerStore {
         return dec
     }()
 
+    private static let offlineLedgerURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MetalCast-tests-\(UUID())").appendingPathComponent("file-transfer-ledger.json")
+
     public static func defaultLedgerURL() -> URL {
+        if ProcessInfo.processInfo.environment["METALCAST_OFFLINE_TESTS"] == "1" { return offlineLedgerURL }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         return appSupport
@@ -28,13 +36,43 @@ public actor ADBLedgerStore {
 
     public init(fileURL: URL = defaultLedgerURL()) {
         self.fileURL = fileURL
-        var loaded = Self.loadFromDisk(url: fileURL)
-        if Self.recoverUnfinished(&loaded) {
-            // Keep the conservative state in memory even if writing back fails.
-            do { try Self.write(loaded, to: fileURL) }
-            catch { print("无法写回上传恢复记录: \(error.localizedDescription)") }
+        do {
+            let primary = try Self.read(fileURL)
+            let backupURL = fileURL.appendingPathExtension("bak")
+            let decoded = try Self.decode(primary)
+            persistedData = primary
+            if let decoded { ledger = decoded }
+
+            let backup = try Self.read(backupURL)
+            guard primary != nil || backup != nil else { return }
+            if decoded == nil {
+                guard let recovered = try Self.decode(backup) else {
+                    throw ADBFileError.operationUnconfirmed("上传账本损坏且没有可用备份，已保留原文件。")
+                }
+                if let primary { try Self.archive(primary, at: fileURL) }
+                ledger = recovered
+                recoveryNotice = "已从备份恢复上传账本。请在「清理账本」中核对未完成的任务。"
+            } else if let backup, backup != primary, try Self.decode(backup) == nil {
+                try Self.archive(backup, at: backupURL)
+            }
+
+            if Self.recoverUnfinished(&ledger) || decoded == nil {
+                let data = try Self.encoder.encode(ledger)
+                try Self.write(data, to: fileURL, replacing: primary)
+                persistedData = data
+            } else if let primary, backup != primary {
+                // Seed the backup for an existing installation before its next upload.
+                try primary.write(to: backupURL, options: .atomic)
+            }
+        } catch {
+            let reason = "无法安全使用上传账本，已暂停上传和账本操作。\(error.localizedDescription) 请检查账本目录，修复后重新启动。"
+            blockedReason = reason
+            recoveryNotice = reason
         }
-        self.ledger = loaded
+    }
+
+    public func requireWritable() throws {
+        if let blockedReason { throw ADBFileError.operationUnconfirmed(blockedReason) }
     }
 
     public func entries() -> [ADBLedgerEntry] {
@@ -131,21 +169,52 @@ public actor ADBLedgerStore {
     }
 
     public func persist() throws {
-        try Self.write(ledger, to: fileURL)
-    }
-
-    private static func write(_ ledger: ADBLedgerFile, to fileURL: URL) throws {
-        let parent = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try requireWritable()
         let data = try Self.encoder.encode(ledger)
-        try data.write(to: fileURL, options: .atomic)
+        try Self.write(data, to: fileURL, replacing: persistedData)
+        persistedData = data
     }
 
-    private static func loadFromDisk(url: URL) -> ADBLedgerFile {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? decoder.decode(ADBLedgerFile.self, from: data) else {
-            return ADBLedgerFile(schemaVersion: 1, entries: [])
+    private static func write(_ data: Data, to url: URL, replacing previous: Data?) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // A running instance must not overwrite a damaged or externally replaced ledger.
+        guard try read(url) == previous else {
+            throw ADBFileError.operationUnconfirmed("上传账本已在外部更改，请重启后核对恢复记录")
         }
-        return decoded
+        let backupURL = url.appendingPathExtension("bak")
+        let previousBackup = try read(backupURL)
+        // Stage the same snapshot in the backup first. The primary remains authoritative
+        // until its atomic replacement succeeds, so callers never send an unrecorded command.
+        try data.write(to: backupURL, options: .atomic)
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // During recovery the old primary may be corrupt. Restore only the actual backup.
+            if let previousBackup { try? previousBackup.write(to: backupURL, options: .atomic) }
+            else { try? FileManager.default.removeItem(at: backupURL) }
+            throw error
+        }
+    }
+
+    private static func read(_ url: URL) throws -> Data? {
+        do { return try Data(contentsOf: url) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    }
+
+    private struct Header: Decodable { let schemaVersion: Int }
+
+    private static func decode(_ data: Data?) throws -> ADBLedgerFile? {
+        guard let data else { return nil }
+        // Never replace a newer schema with an older application's backup.
+        if let header = try? decoder.decode(Header.self, from: data), header.schemaVersion != 1 {
+            throw ADBFileError.operationUnconfirmed("不支持的上传账本版本 \(header.schemaVersion)，请使用匹配的应用版本。")
+        }
+        guard let ledger = try? decoder.decode(ADBLedgerFile.self, from: data),
+              Set(ledger.entries.map(\.id)).count == ledger.entries.count else { return nil }
+        return ledger
+    }
+
+    private static func archive(_ bytes: Data, at url: URL) throws {
+        try bytes.write(to: url.appendingPathExtension("corrupt-\(UUID())"), options: .withoutOverwriting)
     }
 }

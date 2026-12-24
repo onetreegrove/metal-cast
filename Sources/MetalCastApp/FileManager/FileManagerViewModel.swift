@@ -151,6 +151,20 @@ public final class FileManagerViewModel: ObservableObject {
     @Published public var isDrawerOpen: Bool = false
     @Published public var drawerTab: DrawerTab = .tasks
     @Published public var bannerMessage: String?
+    @Published private(set) var ledgerNotice: String?
+    @Published private(set) var ledgerBlocked = false
+
+    func showLedgerFolder() {
+        Task {
+            let url = await fileService.ledgerStore.fileURL
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
+    }
+
+    func loadLedgerStatus() async {
+        ledgerNotice = await fileService.ledgerStore.recoveryNotice
+        ledgerBlocked = await fileService.ledgerStore.isWriteBlocked
+    }
 
     @Published public var activeSheet: ActiveSheet?
     @Published private(set) var editingName = false { didSet { checkIdle() } }
@@ -315,7 +329,7 @@ public final class FileManagerViewModel: ObservableObject {
     }
 
     public var canUpload: Bool {
-        guard !isSessionBlocked, let snap = sessionSnapshot else { return false }
+        guard !ledgerBlocked, !isSessionBlocked, let snap = sessionSnapshot else { return false }
         switch viewState {
         case .normal, .empty:
             return !snap.commitModeProbed || snap.capabilities.commitMode != .unsupported
@@ -359,6 +373,7 @@ public final class FileManagerViewModel: ObservableObject {
             self.activeSheet = nil
             self.viewState = .loading
             self.bannerMessage = nil
+            await self.loadLedgerStatus()
             self.ledgerEntries = await self.fileService.actionableLedgerEntries(serial: self.boundDevice.serial)
             self.globalActiveTransferSlots = await self.fileService.activeTransferSlotCount()
             if !self.ledgerEntries.isEmpty {

@@ -42,7 +42,10 @@ struct RegressionTests {
     @Test("Cold start converts interrupted commits to verification, never cleanup")
     func interruptedCommit() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: url.appendingPathExtension("bak"))
+        }
         let endpoint = try ADBServerEndpoint()
         let entry = ADBLedgerEntry(taskId: UUID(), endpoint: endpoint, serial: "A", transportId: "1",
             serverGeneration: 1, targetParentPhysicalPath: "/storage/emulated/0/Download",

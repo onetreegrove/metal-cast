@@ -37,6 +37,12 @@ public final class SessionManager: ObservableObject {
     @Published var options: MirrorLaunchOptions {
         didSet {
             guard !loadingOptions, oldValue != options, let device = selectedDevice else { return }
+            if let issue = preferences.bindingIssue(for: device) {
+                statusMessage = issue
+                options = preferences.load(for: device)
+                reconcileRunningSessions(on: device, with: options)
+                return
+            }
             var link = preferences.deviceLink(device.serial)
             var patch = ProjectionValues.full(options).differing(from: .full(oldValue))
             if options.qualityPreset != .custom && options.qualityPreset != oldValue.qualityPreset {
@@ -201,7 +207,7 @@ public final class SessionManager: ObservableObject {
     @discardableResult
     func updateFullOptions(_ override: MirrorLaunchOptions?, for device: ADBDevice,
                            confirm: ([MirrorSession]) -> Bool) -> Bool {
-        guard selectedDevice?.id == device.id else { return false }
+        guard selectedDevice?.id == device.id, preferences.bindingIssue(for: device) == nil else { return false }
         let target = override ?? preferences.load(for: device, ignoringOverrides: true)
         let previous = options
         let expectedGeneration = generation
@@ -232,7 +238,12 @@ public final class SessionManager: ObservableObject {
         loadingOptions = false
         syncTaskPanels()
         for mirror in orderedSessions where mirror.isCurrent {
-            mirror.applyLiveOptions(preferences.load(for: mirror.device))
+            let target = preferences.load(for: mirror.device)
+            if needsStop(mirror, for: target) {
+                mirror.stop()
+            } else {
+                mirror.applyLiveOptions(target)
+            }
         }
     }
 
@@ -581,6 +592,7 @@ public final class SessionManager: ObservableObject {
             return
         }
         var settings = preferences.load(for: device)
+        if let issue = preferences.bindingIssue(for: device) { statusMessage = issue }
         if let previous = retry?.previous {
             guard !needsStop(previous, for: settings) else { return }
             settings = previous.options

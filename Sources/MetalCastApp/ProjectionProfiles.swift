@@ -187,7 +187,10 @@ struct ProjectionLink: Codable, Equatable, Sendable {
     var followsGlobal: Bool?
     var custom = ProjectionValues()
     var legacy = false
-    var isEmpty: Bool { profileID == nil && followsGlobal != true && custom == ProjectionValues() }
+    // Runtime marker only. An absent record follows defaults, an unreadable record never does.
+    var unreadable = false
+    private enum CodingKeys: CodingKey { case profileID, followsGlobal, custom, legacy }
+    var isEmpty: Bool { !unreadable && profileID == nil && followsGlobal != true && custom == ProjectionValues() }
 }
 
 struct ProjectionProfile: Identifiable, Codable, Equatable {
@@ -228,7 +231,7 @@ struct ProjectionLibrary: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let all = try c.decodeIfPresent([ProjectionProfile].self, forKey: .profiles) ?? []
+        let all = try c.decode([ProjectionProfile].self, forKey: .profiles)
         profiles = all.filter { $0.mode == "full" }
         // dev encoded `[ProjectionMode: UUID]` as a flat alternating JSON array
         // `["app", "<uuid>", "full", "<uuid>"]`, while v3 writes `{"full": "<uuid>"}`.
@@ -281,14 +284,29 @@ struct ProjectionLibrary: Codable, Equatable {
     }
 
     func selectedProfile(_ link: ProjectionLink, muMu: Bool) -> ProjectionProfile? {
-        if let id = link.profileID { return profile(id) ?? profile(nil) }
-        if muMu, link.followsGlobal != true, let id = muMuDailyID, let daily = profile(id) { return daily }
+        if link.unreadable { return nil }
+        if let id = link.profileID { return profile(id) }
+        if muMu, link.followsGlobal != true, let id = muMuDailyID { return profile(id) }
         return profile(nil)
+    }
+
+    func bindingIssue(_ link: ProjectionLink, muMu: Bool = false) -> String? {
+        if unreadable == true { return "投屏方案库无法读取，已保留原始配置并启用只读。" }
+        if link.unreadable { return "设备配置无法读取，当前仅可只读投屏。请重新选择方案或恢复跟随。" }
+        let automatic = muMu && link.followsGlobal != true ? muMuDailyID : nil
+        let requested = link.profileID ?? automatic ?? defaultProfileID
+        if (requested != nil || !profiles.isEmpty) && profile(requested) == nil {
+            return "关联的投屏方案不存在，当前仅可只读投屏。请重新选择方案。"
+        }
+        return nil
     }
 
     func resolve(_ link: ProjectionLink, muMu: Bool = false) -> ProjectionValues {
         let selected = selectedProfile(link, muMu: muMu)
-        return ProjectionValues.base.merging(selected?.values ?? .init()).merging(link.custom)
+        var values = ProjectionValues.base.merging(selected?.values ?? .init()).merging(link.custom)
+        // Apply this last, even when an old override explicitly requested control.
+        if bindingIssue(link, muMu: muMu) != nil { values.readOnly = true }
+        return values
     }
 
     func uniqueName(_ proposed: String) -> String {
