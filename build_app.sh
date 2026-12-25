@@ -47,7 +47,8 @@ if [[ "$PACKAGE" == true ]]; then
 fi
 stage=$(mktemp -d "$OUTPUT_DIR/.build.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-APP_DIR="$stage/$APP_NAME"
+PAYLOAD="$stage/payload"
+APP_DIR="$PAYLOAD/$APP_NAME"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
 
@@ -131,8 +132,10 @@ codesign --verify --deep --strict "$APP_DIR"
 
 if [[ "$PACKAGE" == true ]]; then
     cd "$stage"
-    ditto -c -k --keepParent "$APP_NAME" "$ZIP_NAME"
-    hdiutil create -volname MetalCast -srcfolder "$APP_NAME" -format UDZO "$DMG_NAME"
+    ditto -c -k --keepParent "$APP_DIR" "$ZIP_NAME"
+    # Finder resolves this drop target on the user's Mac. Keep it outside the app and ZIP.
+    ln -s /Applications "$PAYLOAD/Applications"
+    hdiutil create -volname MetalCast -srcfolder "$PAYLOAD" -format UDZO "$DMG_NAME"
     shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
     for file in "$DMG_NAME" "$ZIP_NAME" SHA256SUMS.txt; do
         ln "$file" "$OUTPUT_DIR/$file"

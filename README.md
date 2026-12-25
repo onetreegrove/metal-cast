@@ -7,7 +7,25 @@
 
 [下载 MetalCast v1.2.0-rc.1 预发布版](https://github.com/onetreegrove/metal-cast/releases/tag/v1.2.0-rc.1) · [更新日志](CHANGELOG.md) · [升级与回退](docs/RELEASE.md)
 
-应用仅做本地 ad-hoc 签名，未经 Apple 公证，下载后 macOS 可能阻止打开。
+## 首次打开 MetalCast
+
+当前预发布版仅使用本地签名（ad-hoc），未经 Apple 公证。首次打开时，macOS 可能提示「未打开“MetalCast”」。请先确认安装包来自上方 GitHub 发布页，并核对校验值。
+
+<details>
+<summary>如何核对安装包的 SHA-256 校验值？</summary>
+
+1. 从同一版本的 GitHub 发布页下载 `SHA256SUMS.txt`。
+2. 在「终端」输入 `shasum -a 256`，按一下空格，将下载的 DMG 或 ZIP 文件拖入终端后按回车。
+3. 将输出的校验值与 `SHA256SUMS.txt` 中同名文件的校验值比对。来源不明或校验值不一致时，请停止安装。
+
+</details>
+
+1. 双击打开 DMG，将 **MetalCast** 图标拖到同一窗口的 **Applications（应用程序）** 文件夹图标上。若窗口中没有该图标，或你已解压 ZIP，请将 `MetalCast.app` 拖到访达侧边栏的「应用程序」。
+2. 复制完成后，从「应用程序」中双击打开 MetalCast。如果 macOS 提示 Apple 无法验证 MetalCast 是否包含恶意软件，点 **「完成」**，不要点「移到废纸篓」。
+3. 打开 **「系统设置 → 隐私与安全性」**，向下滚动到「安全性」，在 MetalCast 被阻止的提示旁点 **「仍要打开」**。
+4. 按系统提示完成身份验证，在确认窗口中点 **「打开」**。
+
+**找不到「仍要打开」？** 该按钮仅在尝试打开应用后的一小时内显示。请再次双击 MetalCast，然后返回「隐私与安全性」查看。无需关闭系统安全保护。详见 [Apple 官方说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
 
 ## 核心特性
 

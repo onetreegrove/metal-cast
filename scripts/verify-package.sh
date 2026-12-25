@@ -25,6 +25,15 @@ trap cleanup EXIT
 )
 mounted=true
 
+if [[ ! -L "$work/volume/Applications" || "$(readlink "$work/volume/Applications")" != /Applications ]]; then
+    echo "DMG must contain an Applications link pointing to /Applications" >&2
+    exit 1
+fi
+if [[ -e "$work/zip/Applications" || -L "$work/zip/Applications" ]]; then
+    echo "The Applications link belongs only in the DMG" >&2
+    exit 1
+fi
+
 verify_app() {
     local app="$1" res="$1/Contents/Resources" plist="$1/Contents/Info.plist"
     local bin="$app/Contents/MacOS/MetalCast" result=0
