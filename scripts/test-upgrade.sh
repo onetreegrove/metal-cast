@@ -1,9 +1,15 @@
 #!/bin/bash
-# Read actual v1.1.0 data and decoder in both directions, outside the user's Library.
+# Pin the original v1.1.0 data and decoder independently of mutable release tags.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 legacy=65cb312e12244a32439627fcbd9ae6788ca5ad5a
-[[ "$(git rev-parse 'refs/tags/v1.1.0^{commit}')" == "$legacy" ]]
+if ! git cat-file -e "${legacy}^{commit}" 2>/dev/null; then
+    echo "Missing v1.1.0 upgrade baseline commit $legacy. Use a checkout with full history." >&2
+    if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null)" == true ]]; then
+        echo "For a shallow checkout, run: git fetch --unshallow --no-tags origin" >&2
+    fi
+    exit 1
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/metalcast-upgrade.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 model=Sources/MetalCastApp/KeyMap/KeyMapModel.swift

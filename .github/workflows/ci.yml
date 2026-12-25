@@ -21,8 +21,8 @@ jobs:
           fetch-depth: 0
       - name: Check release guard failures in an isolated repository
         run: bash scripts/test-release.sh
-      - name: Test upgrade and rollback with v1.1.0 keymaps
-        run: bash scripts/test-upgrade.sh
+      - name: Test v1.1.0 upgrade and rollback without tags and reject missing history
+        run: bash scripts/test-upgrade-history.sh
       - name: Test recording on a full temporary disk image
         run: bash scripts/test-full-disk.sh
       # Run every suite before the additional parallel socket and recovery

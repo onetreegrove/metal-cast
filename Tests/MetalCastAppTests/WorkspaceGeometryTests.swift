@@ -30,9 +30,15 @@ struct WorkspaceGeometryTests {
         #expect(!window.isVisible)
         #expect(abs(window.frame.width - stage.frame.width - right - 1) <= 1)
         #expect(abs(window.frame.height - stage.frame.height - 38 - bottom) <= 1)
-        #expect(abs(view.frame.minX - 12) <= 1)
-        #expect(abs(stage.frame.width - view.frame.maxX - 12) <= 1)
         let video = view.inputController.deviceSize
+        // At the minimum window width, height can limit a portrait video. The
+        // spare pixels must then be split evenly instead of stretching the image.
+        let area = stage.bounds.insetBy(dx: 12, dy: 12)
+        let scale = min(area.width / video.width, area.height / video.height)
+        #expect(abs(view.frame.midX - area.midX) <= 1)
+        #expect(abs(view.frame.midY - area.midY) <= 1)
+        #expect(abs(view.frame.width - floor(video.width * scale)) <= 1)
+        #expect(abs(view.frame.height - floor(video.height * scale)) <= 1)
         #expect(abs(view.frame.width - view.frame.height * video.width / video.height) < 3)
         let center = try #require(view.inputController.mapPoint(CGPoint(x: view.bounds.midX, y: view.bounds.midY), in: view.bounds.size))
         #expect(abs(Int(center.x) - Int(video.width / 2)) <= 1)
@@ -55,22 +61,40 @@ struct WorkspaceGeometryTests {
     @Test func portraitFollowsRealAspectAndIgnoresLegacyLandscapeWidth() throws {
         try fixture { manager, defaults in
             defaults.set(440.0, forKey: "MetalCast.Workspace.phoneWidth." + phone.serial)
+            let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 900
+            let targetHeight = min(visible, min(740, max(600, floor(visible * 0.86))))
             let controller = try workspace(manager)
             let window = try #require(controller.window)
             controller.updateResolution(width: 720, height: 1612)
             let portrait = window.frame.size
+            #expect(portrait.height == max(targetHeight, window.minSize.height))
             try checkFit(controller, right: 560)
             controller.updateResolution(width: 360, height: 806)
             #expect(window.frame.size == portrait)
             controller.updateResolution(width: 720, height: 1280)
             try checkFit(controller, right: 560)
-            #expect(window.frame.width > portrait.width && window.frame.height == portrait.height)
+            #expect(window.frame.width > portrait.width)
+            #expect(window.frame.height == max(targetHeight, window.minSize.height))
             controller.updateResolution(width: 1612, height: 720)
             try checkFit(controller, right: 560)
             controller.updateResolution(width: 720, height: 1612)
             #expect(window.frame.size == portrait)
             try checkFit(controller, right: 560)
         }
+    }
+
+    @Test("Short displays preserve the minimum pane width and center height-limited video")
+    func shortDisplayPortrait() {
+        let screen = CGSize(width: 1024, height: 674)
+        let narrow = WorkspaceGeometry(aspect: 720.0 / 1612, rightWidth: 560, bottomHeight: 0,
+                                       collapsed: false, available: screen)
+        let wide = WorkspaceGeometry(aspect: 720.0 / 1280, rightWidth: 560, bottomHeight: 0,
+                                     collapsed: false, available: screen)
+        #expect(narrow.fitted(length: 538).height == 618)
+        #expect(wide.fitted(length: 538).height == 600)
+        let bottom = WorkspaceGeometry(aspect: 720.0 / 1612, rightWidth: 0, bottomHeight: 46,
+                                      collapsed: true, available: screen)
+        #expect(bottom.fitted(length: 538) == CGSize(width: 320, height: 674))
     }
 
     @Test func manualSizesSurviveRotationReopenAndInspectorToggle() throws {
