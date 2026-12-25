@@ -5,11 +5,15 @@
 
 ---
 
-[下载 MetalCast v1.2.0-rc.1 预发布版](https://github.com/onetreegrove/metal-cast/releases/tag/v1.2.0-rc.1) · [更新日志](CHANGELOG.md) · [升级与回退](docs/RELEASE.md)
+[下载 MetalCast](https://github.com/onetreegrove/metal-cast/releases) · [更新日志](CHANGELOG.md) · [安装与迁移](docs/RELEASE.md)
+
+**MetalCast 1.0.0 首个正式版**，支持 macOS 13 及以上的 Apple Silicon 和 Intel Mac。可下载 Universal DMG 或 ZIP，也可按[构建与运行](#构建与运行)从源码构建。
+
+首个正式版从 1.0.0 起编号。曾安装同名旧包或版本号更高的早期构建时，请先[备份配置并退出旧应用](docs/RELEASE.md)，再手动下载安装。请使用本次发布的校验文件，勿混用旧包。
 
 ## 首次打开 MetalCast
 
-当前预发布版仅使用本地签名（ad-hoc），未经 Apple 公证。首次打开时，macOS 可能提示「未打开“MetalCast”」。请先确认安装包来自上方 GitHub 发布页，并核对校验值。
+MetalCast 仅使用本地签名（ad-hoc），未经 Apple 公证。首次打开时，macOS 可能提示「未打开“MetalCast”」。使用下载的安装包时，请先确认来源为上方 GitHub 发布页，并核对校验值。
 
 <details>
 <summary>如何核对安装包的 SHA-256 校验值？</summary>
@@ -29,7 +33,7 @@
 
 ## 关于与更新
 
-当前开发版在「偏好设置 → 关于与更新」中显示版本号、构建提交和随附更新日志。已发布的 v1.2.0-rc.1 及更早版本仍需手动前往 [GitHub 发布页](https://github.com/onetreegrove/metal-cast/releases) 检查更新。
+「偏好设置 → 关于与更新」显示版本号、构建提交和随附更新日志。若你使用的旧版没有这个入口，可手动查看 [GitHub 发布页](https://github.com/onetreegrove/metal-cast/releases)。
 
 - 默认在启动时检查正式版，同一通道下 24 小时内不重复自动检查，常驻菜单栏时也会定期检查。可以关闭自动检查，或选择「正式版和预发布版」。开启自动检查时，切换通道会立即检查。
 - 点击控制中心的「检查更新」可随时手动查询。检查仅向 GitHub 请求本项目的公开发布信息，不附带 Android 设备标识、配置、投屏或剪贴板内容。后台失败时保持安静，手动检查会显示错误。

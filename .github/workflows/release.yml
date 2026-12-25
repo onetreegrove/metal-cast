@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '选择已存在的标签并填写对应版本号，例如 1.2.0-rc.1'
+        description: '选择已存在的版本标签并填写 VERSION 中的版本号'
         required: true
         type: string
 
