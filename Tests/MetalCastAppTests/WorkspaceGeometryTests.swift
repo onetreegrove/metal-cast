@@ -61,20 +61,26 @@ struct WorkspaceGeometryTests {
     @Test func portraitFollowsRealAspectAndIgnoresLegacyLandscapeWidth() throws {
         try fixture { manager, defaults in
             defaults.set(440.0, forKey: "MetalCast.Workspace.phoneWidth." + phone.serial)
-            let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 900
-            let targetHeight = min(visible, min(740, max(600, floor(visible * 0.86))))
             let controller = try workspace(manager)
             let window = try #require(controller.window)
+            // NSWindow.minSize can include system toolbar chrome. Compare the
+            // video-driven frame against the workspace layout in screen points.
+            let screen = (window.screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+            let length = min(740, max(600, floor(screen.height * 0.86))) - 38 - 24
+            func expectedFrame(for height: CGFloat) -> CGSize {
+                WorkspaceGeometry(aspect: 720 / height, rightWidth: 560, bottomHeight: 0,
+                                  collapsed: false, available: screen).fitted(length: length)
+            }
             controller.updateResolution(width: 720, height: 1612)
             let portrait = window.frame.size
-            #expect(portrait.height == max(targetHeight, window.minSize.height))
+            #expect(portrait == expectedFrame(for: 1612))
             try checkFit(controller, right: 560)
             controller.updateResolution(width: 360, height: 806)
             #expect(window.frame.size == portrait)
             controller.updateResolution(width: 720, height: 1280)
             try checkFit(controller, right: 560)
             #expect(window.frame.width > portrait.width)
-            #expect(window.frame.height == max(targetHeight, window.minSize.height))
+            #expect(window.frame.size == expectedFrame(for: 1280))
             controller.updateResolution(width: 1612, height: 720)
             try checkFit(controller, right: 560)
             controller.updateResolution(width: 720, height: 1612)
