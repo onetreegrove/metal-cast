@@ -54,6 +54,7 @@ verify_app() {
         cmp "Resources/$file" "$res/$file"
     done
     cmp LICENSE "$res/Notices/MetalCast-LICENSE.txt"
+    cmp CHANGELOG.md "$res/CHANGELOG.md"
     for flavor in mumu wireless; do
         cmp "AndroidHelper/$flavor-server/NOTICE" "$res/Notices/$flavor-NOTICE.txt"
     done

@@ -7,6 +7,7 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
     case screenshots
     case shortcuts
     case management
+    case about
 
     public var id: String { rawValue }
 
@@ -17,6 +18,7 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
         case .management: return "配置管理"
         case .screenshots: return "截图保存"
         case .shortcuts: return "快捷键"
+        case .about: return "关于与更新"
         }
     }
 
@@ -27,6 +29,7 @@ public enum PreferencesTab: String, CaseIterable, Identifiable {
         case .screenshots: return "camera"
         case .shortcuts: return "keyboard"
         case .management: return "externaldrive"
+        case .about: return "info.circle"
         }
     }
 }
@@ -46,6 +49,12 @@ final class PreferencesNavigation: ObservableObject {
 
 final class PreferencesWindow: DialogWindow {
     private static var current: PreferencesWindow?
+
+    static func checkForUpdates() {
+        show(.about)
+        // The projection editor can veto navigation when it has unsaved changes.
+        if PreferencesNavigation.shared.selected == .about { AppUpdateModel.shared.checkNow() }
+    }
 
     static func show(_ tab: PreferencesTab? = nil) {
         let navigation = PreferencesNavigation.shared
@@ -143,7 +152,7 @@ public struct PreferencesView: View {
                         Spacer()
                         if navigation.selected == .shortcuts {
                             shortcutSearch
-                        } else if navigation.selected != .management {
+                        } else if navigation.selected != .management && navigation.selected != .about {
                             Label("更改自动保存", systemImage: "checkmark.circle")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(MCTheme.textSecondary)
@@ -162,6 +171,7 @@ public struct PreferencesView: View {
                             case .management: managementTab
                             case .screenshots: screenshotsTab
                             case .shortcuts: PreferencesShortcuts(query: shortcutQuery)
+                            case .about: AboutMetalCastView(updates: .shared)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

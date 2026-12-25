@@ -89,6 +89,7 @@ for flavor in mumu wireless; do
     cp "AndroidHelper/$flavor-server/NOTICE" "$APP_DIR/Contents/Resources/Notices/$flavor-NOTICE.txt"
 done
 cp Resources/AppIcon.icns "$APP_DIR/Contents/Resources/"
+cp CHANGELOG.md "$APP_DIR/Contents/Resources/"
 chmod +x "$APP_DIR/Contents/Resources/adb"
 chmod +x "$APP_DIR/Contents/MacOS/MetalCast"
 

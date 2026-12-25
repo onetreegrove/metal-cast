@@ -133,6 +133,7 @@ struct DeviceLauncherView: View {
 
     @ObservedObject private var session = SessionManager.shared
     @ObservedObject private var coordinator = DeviceWorkspaceCoordinator.shared
+    @ObservedObject private var updates = AppUpdateModel.shared
 
     let popover: MenuBarPopover
     let openDeviceWindow: (Destination) -> Void
@@ -185,6 +186,27 @@ struct DeviceLauncherView: View {
             headerBar
 
             Rectangle().fill(MCTheme.border).frame(height: 1)
+
+            if let release = updates.reminder {
+                HStack {
+                    Button {
+                        popover.dismiss()
+                        PreferencesWindow.show(.about)
+                    } label: {
+                        Label("发现新版本 v\(release.version.rawValue)", systemImage: "arrow.up.circle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(MCTheme.accent)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help("查看更新内容和下载选项")
+                    Button("稍后提醒") { updates.remindLater() }
+                        .buttonStyle(MCButtonStyle(.ghost, compact: true))
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .background(MCTheme.accentSoft)
+            }
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -591,6 +613,12 @@ struct DeviceLauncherView: View {
             } label: {
                 Text("偏好设置")
                     .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(MCButtonStyle(.ghost, compact: true))
+
+            Button("检查更新") {
+                popover.dismiss()
+                PreferencesWindow.checkForUpdates()
             }
             .buttonStyle(MCButtonStyle(.ghost, compact: true))
 

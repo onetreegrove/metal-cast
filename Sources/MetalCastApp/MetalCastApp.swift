@@ -27,6 +27,10 @@ struct MetalCastApp: App {
         }
         .menuBarExtraStyle(.window)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于 MetalCast") { PreferencesWindow.show(.about) }
+                Button("检查更新…") { PreferencesWindow.checkForUpdates() }
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("偏好设置…") { PreferencesWindow.show() }
                     .keyboardShortcut(",", modifiers: .command)
@@ -38,6 +42,7 @@ struct MetalCastApp: App {
 private struct MenuBarStatusLabel: View {
     @ObservedObject private var session = SessionManager.shared
     @ObservedObject private var coordinator = DeviceWorkspaceCoordinator.shared
+    @ObservedObject private var updates = AppUpdateModel.shared
 
     var body: some View {
         let streamingCount = session.orderedSessions.filter(\.isStreaming).count
@@ -47,6 +52,10 @@ private struct MenuBarStatusLabel: View {
             if !coordinator.openDeviceIDs.isEmpty {
                 Text("\(coordinator.openDeviceIDs.count)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            }
+            if let release = updates.reminder {
+                Image(systemName: "arrow.up.circle.fill")
+                    .accessibilityLabel("有新版本 v\(release.version.rawValue)")
             }
         }
     }
@@ -155,6 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(SessionManager.shared.keepMenuBarResident ? .accessory : .regular)
         AppAppearanceManager.shared.applyCurrentAppearance()
         applyDevelopmentAppIconIfNeeded()
+        if ProcessInfo.processInfo.environment["METALCAST_OFFLINE_TESTS"] != "1" {
+            AppUpdateModel.shared.start()
+        }
         FilePanelCoordinator.shared.openWorkspaceFiles = { device in
             guard device.state == .device, device.transportId?.isEmpty == false else { return false }
             DeviceWorkspaceCoordinator.shared.openOrFocus(device: device, tab: .files, autoStart: false)
