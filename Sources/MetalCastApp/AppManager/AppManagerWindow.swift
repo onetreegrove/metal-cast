@@ -138,29 +138,54 @@ final class AppManagerModel: ObservableObject {
     }
 
     func chooseAPK() {
-        guard canChange else { return }
+        guard canChange, let user = catalog?.user, let window = NSApp.keyWindow ?? NSApp.mainWindow,
+              window.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "apk") ?? .data]
         panel.prompt = "选择安装包"
-        if panel.runModal() == .OK, let url = panel.url { install(url) }
+        panel.beginSheetModal(for: window) { [weak self, weak window] response in
+            guard response == .OK, let url = panel.url else { return }
+            // Allow AppKit to detach the picker before presenting confirmation.
+            DispatchQueue.main.async {
+                guard let self, let window, self.catalog?.user == user else { return }
+                self.install(url, in: window)
+            }
+        }
     }
 
-    func install(_ url: URL) {
+    func install(_ url: URL, in parent: NSWindow? = nil) {
         guard canChange, let user = catalog?.user else { return }
         guard url.isFileURL, url.pathExtension.lowercased() == "apk" else {
             hasError = true
             message = "请选择单个 APK 文件"
             return
         }
-        guard Self.confirmInstall([url], on: device, user: user), canChange, catalog?.user == user else { return }
-        submit(.install(url), user: user, progress: "正在安装，请留意手机上的确认提示…", success: "已安装 \(url.lastPathComponent)")
+        guard let window = parent ?? NSApp.keyWindow ?? NSApp.mainWindow,
+              window.isVisible, window.attachedSheet == nil else { return }
+        let spec = Self.installSpec([url], on: device, user: user)
+        weak var sheet: NSPanel?
+        let panel = MCAlert.makePanel(for: spec) { action in
+            guard let sheet, let owner = sheet.sheetParent else { return }
+            owner.endSheet(sheet, returnCode: action == spec.defaultAction?.id ? .OK : .cancel)
+        }
+        sheet = panel
+        window.beginSheet(panel) { [weak self] response in
+            guard response == .OK, let self, self.canChange, self.catalog?.user == user else { return }
+            self.submit(.install(url), user: user, progress: "正在安装，请留意手机上的确认提示…",
+                        success: "已安装 \(url.lastPathComponent)")
+        }
     }
 
     static func confirmInstall(_ files: [URL], on device: ADBDevice, user: Int) -> Bool {
+        let spec = installSpec(files, on: device, user: user)
+        return MCAlertPresenter.run(spec).actionID == spec.defaultAction?.id
+    }
+
+    private static func installSpec(_ files: [URL], on device: ADBDevice, user: Int) -> MCAlertSpec {
         let names = files.map(\.lastPathComponent).joined(separator: "、")
-        return MCAlert.confirm(
+        return MCAlert.makeConfirmSpec(
             title: files.count > 1 ? "安装 \(files.count) 个 APK 到设备" : "安装 APK 到设备",
             subtitle: names,
             subtitleMonospaced: true,
