@@ -145,7 +145,7 @@ struct DeviceSheetTests {
         form.tab = .manualIP
         #expect(form.result == nil)
         form.result = .failed("error")
-        form.tab = .usbToWifi
+        form.tab = .pairCode
         #expect(form.result == nil)
         form.tab = .manualIP
         #expect(form.result == nil)

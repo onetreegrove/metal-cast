@@ -21,8 +21,13 @@ public final class SessionManager: ObservableObject {
     @Published public var isPairingWireless = false
     @Published private(set) var wirelessConnectionCount = 0
     enum CleanupOperation { case connections, history }
+    enum WirelessSwitchFeedback: Equatable {
+        case connected(target: WirelessTarget)
+        case failed(String)
+    }
     @Published var cleanupOperation: CleanupOperation?
     @Published var connectionCleanupMessage: String?
+    @Published var wirelessSwitchFeedback: WirelessSwitchFeedback?
     var canStartCleanup: Bool {
         !terminating && cleanupOperation == nil && wirelessConnectionCount == 0 && !isPairingWireless && !isSwitchingWireless
     }
@@ -1146,6 +1151,32 @@ public final class SessionManager: ObservableObject {
     public func connectDiscoveredWirelessDevice(_ device: DiscoveredWirelessDevice) async -> Bool {
         guard let endpoint = WirelessEndpoint(address: device.address), !device.isPairing else { return false }
         return await connectWireless(endpoint, tls: device.isTlsConnect).didConnect
+    }
+
+    func canSwitchToWireless(_ device: ADBDevice) -> Bool {
+        !terminating
+            && cleanupOperation == nil
+            && !isSwitchingWireless
+            && !device.isWifi
+            && isOnline(device)
+            && !packageOperations.contains(device.id)
+            && !sessions(for: device).contains { $0.phase == .stopping }
+    }
+
+    @discardableResult
+    func switchToWirelessWithFeedback(_ device: ADBDevice, confirm: ([MirrorSession]) -> Bool) async -> WirelessConnectionResult? {
+        guard canSwitchToWireless(device) else { return nil }
+        wirelessSwitchFeedback = nil
+        let result = await switchToWireless(device, confirm: confirm)
+        switch result {
+        case .connected(let target):
+            wirelessSwitchFeedback = .connected(target: target)
+        case .failed(let message):
+            wirelessSwitchFeedback = .failed(message)
+        case nil:
+            break
+        }
+        return result
     }
 
     @discardableResult

@@ -149,4 +149,27 @@ struct WirelessSwitchTests {
             #expect(!manager.isSwitchingWireless && manager.canManageApps(on: wifi))
         }
     }
+
+    @Test("Direct launcher switch eligibility and feedback follow device transport and confirmation")
+    func launcherSwitchFeedback() async throws {
+        try await withManager { manager, _ in
+            #expect(manager.canSwitchToWireless(usb))
+            #expect(!manager.canSwitchToWireless(wifi))
+
+            manager.startOrFocus(device: usb)
+            let cancelled = await manager.switchToWirelessWithFeedback(usb) { _ in false }
+            #expect(cancelled == nil)
+            #expect(manager.wirelessSwitchFeedback == nil)
+
+            let switched = await manager.switchToWirelessWithFeedback(usb) { _ in true }
+            #expect(switched?.didConnect == true)
+            if case .connected(let target) = manager.wirelessSwitchFeedback {
+                #expect(target.device.serial == wifi.serial)
+                #expect(manager.resolve(target) == wifi)
+            } else {
+                Issue.record("Expected connected feedback after launcher USB-to-WiFi switch")
+            }
+            #expect(!manager.canSwitchToWireless(wifi))
+        }
+    }
 }

@@ -2,7 +2,7 @@ import MetalCastCore
 import SwiftUI
 
 struct AddDeviceState {
-    enum Tab { case nearby, manualIP, pairCode, usbToWifi }
+    enum Tab { case nearby, manualIP, pairCode }
 
     var tab: Tab = .nearby {
         didSet {
@@ -161,16 +161,8 @@ struct AddDeviceSheet: View {
         _initialTarget = State(initialValue: target)
     }
 
-    private var usbDevices: [ADBDevice] {
-        session.devices.filter { !$0.isWifi && $0.state == .device }
-    }
-
     private var showingEmptyState: Bool {
-        form.tab == .nearby ? session.discoveredWirelessDevices.isEmpty : usbDevices.isEmpty
-    }
-
-    private var hasPendingUSBDevice: Bool {
-        session.devices.contains { !$0.isWifi && $0.state == .unauthorized }
+        session.discoveredWirelessDevices.isEmpty
     }
 
     var body: some View {
@@ -193,8 +185,7 @@ struct AddDeviceSheet: View {
                     options: [
                         .init("附近设备 (\(session.discoveredWirelessDevices.count))", value: .nearby),
                         .init("手动输入 IP", value: .manualIP),
-                        .init("6 位配对码", value: .pairCode),
-                        .init("USB 切无线", value: .usbToWifi)
+                        .init("6 位配对码", value: .pairCode)
                     ],
                     selection: $form.tab
                 )
@@ -205,15 +196,13 @@ struct AddDeviceSheet: View {
                     endpointForm(pairing: false, input: $form.connectInput)
                 case .pairCode:
                     endpointForm(pairing: true, input: $form.pairInput)
-                case .nearby, .usbToWifi:
+                case .nearby:
                     GeometryReader { area in
                         ScrollView {
-                            Group {
-                                if form.tab == .nearby { nearbyTab } else { usbToWifiTab }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: area.size.height,
-                                   alignment: showingEmptyState ? .center : .topLeading)
-                            .disabled(actions.progress != nil)
+                            nearbyTab
+                                .frame(maxWidth: .infinity, minHeight: area.size.height,
+                                       alignment: showingEmptyState ? .center : .topLeading)
+                                .disabled(actions.progress != nil)
                         }
                         .id(form.tab)
                     }
@@ -411,54 +400,6 @@ struct AddDeviceSheet: View {
             TextField(title, text: text, prompt: Text(placeholder).foregroundColor(MCTheme.textTertiary))
                 .mcInputField(height: 36)
                 .accessibilityLabel(title)
-        }
-    }
-
-    @ViewBuilder
-    private var usbToWifiTab: some View {
-        if usbDevices.isEmpty {
-            let pending = hasPendingUSBDevice
-            emptyState(
-                icon: "cable.connector",
-                title: pending ? "请在手机上允许 USB 调试" : "暂未检测到 USB 设备",
-                message: pending ? "请在手机上允许这台 Mac 进行 USB 调试。"
-                    : "请用数据线将手机连接到 Mac，\n然后在手机的「开发者选项」中开启「USB 调试」。",
-                warning: pending
-            ) {
-                Button("重新检测") {
-                    form.result = nil
-                    actions.start("正在检测 USB 设备…") {
-                        await session.refreshDevices(updateStatusMessage: false, includeWirelessScan: false)
-                    }
-                }
-                .buttonStyle(MCButtonStyle(.secondary))
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("切换到无线连接后，即可拔掉 USB 数据线。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(MCTheme.textSecondary)
-                if hasPendingUSBDevice {
-                    banner("请在手机上允许 USB 调试。", tone: .warning)
-                }
-                VStack(spacing: 8) {
-                    ForEach(usbDevices) { device in
-                        deviceRow(device.model ?? "Android 设备", subtitle: device.serial, icon: "cable.connector") {
-                            Button("切换到无线") {
-                                form.result = nil
-                                actions.start("正在切换到无线连接…") {
-                                    let result = await session.switchToWireless(device, confirm: confirmWirelessSwitch)
-                                    guard !Task.isCancelled else { return }
-                                    form.result = result
-                                }
-                            }
-                            .buttonStyle(MCButtonStyle(.primary, compact: true))
-                            .disabled(session.isSwitchingWireless || session.packageOperations.contains(device.id)
-                                      || session.sessions(for: device).contains { $0.phase == .stopping })
-                        }
-                    }
-                }
-            }
         }
     }
 

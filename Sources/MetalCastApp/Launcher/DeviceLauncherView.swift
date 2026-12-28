@@ -164,6 +164,7 @@ struct DeviceLauncherView: View {
                 Text("正在核对并移除离线连接…")
                 Spacer()
             }
+            .padding(.vertical, 8)
         } else if let message = session.connectionCleanupMessage {
             HStack {
                 Text(message).fixedSize(horizontal: false, vertical: true)
@@ -173,6 +174,74 @@ struct DeviceLauncherView: View {
                 }
                 .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
                 .help("关闭提示")
+            }
+            .padding(.vertical, 6)
+        }
+    }
+
+    @ViewBuilder
+    private var wirelessSwitchFeedbackBar: some View {
+        if let serial = session.switchingSerial {
+            let name = session.devices.first { $0.serial == serial }?.model ?? serial
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在为 \(name) 切换无线连接…")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+            }
+            .padding(.vertical, 8)
+        } else if let feedback = session.wirelessSwitchFeedback {
+            switch feedback {
+            case .connected(let target):
+                let live = session.resolve(target)
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(MCTheme.success)
+                    Text("已切至无线 (\(target.device.serial))，可拔掉 USB 线")
+                        .foregroundStyle(MCTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if let live, !coordinator.isOpen(device: live) {
+                        Button("打开 ›") {
+                            session.wirelessSwitchFeedback = nil
+                            showWorkspace(live, autoStart: true)
+                        }
+                        .buttonStyle(MCButtonStyle(.primary, compact: true))
+                        .fixedSize()
+                    }
+                    Button { session.wirelessSwitchFeedback = nil } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
+                    .help("关闭提示")
+                }
+                .padding(.vertical, 7)
+            case .failed(let message):
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(MCTheme.danger)
+                    Text(message)
+                        .foregroundStyle(MCTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button { session.wirelessSwitchFeedback = nil } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(MCButtonStyle(.ghost, compact: true, iconOnly: true))
+                    .help("关闭提示")
+                }
+                .padding(.vertical, 7)
+            }
+        }
+    }
+
+    private func switchDeviceToWireless(_ device: ADBDevice) {
+        Task {
+            _ = await session.switchToWirelessWithFeedback(device) { mirrors in
+                popover.dismiss()
+                NSApp.activate(ignoringOtherApps: true)
+                return confirmWirelessSwitch(mirrors)
             }
         }
     }
@@ -283,11 +352,14 @@ struct DeviceLauncherView: View {
 
             Rectangle().fill(MCTheme.border).frame(height: 1)
 
-            cleanupFeedback
-                .font(.system(size: 11.5))
-                .foregroundStyle(MCTheme.textSecondary)
-                .padding(.horizontal, 12)
-                .background(MCTheme.cardSurface)
+            VStack(spacing: 0) {
+                wirelessSwitchFeedbackBar
+                cleanupFeedback
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(MCTheme.textSecondary)
+            .padding(.horizontal, 12)
+            .background(MCTheme.cardSurface)
             footerBar
         }
         .frame(width: 356, height: min(540, max(320, CGFloat(onlineDevices.count * 64 + pendingDevices.count * 58 + 250))))
@@ -412,10 +484,31 @@ struct DeviceLauncherView: View {
 
             Spacer(minLength: 4)
 
-            Button(isOpen ? "显示" : "打开 ›") {
-                showWorkspace(device, autoStart: true)
+            HStack(spacing: 6) {
+                if !device.isWifi {
+                    let isSwitchingThis = session.switchingSerial == device.serial
+                    Button {
+                        switchDeviceToWireless(device)
+                    } label: {
+                        if isSwitchingThis {
+                            ProgressView().controlSize(.mini)
+                                .frame(width: 14, height: 14)
+                        } else {
+                            Text("切无线")
+                        }
+                    }
+                    .buttonStyle(MCButtonStyle(.secondary, compact: true))
+                    .fixedSize()
+                    .disabled(!session.canSwitchToWireless(device))
+                    .help("切换到无线连接，完成后即可拔掉 USB 数据线")
+                }
+
+                Button(isOpen ? "显示" : "打开 ›") {
+                    showWorkspace(device, autoStart: true)
+                }
+                .buttonStyle(MCButtonStyle(isOpen ? .secondary : .primary, compact: true))
+                .fixedSize()
             }
-            .buttonStyle(MCButtonStyle(isOpen ? .secondary : .primary, compact: true))
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 10)
@@ -434,6 +527,12 @@ struct DeviceLauncherView: View {
             }
             Button("打开设备窗口（不自动投屏）") {
                 showWorkspace(device, autoStart: false)
+            }
+            if !device.isWifi {
+                Button("切换到无线连接") {
+                    switchDeviceToWireless(device)
+                }
+                .disabled(!session.canSwitchToWireless(device))
             }
             Divider()
             Button("设备详情…") {
