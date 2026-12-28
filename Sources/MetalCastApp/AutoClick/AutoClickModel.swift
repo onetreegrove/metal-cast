@@ -422,20 +422,19 @@ final class AutoClickModel: ObservableObject {
             let warning = recorder.failure?.localizedDescription
             if let warning { message = "\(warning)；此前有效输入已保留为草稿" }
             if promptName && !closed {
-                let alert = NSAlert()
-                alert.messageText = "保存录制"
-                if let warning { alert.informativeText = "\(warning)。可保存此前的有效输入。" }
-                let name = NSTextField(string: doc.name)
-                name.frame.size = NSSize(width: 280, height: 24)
-                alert.accessoryView = name
-                alert.addButton(withTitle: "保存")
-                alert.addButton(withTitle: "保留为草稿").keyEquivalent = "\u{1b}"
-                alert.window.initialFirstResponder = name
-                if alert.runModal() != .alertFirstButtonReturn {
+                guard let enteredName = MCAlert.prompt(
+                    title: "保存录制",
+                    symbol: "record.circle.fill",
+                    tone: .accent,
+                    message: warning.map { "\($0)。可保存此前的有效输入。" },
+                    input: MCAlertInput(label: "脚本名称", initialValue: doc.name, placeholder: "输入录制名称"),
+                    confirmTitle: "保存",
+                    cancelTitle: "保留为草稿"
+                ) else {
                     original = nil
                     return
                 }
-                draft.name = name.stringValue
+                draft.name = enteredName
             }
             let saved = warning.map { "\($0)；已保存此前的有效输入" } ?? "已保存录制"
             saveDocument(draft, message: [stopReason, saved].compactMap { $0 }.joined(separator: " · "))

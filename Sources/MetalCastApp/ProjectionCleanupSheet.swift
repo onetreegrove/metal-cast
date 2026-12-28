@@ -9,7 +9,6 @@ struct ProjectionCleanupSheet: View {
     @State private var days = 0
     @State private var busy = true
     @State private var message = ""
-    @State private var confirming = false
     @State private var request = UUID()
     @State private var confirmed: [ProjectionCleanupItem] = []
 
@@ -39,22 +38,27 @@ struct ProjectionCleanupSheet: View {
                 Button("完成") { dismiss() }
                     .buttonStyle(MCButtonStyle(.secondary))
                     .disabled(!confirmed.isEmpty)
-                Button("清理所选（\(selection.count)）…") { confirming = true }
+                Button("清理所选（\(selection.count)）…") {
+                    guard MCAlert.confirm(
+                        title: "清理选中的 \(selection.count) 条设备记录？",
+                        symbol: "trash.fill",
+                        tone: .danger,
+                        callout: MCAlertCallout(
+                            tone: .danger,
+                            text: "将永久删除列表中勾选的本机记录，包括其中的只读设置。下次连接时将重新使用默认配置。此操作无法撤销。"
+                        ),
+                        confirmTitle: "确认清理",
+                        destructive: true
+                    ) else { return }
+                    confirmed = plan.items.filter { selection.contains($0.id) }
+                    busy = true
+                    request = UUID()
+                }
                     .buttonStyle(MCButtonStyle(.destructive))
                     .disabled(busy || selection.isEmpty || !session.canStartCleanup)
             }
         )
         .interactiveDismissDisabled(!confirmed.isEmpty)
-        .alert("清理选中的 \(selection.count) 条设备记录？", isPresented: $confirming) {
-            Button("取消", role: .cancel) {}
-            Button("确认清理", role: .destructive) {
-                confirmed = plan.items.filter { selection.contains($0.id) }
-                busy = true
-                request = UUID()
-            }
-        } message: {
-            Text("将永久删除列表中勾选的本机记录，包括其中的只读设置。下次连接时将重新使用默认配置。此操作无法撤销。")
-        }
         .task(id: request) { await refresh() }
     }
 

@@ -557,11 +557,20 @@ struct AddDeviceSheet: View {
 @MainActor
 func confirmWirelessSwitch(_ mirrors: [MirrorSession]) -> Bool {
     guard let first = mirrors.first else { return true }
-    let names = mirrors.map(\.title).joined(separator: "\n")
+    let names = mirrors.map(\.title).joined(separator: "、")
     let alreadyWireless = first.device.isWifi
     return MCAlert.confirm(
-        title: alreadyWireless ? "停止无线投屏并启用设备只读保护？" : "停止 \(mirrors.count) 个窗口并将 \(first.device.mirrorTitle) 切换到无线连接？",
-        message: "\(names)\n投屏、连点和录制都会停止。切换后需重新投屏。",
+        title: alreadyWireless ? "停止无线投屏并启用设备只读保护？" : "停止 \(mirrors.count) 个窗口并将 \(first.device.deviceDisplayName) 切换到无线连接？",
+        symbol: "wifi.exclamationmark",
+        tone: .danger,
+        details: [
+            MCAlertDetailRow(label: "受影响窗口", value: names),
+            MCAlertDetailRow(label: "目标设备", value: first.device.deviceDisplayName, tag: first.device.transportBadge)
+        ],
+        callout: MCAlertCallout(
+            tone: .danger,
+            text: "投屏、连点和录制都会停止。切换后需重新投屏。"
+        ),
         confirmTitle: alreadyWireless ? "停止并启用只读" : "停止并切换",
         destructive: true
     )

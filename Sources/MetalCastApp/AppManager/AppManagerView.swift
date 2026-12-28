@@ -411,10 +411,18 @@ private struct AppManagerRow: View {
                 .disabled(exists || !canChange)
         }
         Button("应用详情") {
+            var rows = [
+                MCAlertDetailRow(label: "包名", value: app.packageName, monospaced: true),
+                MCAlertDetailRow(label: "用户空间", value: "Android 用户 \(app.space.user)")
+            ]
+            if let versionCode = app.versionCode {
+                rows.append(MCAlertDetailRow(label: "版本号", value: "\(versionCode)", monospaced: true))
+            }
             MCAlert.info(
                 title: app.title,
-                message: "\(app.packageName)\nAndroid 用户 \(app.space.user)" +
-                    (app.versionCode.map { "\n版本号 \($0)" } ?? ""),
+                symbol: "app.badge",
+                tone: .accent,
+                details: rows,
                 buttonTitle: "完成"
             )
         }

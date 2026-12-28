@@ -439,81 +439,221 @@ extension MCSheetContainer where Badge == EmptyView, HeaderActions == EmptyView,
     }
 }
 
-/// Standardized `NSAlert` builders that enforce consistent macOS button ordering,
-/// Escape cancellation, and destructive action styling.
+/// Standardized Precision Card modal alert builders (Scheme A) that enforce consistent
+/// MetalCast visual hierarchy, Escape cancellation, and destructive action safety.
 @MainActor
 enum MCAlert {
-    static func makeInfoAlert(
+    static func makeInfoSpec(
         title: String,
-        message: String,
+        subtitle: String? = nil,
+        subtitleMonospaced: Bool = false,
+        symbol: String? = nil,
+        tone: MCAlertTone = .accent,
+        details: [MCAlertDetailRow] = [],
+        message: String? = nil,
+        callout: MCAlertCallout? = nil,
         buttonTitle: String = "好",
         accessoryView: NSView? = nil
-    ) -> NSAlert {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.accessoryView = accessoryView
-        alert.addButton(withTitle: buttonTitle)
-        return alert
+    ) -> MCAlertSpec {
+        MCAlertSpec(
+            title: title,
+            subtitle: subtitle,
+            subtitleMonospaced: subtitleMonospaced,
+            symbol: symbol ?? (tone == .accent ? "info.circle.fill" : tone.defaultSymbol),
+            tone: tone,
+            details: details,
+            message: message,
+            callout: callout,
+            accessoryView: accessoryView,
+            actions: [
+                MCAlertAction(
+                    id: 0,
+                    title: buttonTitle,
+                    role: .primary,
+                    isDefault: true,
+                    isCancel: true
+                )
+            ]
+        )
     }
 
     static func info(
         title: String,
-        message: String,
+        subtitle: String? = nil,
+        subtitleMonospaced: Bool = false,
+        symbol: String? = nil,
+        tone: MCAlertTone = .accent,
+        details: [MCAlertDetailRow] = [],
+        message: String? = nil,
+        callout: MCAlertCallout? = nil,
         buttonTitle: String = "好",
         accessoryView: NSView? = nil
     ) {
-        makeInfoAlert(
+        let spec = makeInfoSpec(
             title: title,
+            subtitle: subtitle,
+            subtitleMonospaced: subtitleMonospaced,
+            symbol: symbol,
+            tone: tone,
+            details: details,
             message: message,
+            callout: callout,
             buttonTitle: buttonTitle,
             accessoryView: accessoryView
-        ).runModal()
+        )
+        _ = MCAlertPresenter.run(spec)
     }
 
-    static func makeConfirmAlert(
+    static func makeConfirmSpec(
         title: String,
-        message: String,
+        subtitle: String? = nil,
+        subtitleMonospaced: Bool = false,
+        symbol: String? = nil,
+        tone: MCAlertTone? = nil,
+        details: [MCAlertDetailRow] = [],
+        detailLines: [String] = [],
+        message: String? = nil,
+        callout: MCAlertCallout? = nil,
         confirmTitle: String,
         cancelTitle: String = "取消",
         destructive: Bool = false,
         style: NSAlert.Style? = nil,
         accessoryView: NSView? = nil
-    ) -> NSAlert {
-        let alert = NSAlert()
-        alert.alertStyle = style ?? (destructive ? .warning : .informational)
-        alert.messageText = title
-        alert.informativeText = message
-        alert.accessoryView = accessoryView
-
-        let primary = alert.addButton(withTitle: confirmTitle)
-        let cancel = alert.addButton(withTitle: cancelTitle)
-        cancel.keyEquivalent = "\u{1b}"
-        if destructive {
-            primary.hasDestructiveAction = true
-            primary.keyEquivalent = ""
-        }
-        return alert
+    ) -> MCAlertSpec {
+        let resolvedTone: MCAlertTone = tone ?? {
+            if destructive { return .danger }
+            if style == .warning || style == .critical { return .warning }
+            return .accent
+        }()
+        let resolvedSymbol = symbol ?? (destructive ? "exclamationmark.triangle.fill" : resolvedTone.defaultSymbol)
+        let actions = [
+            MCAlertAction(
+                id: 0,
+                title: cancelTitle,
+                role: .cancel,
+                isDefault: false,
+                isCancel: true
+            ),
+            MCAlertAction(
+                id: 1,
+                title: confirmTitle,
+                role: destructive ? .destructive : .primary,
+                isDefault: !destructive,
+                isCancel: false
+            )
+        ]
+        return MCAlertSpec(
+            title: title,
+            subtitle: subtitle,
+            subtitleMonospaced: subtitleMonospaced,
+            symbol: resolvedSymbol,
+            tone: resolvedTone,
+            details: details,
+            detailLines: detailLines,
+            message: message,
+            callout: callout,
+            accessoryView: accessoryView,
+            actions: actions
+        )
     }
 
     static func confirm(
         title: String,
-        message: String,
+        subtitle: String? = nil,
+        subtitleMonospaced: Bool = false,
+        symbol: String? = nil,
+        tone: MCAlertTone? = nil,
+        details: [MCAlertDetailRow] = [],
+        detailLines: [String] = [],
+        message: String? = nil,
+        callout: MCAlertCallout? = nil,
         confirmTitle: String,
         cancelTitle: String = "取消",
         destructive: Bool = false,
         style: NSAlert.Style? = nil,
         accessoryView: NSView? = nil
     ) -> Bool {
-        makeConfirmAlert(
+        let spec = makeConfirmSpec(
             title: title,
+            subtitle: subtitle,
+            subtitleMonospaced: subtitleMonospaced,
+            symbol: symbol,
+            tone: tone,
+            details: details,
+            detailLines: detailLines,
             message: message,
+            callout: callout,
             confirmTitle: confirmTitle,
             cancelTitle: cancelTitle,
             destructive: destructive,
             style: style,
             accessoryView: accessoryView
-        ).runModal() == .alertFirstButtonReturn
+        )
+        return MCAlertPresenter.run(spec).actionID == 1
+    }
+
+    static func makePromptSpec(
+        title: String,
+        subtitle: String? = nil,
+        subtitleMonospaced: Bool = false,
+        symbol: String = "pencil.line",
+        tone: MCAlertTone = .accent,
+        details: [MCAlertDetailRow] = [],
+        message: String? = nil,
+        input: MCAlertInput,
+        confirmTitle: String = "保存",
+        cancelTitle: String = "取消"
+    ) -> MCAlertSpec {
+        MCAlertSpec(
+            title: title,
+            subtitle: subtitle,
+            subtitleMonospaced: subtitleMonospaced,
+            symbol: symbol,
+            tone: tone,
+            details: details,
+            message: message,
+            input: input,
+            actions: [
+                MCAlertAction(id: 0, title: cancelTitle, role: .cancel, isDefault: false, isCancel: true),
+                MCAlertAction(id: 1, title: confirmTitle, role: .primary, isDefault: true, isCancel: false)
+            ]
+        )
+    }
+
+    static func prompt(
+        title: String,
+        subtitle: String? = nil,
+        subtitleMonospaced: Bool = false,
+        symbol: String = "pencil.line",
+        tone: MCAlertTone = .accent,
+        details: [MCAlertDetailRow] = [],
+        message: String? = nil,
+        input: MCAlertInput,
+        confirmTitle: String = "保存",
+        cancelTitle: String = "取消"
+    ) -> String? {
+        let spec = makePromptSpec(
+            title: title,
+            subtitle: subtitle,
+            subtitleMonospaced: subtitleMonospaced,
+            symbol: symbol,
+            tone: tone,
+            details: details,
+            message: message,
+            input: input,
+            confirmTitle: confirmTitle,
+            cancelTitle: cancelTitle
+        )
+        let result = MCAlertPresenter.run(spec)
+        return result.actionID == 1 ? result.inputText : nil
+    }
+
+    static func run(_ spec: MCAlertSpec) -> Int {
+        MCAlertPresenter.run(spec).actionID
+    }
+
+    static func makePanel(for spec: MCAlertSpec, onSelect: @escaping (Int) -> Void = { _ in }) -> MCAlertPanel {
+        MCAlertPanel(spec: spec, onSelect: onSelect)
     }
 }
 

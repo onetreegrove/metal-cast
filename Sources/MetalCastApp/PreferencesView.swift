@@ -101,7 +101,6 @@ public struct PreferencesView: View {
     @State private var showingScopeSheet = false
     @State private var showingCleanup = false
     @State private var shortcutQuery = ""
-    @State private var folderOpenFailed = false
 
     public init(initialTab: PreferencesTab = .general) {
         self.init(navigation: PreferencesNavigation(initialTab), session: .shared, appearance: .shared)
@@ -129,11 +128,6 @@ public struct PreferencesView: View {
         .onChange(of: navigation.selected) { _ in shortcutQuery = "" }
         .sheet(isPresented: $showingScopeSheet) { ConfigurationScopeSheet() }
         .sheet(isPresented: $showingCleanup) { ProjectionCleanupSheet(session: session) }
-        .alert("无法打开截图目录", isPresented: $folderOpenFailed) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text("请检查文件夹是否存在，或重新选择目录。")
-        }
     }
 
     private var panes: some View {
@@ -352,7 +346,14 @@ public struct PreferencesView: View {
                     Divider()
                     HStack(spacing: 12) {
                         Button("在 Finder 中打开") {
-                            folderOpenFailed = !NSWorkspace.shared.open(directory)
+                            if !NSWorkspace.shared.open(directory) {
+                                MCAlert.info(
+                                    title: "无法打开截图目录",
+                                    symbol: "folder.badge.questionmark",
+                                    tone: .warning,
+                                    message: "请检查文件夹是否存在，或重新选择目录。"
+                                )
+                            }
                         }
                         .foregroundStyle(MCTheme.accent)
                         Spacer()

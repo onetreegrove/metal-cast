@@ -865,7 +865,14 @@ private struct FileRowView: View {
             Button("文件详情") {
                 MCAlert.info(
                     title: ADBPathUtils.sanitizeControlCharactersForDisplay(entry.displayName).text,
-                    message: "\(kindLabel) · \(formattedSize) · \(formattedDate)\n\(viewModel.currentPhysicalDirectory)",
+                    symbol: "doc.text.fill",
+                    tone: .accent,
+                    details: [
+                        MCAlertDetailRow(label: "类型", value: kindLabel),
+                        MCAlertDetailRow(label: "大小", value: formattedSize, monospaced: true),
+                        MCAlertDetailRow(label: "修改时间", value: formattedDate, monospaced: true),
+                        MCAlertDetailRow(label: "物理目录", value: viewModel.currentPhysicalDirectory, monospaced: true)
+                    ],
                     buttonTitle: "完成"
                 )
             }

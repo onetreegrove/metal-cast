@@ -7,15 +7,20 @@ final class ProjectionEditGuard: ObservableObject {
     func leave() -> Bool { shouldLeave?() ?? true }
 
     static func resolve(save: () -> Bool, discard: () -> Void = {}) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "要保存投屏设置的更改吗？"
-        alert.informativeText = "放弃后将丢失当前草稿。"
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "放弃更改").hasDestructiveAction = true
-        alert.addButton(withTitle: "继续编辑").keyEquivalent = "\u{1b}"
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return save()
-        case .alertSecondButtonReturn: discard(); return true
+        let spec = MCAlertSpec(
+            title: "要保存投屏设置的更改吗？",
+            symbol: "square.and.arrow.down.fill",
+            tone: .warning,
+            message: "放弃后将丢失当前未保存的草稿。",
+            actions: [
+                MCAlertAction(id: 2, title: "放弃更改", role: .destructiveOutline, placement: .leading),
+                MCAlertAction(id: 0, title: "继续编辑", role: .cancel, isCancel: true),
+                MCAlertAction(id: 1, title: "保存", role: .primary, isDefault: true)
+            ]
+        )
+        switch MCAlert.run(spec) {
+        case 1: return save()
+        case 2: discard(); return true
         default: return false
         }
     }
@@ -223,15 +228,20 @@ struct ProjectionTargetEditor: View {
         guard draft.link.unreadable || id != draft.link.profileID || global != (draft.link.followsGlobal == true) else { return }
         var clear = false
         if draft.link.custom.count > 0 {
-            let alert = NSAlert()
-            alert.messageText = "切换方案时保留 \(draft.link.custom.count) 项单独设置吗？"
-            alert.informativeText = "保留的项目继续使用自己的值，其他项目将跟随新选择。"
-            alert.addButton(withTitle: "保留调整")
-            alert.addButton(withTitle: "清除调整").hasDestructiveAction = true
-            alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-            let result = alert.runModal()
-            guard result != .alertThirdButtonReturn else { return }
-            clear = result == .alertSecondButtonReturn
+            let spec = MCAlertSpec(
+                title: "切换方案时保留 \(draft.link.custom.count) 项单独设置吗？",
+                symbol: "slider.horizontal.3",
+                tone: .warning,
+                message: "保留的项目继续使用自己的值，其他项目将跟随新选择。",
+                actions: [
+                    MCAlertAction(id: 2, title: "清除调整", role: .destructiveOutline, placement: .leading),
+                    MCAlertAction(id: 0, title: "取消", role: .cancel, isCancel: true),
+                    MCAlertAction(id: 1, title: "保留调整", role: .primary, isDefault: true)
+                ]
+            )
+            let result = MCAlert.run(spec)
+            guard result != 0 else { return }
+            clear = result == 2
         }
         edit {
             if clear || $0.link.unreadable { $0.link = .init() }
@@ -250,24 +260,23 @@ struct ProjectionTargetEditor: View {
 
     private func saveAs() {
         let old = session.projectionSnapshot()
-        let alert = NSAlert()
-        alert.messageText = "另存为投屏方案"
-        alert.informativeText = "复制当前最终值，包含尚未保存的调整。原来的跟随关系保持不变。"
-        let field = NSTextField(string: old.library.uniqueName((device.model ?? "我的") + "方案"))
-        field.frame = NSRect(x: 0, y: 0, width: 270, height: 24)
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        alert.addButton(withTitle: "创建")
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let defaultName = old.library.uniqueName((device.model ?? "我的") + "方案")
+        guard let enteredName = MCAlert.prompt(
+            title: "另存为投屏方案",
+            symbol: "square.stack.3d.up.fill",
+            tone: .accent,
+            message: "复制当前最终值，包含尚未保存的调整。原来的跟随关系保持不变。",
+            input: MCAlertInput(label: "方案名称", initialValue: defaultName, placeholder: "输入新方案名称"),
+            confirmTitle: "创建"
+        ) else { return }
         var next = old
-        guard next.library.put(.init(name: field.stringValue, values: effective)) else {
+        guard next.library.put(.init(name: enteredName, values: effective)) else {
             error = "请输入唯一的方案名称。"; return
         }
         if !session.commitProjection(next, from: old, confirm: {
             $0.changes.isEmpty || $0.confirm("首套方案将成为默认方案")
         }) { error = "未保存新方案，请检查配置后重试。" }
-        else { session.statusMessage = "已另存方案「\(field.stringValue)」" }
+        else { session.statusMessage = "已另存方案「\(enteredName)」" }
     }
 
     @discardableResult

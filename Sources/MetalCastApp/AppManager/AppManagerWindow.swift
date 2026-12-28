@@ -161,8 +161,20 @@ final class AppManagerModel: ObservableObject {
     static func confirmInstall(_ files: [URL], on device: ADBDevice, user: Int) -> Bool {
         let names = files.map(\.lastPathComponent).joined(separator: "、")
         return MCAlert.confirm(
-            title: "安装「\(names)」？",
-            message: "\(device.mirrorTitle) · \(device.serial) · Android 用户 \(user)\n只为此用户安装。覆盖同包名应用会同步更新其他用户和分身使用的版本，运行中的应用可能退出。请只安装可信来源的 APK。",
+            title: files.count > 1 ? "安装 \(files.count) 个 APK 到设备" : "安装 APK 到设备",
+            subtitle: names,
+            subtitleMonospaced: true,
+            symbol: "shippingbox.fill",
+            tone: .accent,
+            details: [
+                MCAlertDetailRow(label: "目标设备", value: device.deviceDisplayName, tag: device.transportBadge),
+                MCAlertDetailRow(label: "连接地址", value: device.serial, monospaced: true),
+                MCAlertDetailRow(label: "安装范围", value: "Android 用户 \(user) · 仅此用户")
+            ],
+            callout: MCAlertCallout(
+                tone: .warning,
+                text: "覆盖同包名应用会同步更新其他用户和分身使用的版本，运行中的应用可能退出。请只安装可信来源的 APK。"
+            ),
             confirmTitle: "安装"
         )
     }
@@ -176,7 +188,19 @@ final class AppManagerModel: ObservableObject {
         let action = app.space.badge == nil ? "卸载应用" : "删除分身"
         guard MCAlert.confirm(
             title: "\(action)「\(app.title)」？",
-            message: "\(device.mirrorTitle) · \(device.serial) · Android 用户 \(app.space.user)\n\(app.packageName)\n\n仅移除该用户的应用及其本地数据，此操作无法撤销。",
+            subtitle: app.packageName,
+            subtitleMonospaced: true,
+            symbol: "trash.fill",
+            tone: .danger,
+            details: [
+                MCAlertDetailRow(label: "目标设备", value: device.deviceDisplayName, tag: device.transportBadge),
+                MCAlertDetailRow(label: "连接地址", value: device.serial, monospaced: true),
+                MCAlertDetailRow(label: "影响范围", value: "Android 用户 \(app.space.user)（含本地数据）")
+            ],
+            callout: MCAlertCallout(
+                tone: .danger,
+                text: "仅移除该用户的应用及其本地数据，此操作无法撤销。"
+            ),
             confirmTitle: action,
             destructive: true
         ), canChange else { return }
@@ -185,13 +209,20 @@ final class AppManagerModel: ObservableObject {
 
     func configureProfile(for app: AndroidApp? = nil) {
         guard canChange, let catalog else { return }
-        let target = "\(device.mirrorTitle) · \(device.serial) · 用户 \(catalog.user)"
+        let deviceDetails = [
+            MCAlertDetailRow(label: "目标设备", value: device.deviceDisplayName, tag: device.transportBadge),
+            MCAlertDetailRow(label: "连接地址", value: device.serial, monospaced: true),
+            MCAlertDetailRow(label: "当前空间", value: "Android 用户 \(catalog.user)")
+        ]
         switch catalog.profile {
         case .muMu:
             let selection = app.map { "选择「\($0.name)」" } ?? "选择应用"
             guard MCAlert.confirm(
                 title: "打开 MuMu 应用分身",
-                message: "\(target)\n\n请在 MuMu 的分身工具里\(selection)，创建或删除分身。完成后回到这里按 ⌘R 刷新查看分身列表，并在投屏中操作。",
+                symbol: "square.on.square",
+                tone: .accent,
+                details: deviceDetails,
+                message: "请在 MuMu 的分身工具里\(selection)，创建或删除分身。完成后回到这里按 ⌘R 刷新查看分身列表，并在投屏中操作。",
                 confirmTitle: "在 MuMu 中打开"
             ), canChange else { return }
             submit(.openMuMuCloner, user: catalog.user, progress: "正在打开 MuMu 应用分身…",
@@ -204,7 +235,15 @@ final class AppManagerModel: ObservableObject {
             }
             guard MCAlert.confirm(
                 title: "设置应用分身",
-                message: "\(target)\n\n将安装并打开 MetalCast Helper。请在手机上确认创建工作资料，辅助程序将成为新工作资料的管理员。分身需要单独登录。移除工作资料将删除其中的所有数据。\n\n设置完成后，回到此窗口确认要创建的分身。",
+                subtitle: "将安装并打开 MetalCast Helper",
+                symbol: "person.2.badge.gearshape.fill",
+                tone: .accent,
+                details: deviceDetails,
+                message: "请在手机上确认创建工作资料，辅助程序将成为新工作资料的管理员。分身需要单独登录，设置完成后回到此窗口确认要创建的分身。",
+                callout: MCAlertCallout(
+                    tone: .warning,
+                    text: "移除工作资料将删除其中的所有分身应用与数据。"
+                ),
                 confirmTitle: "安装并打开辅助程序"
             ), canChange else { return }
             pendingCopy = app
@@ -214,12 +253,23 @@ final class AppManagerModel: ObservableObject {
             guard let app else {
                 let installed = catalog.helperVersion
                 let versionText = installed.map { "Helper 构建 \($0)" } ?? "无法确认 Helper 版本"
-                let baseMessage = "\(target)\n工作资料用户 \(space.user) · \(versionText)\n\n在个人应用右侧的「…」菜单中选择「创建分身」。删除单个分身不会移除工作资料。"
+                let readyDetails = [
+                    MCAlertDetailRow(label: "目标设备", value: device.deviceDisplayName, tag: device.transportBadge),
+                    MCAlertDetailRow(label: "工作资料", value: "Android 用户 \(space.user)", tag: versionText)
+                ]
+                let guide = "在个人应用右侧的「…」菜单中选择「创建分身」。删除单个分身不会移除工作资料。"
                 if let helper = BundledHelper.current, let installed, helper.version > installed {
-                    let message = baseMessage + "\n\n可更新至构建 \(helper.version)。系统会校验签名，所有空间共用新版本，分身数据会保留。"
                     if MCAlert.confirm(
                         title: "分身空间已就绪",
-                        message: message,
+                        subtitle: "可更新辅助程序至构建 \(helper.version)",
+                        symbol: "checkmark.seal.fill",
+                        tone: .accent,
+                        details: readyDetails,
+                        message: guide,
+                        callout: MCAlertCallout(
+                            tone: .accent,
+                            text: "系统会校验签名，所有空间共用新版本，分身数据会保留。"
+                        ),
                         confirmTitle: "更新辅助程序",
                         cancelTitle: "稍后"
                     ), canChange {
@@ -227,7 +277,14 @@ final class AppManagerModel: ObservableObject {
                                progress: "正在更新辅助程序…", success: "辅助程序已更新")
                     }
                 } else {
-                    MCAlert.info(title: "分身空间已就绪", message: baseMessage, buttonTitle: "完成")
+                    MCAlert.info(
+                        title: "分身空间已就绪",
+                        symbol: "checkmark.seal.fill",
+                        tone: .accent,
+                        details: readyDetails,
+                        message: guide,
+                        buttonTitle: "完成"
+                    )
                 }
                 return
             }
@@ -235,31 +292,42 @@ final class AppManagerModel: ObservableObject {
                   !catalog.copyExists(for: app) else { return }
             guard MCAlert.confirm(
                 title: "创建「\(app.name)」分身？",
-                message: "\(target)\n\(app.packageName)\n\n将现有应用安装到工作资料（用户 \(space.user)），不复制个人数据和登录状态。两个空间共用应用版本。",
+                subtitle: app.packageName,
+                subtitleMonospaced: true,
+                symbol: "plus.square.on.square",
+                tone: .accent,
+                details: [
+                    MCAlertDetailRow(label: "目标设备", value: device.deviceDisplayName, tag: device.transportBadge),
+                    MCAlertDetailRow(label: "目标空间", value: "工作资料（用户 \(space.user)）")
+                ],
+                message: "将现有应用安装到工作资料，不复制个人数据和登录状态。两个空间共用应用版本。",
                 confirmTitle: "创建分身"
             ), canChange else { return }
             pendingCopy = nil
             submit(.createCopy(app, target: space), user: catalog.user, progress: "正在创建分身…",
                    success: "已创建「\(app.name)」分身，可在投屏中单独登录使用。")
         case .blocked(let reason), .unavailable(_, let reason):
-            MCAlert.info(title: "暂时无法创建分身", message: reason)
+            MCAlert.info(title: "暂时无法创建分身", symbol: "exclamationmark.triangle.fill", tone: .warning, message: reason)
         }
     }
 
     func renameCopy(_ app: AndroidApp) {
         guard canUseCatalog, app.space.badge != nil else { return }
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.stringValue = session.copyAlias(for: app, on: device) ?? ""
-        input.placeholderString = "留空恢复原名称"
-        let alert = NSAlert()
-        alert.messageText = "分身别名"
-        alert.informativeText = "仅保存在这台 Mac 上，用于应用管理列表标识。"
-        alert.accessoryView = input
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-        alert.window.initialFirstResponder = input
-        guard alert.runModal() == .alertFirstButtonReturn, canUseCatalog else { return }
-        let alias = String(input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        guard let entered = MCAlert.prompt(
+            title: "设置分身别名",
+            subtitle: "\(app.name) · Android 用户 \(app.space.user)",
+            symbol: "tag.fill",
+            tone: .accent,
+            message: "仅保存在这台 Mac 上，用于应用管理列表快速标识。",
+            input: MCAlertInput(
+                label: "显示名称",
+                initialValue: session.copyAlias(for: app, on: device) ?? "",
+                placeholder: "留空恢复原名称",
+                maxLength: 40
+            ),
+            confirmTitle: "保存"
+        ), canUseCatalog else { return }
+        let alias = String(entered.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
         session.setCopyAlias(alias.isEmpty ? nil : alias, for: app, on: device)
     }
 

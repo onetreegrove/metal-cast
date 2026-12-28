@@ -22,16 +22,23 @@ struct ProjectionImpact {
     }
 
     @MainActor func confirm(_ title: String) -> Bool {
-        let stopping = stops.isEmpty ? "" : "需要先停止以下窗口，未保存的内容可能丢失。\n" + stops.values.sorted().joined(separator: "\n")
-        let informative = (warnings.sorted() + [stopping, "画质和声音电源设置将在下次连接生效，窗口外观在下次开窗生效。输入偏好保存后更新。"])
-            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let stopping = stops.isEmpty ? nil : "需要先停止以下窗口，未保存的内容可能丢失：\n" + stops.values.sorted().joined(separator: "、")
+        let warningLines = (warnings.sorted() + [stopping].compactMap { $0 })
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        let callout: MCAlertCallout? = warningLines.isEmpty
+            ? nil
+            : MCAlertCallout(tone: stops.isEmpty ? .warning : .danger, text: warningLines)
         return MCAlert.confirm(
             title: title,
-            message: informative,
+            symbol: stops.isEmpty ? "slider.horizontal.3" : "exclamationmark.triangle.fill",
+            tone: stops.isEmpty ? (warnings.isEmpty ? .accent : .warning) : .danger,
+            detailLines: changes.sorted(),
+            message: "画质和声音电源设置将在下次连接生效，窗口外观在下次开窗生效。输入偏好保存后更新。",
+            callout: callout,
             confirmTitle: stops.isEmpty ? "确认更改" : "停止投屏并更改",
             destructive: !stops.isEmpty,
-            style: (!stops.isEmpty || !warnings.isEmpty) ? .warning : .informational,
-            accessoryView: changes.isEmpty ? nil : Self.list(changes.sorted())
+            style: (!stops.isEmpty || !warnings.isEmpty) ? .warning : .informational
         )
     }
 

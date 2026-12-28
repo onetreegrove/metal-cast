@@ -133,6 +133,15 @@ public enum MirrorCaptureOrientation: String, CaseIterable, Codable, Sendable {
 }
 
 extension ADBDevice {
+    var deviceDisplayName: String {
+        model ?? "Android"
+    }
+
+    var transportBadge: String {
+        let transport = isWifi ? "Wi-Fi" : "USB"
+        return transportId.map { "\(transport) #\($0)" } ?? transport
+    }
+
     var mirrorTitle: String {
         let transport = isWifi ? "Wi-Fi" : "USB"
         let tag = transportId.map { "#\($0)" } ?? serial
