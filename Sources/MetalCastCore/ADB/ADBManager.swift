@@ -83,6 +83,42 @@ public actor ADBManager {
         return ["-s", serial]
     }
 
+    public struct ClipboardNoticeState: Sendable {
+        fileprivate let user: UInt32
+        fileprivate let wasDefault: Bool
+    }
+
+    // Android 12+ shows a clipboard access toast for every IME commit sent as a paste.
+    // Keep the original setting for this Android user, even if the foreground user changes.
+    public func silenceClipboardNotices(on device: ADBDevice) async -> ClipboardNoticeState? {
+        let command = """
+        [ "$(getprop ro.build.version.sdk)" -ge 31 ] || exit 0
+        user=$(am get-current-user) || exit 1
+        old=$(settings --user "$user" get secure clipboard_show_access_notifications) || exit 1
+        case "$old" in
+          null|1) settings --user "$user" put secure clipboard_show_access_notifications 0 && echo "$user $old" ;;
+        esac
+        """
+        guard let result = try? await runner.run(
+            args: Self.target(device.serial, device.transportId) + ["shell", command], timeout: 3
+        ), result.exitCode == 0 else { return nil }
+        let fields = result.stdout.split(whereSeparator: \.isWhitespace)
+        guard fields.count == 2, let user = UInt32(fields[0]), fields[1] == "null" || fields[1] == "1" else {
+            return nil
+        }
+        return ClipboardNoticeState(user: user, wasDefault: fields[1] == "null")
+    }
+
+    public func restoreClipboardNotices(_ state: ClipboardNoticeState, on device: ADBDevice) async {
+        let settings = "settings --user \(state.user)"
+        let key = "secure clipboard_show_access_notifications"
+        let restore = state.wasDefault ? "delete \(key)" : "put \(key) 1"
+        let command = """
+        if [ "$(\(settings) get \(key))" = 0 ]; then \(settings) \(restore); fi
+        """
+        _ = try? await runner.run(args: Self.target(device.serial, device.transportId) + ["shell", command], timeout: 3)
+    }
+
     /// Reject missing, empty and incomplete packages before touching an existing device service.
     public func pushServer(serial: String, transportId: String? = nil, localPath: String, remotePath: String,
                            timeout: TimeInterval? = nil) async throws {

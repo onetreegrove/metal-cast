@@ -156,6 +156,7 @@ final class MirrorSession: ObservableObject, Identifiable {
     private var telemetryTask: Task<Void, Never>?
     private var activeProcess: Process?
     private(set) var currentSocketName: String?
+    private var clipboardNoticeState: ADBManager.ClipboardNoticeState?
     private var didAttemptPush = false
     private var desktopCopyID: UUID?
     private var presentWindow = true
@@ -497,6 +498,11 @@ final class MirrorSession: ObservableObject, Identifiable {
                                      localPath: serverLocalPath, remotePath: serverRemotePath, timeout: pushTimeout)
             guard isCurrent else { return }
 
+            if launchControl {
+                clipboardNoticeState = await adb.silenceClipboardNotices(on: device)
+                guard isCurrent else { return }
+            }
+
             let scid = UInt32.random(in: 0x10000000...0x7FFFFFFF)
             let socketName = String(format: "scrcpy_%08x", scid)
 
@@ -823,6 +829,9 @@ final class MirrorSession: ObservableObject, Identifiable {
         cleanupTask = Task { [self] in
             await launch?.value
             await follower?.value
+            if let clipboardNoticeState, owner?.isBound(self) == true {
+                await adb.restoreClipboardNotices(clipboardNoticeState, on: device)
+            }
             if let socket = currentSocketName {
                 if owner?.isBound(self) == true {
                     do {

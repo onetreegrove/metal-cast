@@ -19,6 +19,37 @@ struct ADBManagerTests {
         return url
     }
 
+    @Test(arguments: ["null", "1", "0", "denied"])
+    func clipboardNoticeLifecycle(original: String) async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let value = dir.appendingPathComponent("value")
+        try original.write(to: value, atomically: true, encoding: .utf8)
+        let adb = try makeMockExecutable(in: dir, scriptBody: """
+        shift 2
+        [ "$1 $2 $3" = "-t 42 shell" ] || exit 1
+        getprop() { echo 32; }
+        am() { echo 10; }
+        settings() {
+            [ "$1 $2 $4 $5" = "--user 10 secure clipboard_show_access_notifications" ] || exit 1
+            case "$3" in
+              get) if [ "\(original)" = denied ]; then echo 1; else cat "\(value.path)"; fi ;;
+              put) [ "\(original)" != denied ] || return 1; printf %s "$6" > "\(value.path)" ;;
+              delete) printf null > "\(value.path)" ;;
+            esac
+        }
+        eval "$4"
+        """)
+        let manager = ADBManager(runner: ADBProcessRunner(customAdbPath: adb.path,
+                                                         explicitEndpoint: try ADBServerEndpoint()))
+        let device = ADBDevice(serial: "SERIAL", state: .device, transportId: "42")
+        let state = await manager.silenceClipboardNotices(on: device)
+        #expect((state != nil) == (original == "null" || original == "1"))
+        #expect(try String(contentsOf: value, encoding: .utf8) == (original == "denied" ? original : "0"))
+        if let state { await manager.restoreClipboardNotices(state, on: device) }
+        #expect(try String(contentsOf: value, encoding: .utf8) == original)
+    }
+
     @Test("connectWifi times out cleanly and disconnects zombie offline transport")
     func connectWifiTimeoutCleansUpOfflineTransport() async throws {
         let dir = try makeTempDir()
