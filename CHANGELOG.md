@@ -1,5 +1,18 @@
 # MetalCast 更新日志
 
+## 1.0.1 - 2026-12-29
+
+### 改进与修复
+
+- 减少中文输入时反复弹出的剪贴板提示。Android 12 及以上设备在可控投屏期间会尝试关闭当前用户所有应用的剪贴板访问提示，正常结束时恢复原设置。若意外断连后提示仍关闭，可在 Android 隐私设置中重新开启。
+- 修复 APK 文件选择器与安装确认框冲突导致鼠标点击失效的问题。
+- 将「USB 切换到无线」移至控制中心的设备列表，方便直接选择目标设备。
+- 统一确认框和提示框的布局与样式。
+
+### 下载与安装
+
+支持 macOS 13 及以上的 Apple Silicon 和 Intel Mac。下载 Universal DMG 或 ZIP，使用同版本的 `SHA256SUMS.txt` 校验后，退出旧版并将 MetalCast 拖入「应用程序」。应用采用本地 ad-hoc 签名，未经 Apple 公证。首次打开请参考[安装说明](https://github.com/onetreegrove/metal-cast/blob/v1.0.1/docs/RELEASE.md)。
+
 ## 1.0.0 - 2026-12-25
 
 MetalCast 首个正式版，支持 macOS 13 及以上的 Apple Silicon 和 Intel Mac。启动后点击菜单栏图标打开控制中心，选择已授权的 Android 设备即可投屏。
