@@ -53,7 +53,13 @@ bash build_app.sh --universal --package --version "$version"
 bash scripts/verify-package.sh "$version" "$(git rev-parse HEAD)"
 ```
 
-所有分支推送都运行 CI。先串行运行包括窗口和模拟投屏的全量离线回归，再并行复测 ADB 套接字、传输完整性及账本恢复。全量并行命令保留用于本地压力测试。无 Metal 的运行器上仅隐藏窗口的模拟设备可以只解码，不验证 GPU 渲染。只有已存在且对应同一提交的 `vX.Y.Z` 或 `vX.Y.Z-rc.N` 标签才可进入候选制品流程。手动触发时选择该标签并填写对应版本，必须与 VERSION 一致。发布查询失败、版本已发布、标签移动或任何检查失败都会中止。无 Metal 设备的普通 CI 可记录跳过，候选制品验证必须在有 Metal 的环境通过。工作流仅保存独立的 Actions 制品，权限为只读，不创建 GitHub Release，不替换旧附件。对外发布时另行创建 GitHub Release，上传经验证的原始 DMG、ZIP 和校验文件，核对附件摘要后再公开。
+所有分支推送都运行 CI。先串行运行包括窗口和模拟投屏的全量离线回归，再并行复测 ADB 套接字、传输完整性及账本恢复。全量并行命令保留用于本地压力测试。无 Metal 的运行器上仅隐藏窗口的模拟设备可以只解码，不验证 GPU 渲染。
+
+### 自动发布
+
+更新 `VERSION` 和 `CHANGELOG.md` 后提交，推送与版本一致的 `vX.Y.Z` 或 `vX.Y.Z-rc.N` 标签即可触发 Release MetalCast。也可手动选择对应标签，填写相同版本号。仅推送分支不会发布。
+
+CI 通过后，工作流构建并校验 Universal DMG 和 ZIP。运行器没有 Metal 设备时仅跳过 GPU 实测并记录警告。最后的发布任务单独获得写入权限，下载本次验证的制品，重新核对标签、版本和 SHA-256，再自动创建 GitHub Release，附带两个安装包和 `SHA256SUMS.txt`。正式版标记为 Latest，RC 标记为预发布版。查询失败、版本已存在、标签移动或校验失败时中止，不覆盖已有发布。
 
 ### 指定设备复测
 

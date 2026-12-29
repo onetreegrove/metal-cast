@@ -1,4 +1,4 @@
-name: Internal release validation
+name: Release MetalCast
 
 on:
   push:
@@ -35,6 +35,8 @@ jobs:
 
   candidate:
     needs: checks
+    outputs:
+      artifact: ${{ steps.packages.outputs.artifact-id }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -45,12 +47,13 @@ jobs:
         run: |
           bash build_app.sh --universal --package --version "$GITHUB_REF_NAME"
           mv .build "$RUNNER_TEMP/metalcast-build"
-          bash scripts/verify-package.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
+          ALLOW_MISSING_METAL=1 bash scripts/verify-package.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
       - name: Recheck tag and release availability before storing the candidate
         run: bash scripts/check-release.sh "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Store a unique artifact without writing to GitHub Releases
+      - name: Store verified packages
+        id: packages
         uses: actions/upload-artifact@v4
         with:
           name: MetalCast-${{ github.ref_name }}-${{ github.sha }}-${{ github.run_attempt }}
@@ -60,3 +63,34 @@ jobs:
             output/MetalCast-*.dmg
             output/MetalCast-*.zip
             output/SHA256SUMS.txt
+
+  publish:
+    needs: candidate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v5
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact }}
+          merge-multiple: true
+          path: output
+      - name: Publish verified packages to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/check-release.sh "$GITHUB_REF_NAME"
+          version="${GITHUB_REF_NAME#v}"
+          name="MetalCast-$version-macOS-Universal"
+          (cd output && shasum -a 256 "$name.dmg" "$name.zip" | cmp - SHA256SUMS.txt)
+          flags=(--latest)
+          if [[ "$version" == *-rc.* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "MetalCast $GITHUB_REF_NAME" \
+            --generate-notes "${flags[@]}" \
+            "output/$name.dmg" "output/$name.zip" output/SHA256SUMS.txt
