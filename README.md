@@ -1,13 +1,12 @@
 # MetalCast
 
-> **macOS 原生专享的极速 Android 整机投屏与控制工具**<br>
-> 基于 **Swift + SwiftUI + AppKit + VideoToolbox + Metal** 全栈构建，无 Qt / FFmpeg 跨平台包袱，打造贴合 macOS 生态的多设备投屏体验。
+**MetalCast 是免费开源的 macOS 原生 Android 投屏与控制工具。** 通过 USB 或 Wi-Fi 连接手机，用 Mac 键鼠操作多个独立窗口，也可以同步控制多台设备、传输文件和录制屏幕。
 
----
+Native Android screen mirroring and control for macOS, built with Swift, VideoToolbox and Metal.
 
-[下载 MetalCast](https://github.com/onetreegrove/metal-cast/releases) · [更新日志](CHANGELOG.md) · [安装与迁移](docs/RELEASE.md)
+[官方网站](https://metal-cast.tuanshuji.cn/) · [English Website](https://metal-cast.tuanshuji.cn/en/) · [下载 MetalCast](https://github.com/onetreegrove/metal-cast/releases) · [更新日志](CHANGELOG.md) · [安装与迁移](docs/RELEASE.md)
 
-**MetalCast 1.0.0 首个正式版**，支持 macOS 13 及以上的 Apple Silicon 和 Intel Mac。可下载 Universal DMG 或 ZIP，也可按[构建与运行](#构建与运行)从源码构建。
+支持 macOS 13 及以上的 Apple Silicon 和 Intel Mac。可下载 Universal DMG 或 ZIP，也可按[构建与运行](#构建与运行)从源码构建。
 
 首个正式版从 1.0.0 起编号。曾安装同名旧包或版本号更高的早期构建时，请先[备份配置并退出旧应用](docs/RELEASE.md)，再手动下载安装。请使用本次发布的校验文件，勿混用旧包。
 
