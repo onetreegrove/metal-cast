@@ -1,5 +1,7 @@
 # MetalCast
 
+**简体中文** · [English](README.en.md)
+
 **MetalCast 是免费开源的 macOS 原生 Android 投屏与控制工具。** 通过 USB 或 Wi-Fi 连接手机，用 Mac 键鼠操作多个独立窗口，也可以同步控制多台设备、传输文件和录制屏幕。
 
 Native Android screen mirroring and control for macOS, built with Swift, VideoToolbox and Metal.
@@ -9,6 +11,16 @@ Native Android screen mirroring and control for macOS, built with Swift, VideoTo
 支持 macOS 13 及以上的 Apple Silicon 和 Intel Mac。可下载 Universal DMG 或 ZIP，也可按[构建与运行](#构建与运行)从源码构建。
 
 首个正式版从 1.0.0 起编号。曾安装同名旧包或版本号更高的早期构建时，请先[备份配置并退出旧应用](docs/RELEASE.md)，再手动下载安装。请使用本次发布的校验文件，勿混用旧包。
+
+## 界面与操作实录
+
+在 MetalCast 1.0.1 的「偏好设置 → 快捷键」中，依次搜索「录屏」和「窗口」，就能找到对应的组合键。[观看 11 秒原始录屏（MP4）](https://metal-cast.tuanshuji.cn/demo/search.mp4)
+
+[![在 MetalCast 偏好设置中搜索录屏和窗口快捷键](docs/media/shortcut-search.gif)](https://metal-cast.tuanshuji.cn/demo/search.mp4)
+
+| 通用与外观 | 快捷键一览 |
+| :---: | :---: |
+| [![通用与外观设置截图](website/public/demo/appearance.png)](website/public/demo/appearance.png) | [![快捷键设置截图](website/public/demo/shortcuts.png)](website/public/demo/shortcuts.png) |
 
 ## 首次打开 MetalCast
 
@@ -341,5 +353,5 @@ output/MetalCast.app/Contents/MacOS/MetalCast --check-renderer
 
 ## 相关说明
 
-- 当前分支（`feat/full-mirror-focus`）已移除早期的单应用虚拟屏独立投屏路径，聚焦于更稳定的整机投屏、多任务快速切换与多设备协同体验。
+- 项目已移除早期的单应用虚拟屏独立投屏路径，聚焦于更稳定的整机投屏、多任务快速切换与多设备协同体验。
 - 项目自有代码遵循 [MIT 许可证](LICENSE)。内置组件的来源及许可见[第三方声明](Resources/Notices/README.md)。
