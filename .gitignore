@@ -7,3 +7,8 @@ xcuserdata/
 DerivedData/
 *.xcuserstate
 *.xcworkspace
+
+# Website
+/.pnpm-store/
+/website/node_modules/
+/website/dist/

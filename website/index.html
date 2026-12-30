@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <!-- metadata -->
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="stylesheet" href="./src/styles/main.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">跳至主要内容</a>
+
+    <header class="site-header" id="top">
+      <div class="container header-inner">
+        <a class="brand" href="#top" aria-label="MetalCast 首页">
+          <img
+            class="brand-icon"
+            src="./app-icon-512.png"
+            alt=""
+            width="30"
+            height="30"
+            fetchpriority="high"
+          />
+          <span class="brand-name">MetalCast</span>
+        </a>
+
+        <nav class="site-nav" aria-label="主导航">
+          <ul>
+            <li><a href="#demo">操作实录</a></li>
+            <li><a href="#capabilities">核心体验</a></li>
+            <li><a href="#shortcuts">快捷键</a></li>
+            <li><a href="#guides">指南与 FAQ</a></li>
+            <li><a href="#start">快速入门</a></li>
+          </ul>
+        </nav>
+
+        <div class="header-actions">
+          <!-- locale -->
+          <a
+            class="nav-ext-link"
+            href="https://github.com/onetreegrove/metal-cast"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+          <a class="btn btn-primary btn-sm" href="/download/">获取 v%VERSION%</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <!-- ==================== HERO: MONUMENTAL CENTERED + SEAMLESS 3D STAGE ==================== -->
+      <section class="hero" id="stage" aria-labelledby="hero-title">
+        <div class="hero-glow" aria-hidden="true"></div>
+        <div class="container">
+          <div class="hero-header">
+            <p class="hero-kicker">免费开源 · macOS 13+ · Apple Silicon 与 Intel</p>
+            <h1 id="hero-title" class="hero-title">在 Mac 上，<span class="title-gradient">自如掌控 Android</span></h1>
+            <p class="hero-subtitle">MetalCast 是免费开源的 Mac 安卓投屏与控制工具。<br>通过 USB 或 Wi-Fi 连接设备，用 Mac 键鼠独立操作或同步群控。</p>
+            <div class="hero-cta-row">
+              <a
+                class="btn btn-primary btn-lg"
+                href="https://github.com/onetreegrove/metal-cast/releases/download/v%VERSION%/MetalCast-%VERSION%-macOS-Universal.dmg"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                下载 DMG · v%VERSION%
+              </a>
+              <a class="btn btn-ghost btn-lg" href="#demo">▶ 观看实录 · 11 秒</a>
+            </div>
+            <p class="install-note">应用尚未通过 Apple 公证。<button type="button" command="show-modal" commandfor="install-guide-dialog">如何核验并打开？</button></p>
+          </div>
+
+          <!-- Seamless Borderless 3D Canvas Stage -->
+          <div class="stage-showcase">
+            <div class="stage-viewport" id="metalcast-3d-stage">
+              <img class="stage-poster" src="./stage.jpg" alt="MetalCast 多设备投屏与工作台面板示意">
+            </div>
+
+            <div class="stage-dock-wrap" hidden>
+              <div class="stage-dock" role="toolbar" aria-label="3D 舞台窗口形态与动效控制">
+                <div class="mode-switcher" role="group" aria-label="切换投屏窗口形态">
+                  <button
+                    type="button"
+                    class="mode-btn is-active"
+                    data-stage-mode="workbench"
+                    aria-pressed="true"
+                  >
+                    工作台
+                  </button>
+                  <button
+                    type="button"
+                    class="mode-btn"
+                    data-stage-mode="compact"
+                    aria-pressed="false"
+                  >
+                    精简模式
+                  </button>
+                  <button
+                    type="button"
+                    class="mode-btn"
+                    data-stage-mode="immersive"
+                    aria-pressed="false"
+                  >
+                    沉浸无边框
+                  </button>
+                  <button
+                    type="button"
+                    class="mode-btn"
+                    data-stage-mode="sync"
+                    aria-pressed="false"
+                  >
+                    群控矩阵
+                  </button>
+                </div>
+
+                <span class="dock-divider" aria-hidden="true"></span>
+
+                <button type="button" class="dock-action" id="stage-pulse-btn">
+                  模拟触控
+                </button>
+                <button type="button" class="dock-action" id="stage-reset-btn">
+                  重置视角
+                </button>
+                <button type="button" class="dock-action" id="stage-motion-btn">
+                  暂停动效
+                </button>
+              </div>
+              <p class="stage-caption" id="stage-mode-readout" aria-live="polite">
+                交互示意 · 切换窗口模式，或拖动设备旋转视角
+              </p>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+      <section class="section" id="demo" aria-labelledby="demo-title">
+        <div class="container demo-layout">
+          <div class="demo-copy">
+            <p class="section-kicker mono">METALCAST 1.0.1 · macOS 实录</p>
+            <h2 id="demo-title">忘了快捷键？<br>搜一下就知道。</h2>
+            <p class="section-desc">在偏好设置里输入「录屏」，就能找到开始和停止录屏的组合键。再搜「窗口」，查看切换工作台和沉浸模式的快捷键。</p>
+            <div class="demo-options" role="group" aria-label="选择实录或原图">
+              <button type="button" aria-pressed="true" aria-controls="search-demo">操作实录 <span>00:11</span></button>
+              <button type="button" aria-pressed="false" aria-controls="keys-demo">快捷键一览 <span>截图</span></button>
+              <button type="button" aria-pressed="false" aria-controls="appearance-demo">通用与外观 <span>截图</span></button>
+            </div>
+          </div>
+          <div class="demo-media">
+            <video id="search-demo" controls playsinline muted preload="none" poster="./demo/appearance.png"
+              aria-label="在偏好设置中查找录屏和窗口快捷键，无声操作实录" width="974" height="626" src="./demo/search.mp4"></video>
+            <a id="keys-demo" href="./demo/shortcuts.png" target="_blank" rel="noopener" hidden>
+              <img loading="lazy" src="./demo/shortcuts.png" width="974" height="626" alt="快捷键设置原图，点击放大查看">
+            </a>
+            <a id="appearance-demo" href="./demo/appearance.png" target="_blank" rel="noopener" hidden>
+              <img loading="lazy" src="./demo/appearance.png" width="974" height="626" alt="通用与外观设置原图，点击放大查看">
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== CORE CAPABILITIES: EDITORIAL + CALM INTERACTION ==================== -->
+      <section class="section reveal-block" id="capabilities" aria-labelledby="cap-title">
+        <div class="container">
+          <div class="section-head">
+            <p class="section-kicker mono">CAPABILITIES</p>
+            <h2 id="cap-title">一台 Mac，操作多台设备</h2>
+            <p class="section-desc">
+              试试同步操作三台设备，或在下方搜索手机应用。
+            </p>
+          </div>
+
+          <!-- Row 1: Two Flagship Interactive Cards -->
+          <div class="feature-row-top">
+            <article class="surface-card tilt-card" aria-labelledby="sync-card-title">
+              <div class="card-top-row">
+                <span class="card-kicker mono">MULTI-DEVICE SYNC</span>
+                <label class="subtle-toggle">
+                  <input type="checkbox" id="sync-touch-toggle" checked />
+                  <span>同步触控</span>
+                </label>
+              </div>
+              <h3 id="sync-card-title">多设备群控同步</h3>
+              <p class="card-body">
+                USB 真机、无线设备与 MuMu 模拟器同屏协同。返回、主屏幕、息屏、音量与可选的相对坐标触控，一次操作即刻广播。
+              </p>
+
+              <div class="sync-trio" id="sync-phones">
+                <button
+                  type="button"
+                  class="sync-node is-master"
+                  id="sync-master-pad"
+                  aria-label="点击主控设备模拟群控同步"
+                >
+                  <span class="node-role mono">主控 · USB</span>
+                  <strong class="node-title">Pixel 9 Pro</strong>
+                  <span class="node-sub">点击发射同步</span>
+                </button>
+                <div class="sync-node is-follower" data-follower="0">
+                  <span class="node-role mono">跟随 · Wi-Fi</span>
+                  <strong class="node-title">Xiaomi 15</strong>
+                  <span class="node-sub mono" data-follower-status>就绪</span>
+                </div>
+                <div class="sync-node is-follower" data-follower="1">
+                  <span class="node-role mono">跟随 · MuMu</span>
+                  <strong class="node-title">MuMu 12</strong>
+                  <span class="node-sub mono" data-follower-status>就绪</span>
+                </div>
+              </div>
+
+              <div class="sync-bar">
+                <button type="button" class="mini-pill" data-sync-cmd="返回 ⌘B">返回</button>
+                <button type="button" class="mini-pill" data-sync-cmd="主屏幕 ⌘H">主屏幕</button>
+                <button type="button" class="mini-pill" data-sync-cmd="物理息屏 ⌘⇧P">息屏</button>
+                <span class="sync-status-line mono" id="sync-log" aria-live="polite">点击主控或按钮体验三端广播</span>
+              </div>
+            </article>
+
+            <article class="surface-card tilt-card" aria-labelledby="quicklaunch-title">
+              <span class="card-kicker mono">⌘S / ⌘K · PURE SWIFT</span>
+              <h3 id="quicklaunch-title">多任务抽屉与全局快启</h3>
+              <p class="card-body">
+                内置纯 Swift APK 图标提取与本地缓存，在工作台、精简与沉浸模式下随时按 <code>⌘K</code> 搜索启动全部应用或工作资料分身。
+              </p>
+
+              <search class="spotlight-clean">
+                <label class="sr-only" for="app-search-input">搜索模拟已安装应用</label>
+                <div class="spotlight-field">
+                  <span class="mono" aria-hidden="true">⌘K</span>
+                  <input
+                    type="search"
+                    id="app-search-input"
+                    placeholder="试着输入：微信、飞书、分身…"
+                    autocomplete="off"
+                  />
+                </div>
+                <ul class="spotlight-list" id="spotlight-results" aria-live="polite"></ul>
+              </search>
+            </article>
+          </div>
+
+          <!-- Row 2: Three Airy Editorial Pillars -->
+          <div class="feature-row-bottom">
+            <article class="pillar-card tilt-card">
+              <span class="card-kicker mono">RECORDING &amp; KEYMAP</span>
+              <h3>零重编码录屏与键鼠宏</h3>
+              <p>
+                <code>⌘⇧E</code> 直接复用编码流封装无声 MP4，<code>⌘⇧S</code> 截取纯净原画；内置 JSON 键鼠映射、<code>~</code> 视角锁定与触摸宏录制回放。
+              </p>
+            </article>
+
+            <article class="pillar-card tilt-card">
+              <span class="card-kicker mono">PRIVACY &amp; READ-ONLY</span>
+              <h3>只读保护与焦点剪贴板</h3>
+              <p>
+                只读模式全面拦截输入、应用变更与拖放；剪贴板仅在获焦可控窗口自动同步，并在 Android 12+ 临时静音访问提示。
+              </p>
+            </article>
+
+            <article class="pillar-card tilt-card">
+              <span class="card-kicker mono">FILES &amp; WORK PROFILE</span>
+              <h3>SHA-256 账本与应用分身</h3>
+              <p>
+                拖放即传文件或安装 APK，上传中断按设备端 SHA-256 核对账本；内置零联网权限 <code>MetalCastHelper.apk</code> 管理工作资料分身。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SLEEK SHORTCUT STRIP ==================== -->
+      <section class="section reveal-block" id="shortcuts" aria-labelledby="shortcuts-title">
+        <div class="container">
+          <div class="shortcuts-head">
+            <div>
+              <p class="section-kicker mono">ERGONOMICS</p>
+              <h2 id="shortcuts-title">顺手的 macOS 键盘体系</h2>
+            </div>
+            <div class="deck-tabs" role="tablist" aria-label="快捷键分类">
+              <button
+                type="button"
+                class="deck-tab is-active"
+                role="tab"
+                aria-selected="true"
+                data-shortcut-group="window"
+              >
+                投屏窗口
+              </button>
+              <button
+                type="button"
+                class="deck-tab"
+                role="tab"
+                aria-selected="false"
+                data-shortcut-group="launcher"
+              >
+                控制中心
+              </button>
+            </div>
+          </div>
+
+          <div class="shortcut-list" id="shortcut-grid" role="tabpanel"></div>
+          <p class="shortcut-footnote mono" id="shortcut-preview" aria-live="polite">
+            点击任意快捷键查看详细说明
+          </p>
+        </div>
+      </section>
+
+      <!-- ==================== SIX-STAGE 3D EXPLODED PIPELINE ==================== -->
+      <section class="section reveal-block" id="pipeline" aria-labelledby="pipeline-title">
+        <div class="container">
+          <div class="section-head">
+            <p class="section-kicker mono">ARCHITECTURE</p>
+            <h2 id="pipeline-title">从 Android 屏幕到 Mac 窗口</h2>
+            <p class="section-desc">
+              VideoToolbox 负责硬件解码，Metal 直接读取解码后的画面。选择下方任一阶段，了解投屏和控制的工作原理。
+            </p>
+          </div>
+
+          <div class="pipeline-grid">
+            <div class="iso-stage" aria-label="六阶段 3D 分层架构图">
+              <div class="iso-stack" id="iso-stack" role="tablist" aria-label="选择管线阶段">
+                <button
+                  type="button"
+                  class="iso-layer is-selected"
+                  role="tab"
+                  aria-selected="true"
+                  data-stage-index="0"
+                >
+                  <span class="iso-num mono">01</span>
+                  <span class="iso-name">ADB 传输通道</span>
+                  <span class="iso-tag mono">USB 3.2 · Wi-Fi 6E</span>
+                </button>
+                <button
+                  type="button"
+                  class="iso-layer"
+                  role="tab"
+                  aria-selected="false"
+                  data-stage-index="1"
+                >
+                  <span class="iso-num mono">02</span>
+                  <span class="iso-name">Android 用户空间</span>
+                  <span class="iso-tag mono">User 0 · Work Profile</span>
+                </button>
+                <button
+                  type="button"
+                  class="iso-layer"
+                  role="tab"
+                  aria-selected="false"
+                  data-stage-index="2"
+                >
+                  <span class="iso-num mono">03</span>
+                  <span class="iso-name">目标屏幕编码</span>
+                  <span class="iso-tag mono">H.265 / H.264 Annex-B</span>
+                </button>
+                <button
+                  type="button"
+                  class="iso-layer"
+                  role="tab"
+                  aria-selected="false"
+                  data-stage-index="3"
+                >
+                  <span class="iso-num mono">04</span>
+                  <span class="iso-name">VideoToolbox 硬解</span>
+                  <span class="iso-tag mono">CVPixelBuffer NV12</span>
+                </button>
+                <button
+                  type="button"
+                  class="iso-layer"
+                  role="tab"
+                  aria-selected="false"
+                  data-stage-index="4"
+                >
+                  <span class="iso-num mono">05</span>
+                  <span class="iso-name">Metal 0-Copy 呈现</span>
+                  <span class="iso-tag mono">Shaders.metal BT.709</span>
+                </button>
+                <button
+                  type="button"
+                  class="iso-layer"
+                  role="tab"
+                  aria-selected="false"
+                  data-stage-index="5"
+                >
+                  <span class="iso-num mono">06</span>
+                  <span class="iso-name">控制与音频回传</span>
+                  <span class="iso-tag mono">Opus 128k · Bi-Dir IME</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="pipeline-detail" id="pipeline-detail" role="tabpanel" aria-live="polite">
+              <div class="detail-meta mono">
+                <span id="detail-badge">STAGE 01 · MetalCastCore/ADB</span>
+              </div>
+              <h3 id="detail-title">ADB 传输通道与多模接入</h3>
+              <p class="detail-desc" id="detail-desc"></p>
+
+              <dl class="detail-specs" id="detail-specs"></dl>
+
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="start" aria-labelledby="start-title">
+        <div class="container">
+          <div class="section-head">
+            <p class="section-kicker mono">QUICK START</p>
+            <h2 id="start-title">第一次投屏，只需三步</h2>
+          </div>
+          <ol class="steps">
+            <li><h3>安装 MetalCast</h3><p>核对安装包后，打开 DMG，将 MetalCast 拖入「应用程序」。</p>
+              <button type="button" command="show-modal" commandfor="install-guide-dialog">查看核验与打开步骤 ↗</button></li>
+            <li><h3>连接 Android 设备</h3><p>在手机「开发者选项」中开启 USB 调试，用支持数据传输的 USB 线连接 Mac。</p></li>
+            <li><h3>授权并开始投屏</h3><p>解锁手机，确认这台 Mac 的调试请求。在 MetalCast 控制中心选择设备，开始投屏。</p></li>
+          </ol>
+          <p class="wireless">想拔掉数据线？连接同一 Wi-Fi 后，在控制中心选择「USB 切换到无线」。Android 11 及以上也可在「无线调试」中使用六位配对码。</p>
+        </div>
+      </section>
+
+      <!-- resources -->
+      <!-- ==================== GRAND MINIMALIST DOWNLOAD FINALE ==================== -->
+      <section class="section download-section reveal-block" id="download" aria-labelledby="download-title">
+        <div class="container">
+          <div class="download-hero">
+            <img
+              class="download-app-icon"
+              src="./app-icon-512.png"
+              alt=""
+              width="72"
+              height="72"
+              loading="lazy"
+            />
+            <p class="section-kicker mono">METALCAST v%VERSION% · %DATE% · MIT OPEN SOURCE</p>
+            <h2 id="download-title">即刻体验原生 Metal 投屏</h2>
+            <p class="download-lead">
+              支持 macOS 13.0 及以上的 Apple Silicon 与 Intel Mac。提供 Universal DMG / ZIP 安装包与
+              <code>SHA256SUMS.txt</code> 校验清单。
+            </p>
+
+            <div class="download-cta-row">
+              <a
+                class="btn btn-primary btn-lg"
+                href="https://github.com/onetreegrove/metal-cast/releases/download/v%VERSION%/MetalCast-%VERSION%-macOS-Universal.dmg"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                下载 Universal DMG
+              </a>
+              <button
+                type="button"
+                class="btn btn-ghost btn-lg"
+                command="show-modal"
+                commandfor="install-guide-dialog"
+              >
+                查看首次打开步骤
+              </button>
+            </div>
+
+            <div class="package-links">
+              <a href="https://github.com/onetreegrove/metal-cast/releases/download/v%VERSION%/MetalCast-%VERSION%-macOS-Universal.zip">下载 ZIP</a>
+              <a href="https://github.com/onetreegrove/metal-cast/releases/download/v%VERSION%/SHA256SUMS.txt">SHA-256 校验文件</a>
+              <a href="https://github.com/onetreegrove/metal-cast/releases/">历史版本 ↗</a>
+            </div>
+            <div class="checksum-bar">
+              <pre
+                class="code-inline"
+                role="region"
+                aria-label="SHA-256 校验命令"
+                tabindex="0"
+              ><code>shasum -a 256 MetalCast-%VERSION%-macOS-Universal.dmg</code></pre>
+              <button type="button" class="copy-btn mono" id="copy-shasum-btn">复制校验命令</button>
+            </div>
+
+            <div class="release-notes-strip">
+              <span class="mono">v%VERSION% 更新</span>
+              <p>%NOTES%</p>
+            </div>
+          </div>
+
+          <section class="faq-wrap" aria-labelledby="faq-title">
+            <h3 id="faq-title" class="faq-heading">常见问题</h3>
+            <div class="faq-list">
+              <details name="faq" open>
+                <summary>首次打开提示「Apple 无法验证 MetalCast」怎么办？</summary>
+                <div class="faq-body">
+                  <p>
+                    MetalCast 采用本地 ad-hoc 签名、未经 Apple 公证。核对 <code>SHA256SUMS.txt</code> 后拖入「应用程序」并双击，提示拦截时点「完成」，随后在<strong>系统设置 → 隐私与安全性 → 安全性</strong>中点击「仍要打开」即可，无需关闭系统安全保护。
+                  </p>
+                </div>
+              </details>
+              <details name="faq">
+                <summary>支持无线投屏与模拟器吗？</summary>
+                <div class="faq-body">
+                  <p>
+                    支持 USB、Wi-Fi（mDNS 自动发现 / Android 11+ 配对码 / USB 一键切无线）及 MuMu 模拟器。Android 10+ 无线真机自动启用自适应码率（最高 60 fps / 8 Mbps）并支持断线持续重连。
+                  </p>
+                </div>
+              </details>
+              <details name="faq">
+                <summary>如何从源码自行构建？</summary>
+                <div class="faq-body">
+                  <p>
+                    在安装 Xcode 与 Swift 工具链的 macOS 13+ 上运行 <code>./build_app.sh</code> 即可打包原生应用 <code>output/MetalCast.app</code>，或直接执行 <code>swift run MetalCast</code>。
+                  </p>
+                </div>
+              </details>
+              <details name="faq">
+                <summary>投屏与检查更新会上传隐私数据吗？</summary>
+                <div class="faq-body">
+                  <p>
+                    不会。更新检查仅拉取 GitHub 公开 Releases 信息，不附带设备标识、配置、画面或剪贴板数据；内置工作资料分身辅助程序 <code>MetalCastHelper.apk</code> 零联网权限。
+                  </p>
+                </div>
+              </details>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span class="footer-copy">MetalCast · macOS 原生 Android 投屏引擎</span>
+        <ul class="footer-links">
+          <li>
+            <a href="https://github.com/onetreegrove/metal-cast" target="_blank" rel="noopener noreferrer">
+              GitHub
+            </a>
+          </li>
+          <li>
+            <a href="https://github.com/onetreegrove/metal-cast/releases" target="_blank" rel="noopener noreferrer">
+              Releases
+            </a>
+          </li>
+          <li>
+            <a href="https://github.com/onetreegrove/metal-cast/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">
+              更新日志
+            </a>
+          </li>
+          <li>
+            <a href="https://github.com/onetreegrove/metal-cast/issues" target="_blank" rel="noopener noreferrer">
+              问题反馈
+            </a>
+          </li>
+          <li>
+            <a href="https://github.com/onetreegrove/metal-cast/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
+              MIT 许可
+            </a>
+          </li>
+        </ul>
+      </div>
+    </footer>
+
+    <!-- Native Accessible Modal Dialog -->
+    <dialog
+      id="install-guide-dialog"
+      class="mc-dialog"
+      closedby="any"
+      aria-labelledby="install-dialog-title"
+    >
+      <div class="mc-dialog-header">
+        <div class="mc-dialog-title-wrap">
+          <img src="./app-icon-512.png" alt="" width="24" height="24" />
+          <h2 id="install-dialog-title">首次打开与 SHA-256 核验指南</h2>
+        </div>
+        <form method="dialog">
+          <button type="submit" class="dialog-close-btn" value="close" aria-label="关闭窗口">
+            ✕
+          </button>
+        </form>
+      </div>
+
+      <div class="mc-dialog-body">
+        <p class="dialog-note">
+          MetalCast 仅使用本地 ad-hoc 签名，未经 Apple 公证。请从官方 GitHub 发布页下载，并核对摘要后打开。
+        </p>
+
+        <ol class="guide-steps">
+          <li>
+            <strong>核对 SHA-256 校验值</strong>
+            <p>
+              下载同版本 <code>SHA256SUMS.txt</code>，在终端输入 <code>shasum -a 256</code> 后拖入安装包比对；不一致时请停止安装。
+            </p>
+          </li>
+          <li>
+            <strong>拖入「应用程序」文件夹</strong>
+            <p>打开 DMG 将 MetalCast 拖入 Applications（升级前请先结束录屏并退出旧版应用）。</p>
+          </li>
+          <li>
+            <strong>在系统设置中放行</strong>
+            <p>
+              首次双击提示无法验证时点 <em>「完成」</em>（勿移至废纸篓），前往 <em>系统设置 → 隐私与安全性 → 安全性</em>，点击 MetalCast 旁的 <em>「仍要打开」</em>。
+            </p>
+          </li>
+          <li>
+            <strong>身份验证并打开</strong>
+            <p>完成 Touch ID 或密码验证后点「打开」即可正常使用，无需关闭系统安全保护。</p>
+          </li>
+        </ol>
+      </div>
+
+      <form method="dialog" class="mc-dialog-footer">
+        <a
+          class="btn btn-primary btn-sm"
+          href="https://github.com/onetreegrove/metal-cast/releases/latest"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          前往官方发布页
+        </a>
+        <button type="submit" class="btn btn-ghost btn-sm" value="done" autofocus>
+          关闭
+        </button>
+      </form>
+    </dialog>
+
+    <div class="toast" id="live-toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
